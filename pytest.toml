@@ -1,6 +1,20 @@
 [pytest]
 minversion = "9.1"
 strict = true
+testpaths = ["tests"]
+# Keep ordinary build/cache exclusions alongside the separately executed typing fixtures.
+norecursedirs = [
+  "*.egg",
+  ".*",
+  "_darcs",
+  "build",
+  "CVS",
+  "dist",
+  "node_modules",
+  "venv",
+  "{arch}",
+  "typing",
+]
 required_plugins = [
   "pytest-timeout>=2.4",
   "pytest-xdist>=3.8",
@@ -13,7 +27,8 @@ filterwarnings = [
 faulthandler_timeout = "90"
 faulthandler_exit_on_timeout = true
 addopts = [
-  "-n", "auto",
+  "-n",
+  "auto",
   # Large native suites saturate memory and make individual workers miss their
   # timeout when every high-core-count runner is filled. Scale down naturally
   # on small machines, but keep a conservative ceiling for native-heavy suites.
