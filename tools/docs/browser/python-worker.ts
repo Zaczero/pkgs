@@ -1,19 +1,24 @@
 import { loadPyodide, type PyodideInterface } from "pyodide";
 import type { PyProxy } from "pyodide/ffi";
+import type { PythonRequest, PythonResponse } from "./python-messages";
 
 declare const PYTHON_RUNTIME_URL: string;
 declare const PYTHON_PACKAGE_URLS: string[];
 declare const PYTHON_IMPORT_HINTS: Record<string, string>;
-type Request = { code: string };
 let runtime: PyodideInterface | undefined;
 
-self.onmessage = async ({ data: { code } }: MessageEvent<Request>) => {
+/** Publish a response admitted by the editor's shared message contract. */
+function respond(message: PythonResponse) {
+    self.postMessage(message);
+}
+
+self.onmessage = async ({ data: { code } }: MessageEvent<PythonRequest>) => {
     let globals: PyProxy | undefined;
     let evaluation: PyProxy | undefined;
     let result: unknown;
     try {
         if (!runtime) {
-            self.postMessage({ type: "status", text: "Loading Python packages…" });
+            respond({ type: "status", text: "Loading Python packages…" });
             const loaded = await loadPyodide({
                 indexURL: new URL(PYTHON_RUNTIME_URL, import.meta.url).href,
             });
@@ -34,12 +39,12 @@ self.onmessage = async ({ data: { code } }: MessageEvent<Request>) => {
         await runtime.loadPackagesFromImports(code, { messageCallback: () => {} });
         globals = runtime.toPy({ __name__: "__main__" });
         runtime.setStdout({
-            batched: (text) => self.postMessage({ type: "output", text }),
+            batched: (text) => respond({ type: "output", text }),
         });
         runtime.setStderr({
-            batched: (text) => self.postMessage({ type: "output", text }),
+            batched: (text) => respond({ type: "output", text }),
         });
-        self.postMessage({ type: "status", text: "Running…" });
+        respond({ type: "status", text: "Running…" });
         evaluation = runtime.toPy({ source: code, namespace: globals });
         result = await runtime.runPythonAsync(
             `
@@ -76,11 +81,11 @@ svg
             { globals: evaluation },
         );
         if (result != null) {
-            self.postMessage({ type: "svg", text: String(result) });
+            respond({ type: "svg", text: String(result) });
         }
-        self.postMessage({ type: "done" });
+        respond({ type: "done" });
     } catch (error) {
-        self.postMessage({ type: "error", text: String(error) });
+        respond({ type: "error", text: String(error) });
     } finally {
         if (runtime && result instanceof runtime.ffi.PyProxy) result.destroy();
         evaluation?.destroy();

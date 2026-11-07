@@ -3,6 +3,7 @@ import { python } from "@codemirror/lang-python";
 import { HighlightStyle, indentUnit, syntaxHighlighting } from "@codemirror/language";
 import { EditorView, keymap } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
+import type { PythonRequest, PythonResponse } from "./python-messages";
 
 declare const PYTHON_WORKER_URL: string;
 
@@ -17,7 +18,7 @@ declare const PYTHON_WORKER_URL: string;
         | {
               element: Element;
               finish: (message: string) => void;
-              receive: (data: { type: string; text: string }) => void;
+              receive: (data: PythonResponse) => void;
           }
         | undefined;
     const stopExecution = (message = "Stopped.") => {
@@ -187,7 +188,7 @@ declare const PYTHON_WORKER_URL: string;
                 const execution = {
                     element: example,
                     finish,
-                    receive: (data: { type: string; text: string }) => {
+                    receive: (data: PythonResponse) => {
                         switch (data.type) {
                             case "status":
                                 status.textContent = data.text;
@@ -247,6 +248,12 @@ declare const PYTHON_WORKER_URL: string;
                                     "Python reported an error. Edit the example and run again.",
                                 );
                                 break;
+                            default: {
+                                const unsupported: never = data;
+                                throw new Error(
+                                    `Unexpected Python response: ${unsupported}`,
+                                );
+                            }
                         }
                     },
                 };
@@ -262,7 +269,9 @@ declare const PYTHON_WORKER_URL: string;
                     if (!worker) {
                         const created = new Worker(workerURL, { type: "module" });
                         worker = created;
-                        created.onmessage = ({ data }) => {
+                        created.onmessage = ({
+                            data,
+                        }: MessageEvent<PythonResponse>) => {
                             if (worker === created) running?.receive(data);
                         };
                         created.onerror = () => {
@@ -270,7 +279,7 @@ declare const PYTHON_WORKER_URL: string;
                                 stopExecution("Python could not start. Run to retry.");
                         };
                     }
-                    worker.postMessage({ code });
+                    worker.postMessage({ code } satisfies PythonRequest);
                 } catch (error) {
                     stopExecution(
                         `${error instanceof Error ? error.message : String(error)}. Run to retry.`,
