@@ -1,3 +1,5 @@
+//! HTTP/2 connection admission, stream state and retained request-task ownership.
+
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::mem::replace;
@@ -414,10 +416,28 @@ pub(super) struct RequestTasks {
     retired_inputs: Vec<StreamId>,
 }
 
-struct RequestTask {
-    task: Option<JoinHandle<()>>,
-    cancellation: Option<RequestTaskCancellation>,
-    pending_cancel: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+/// Native wrapper ownership survives every cancellation wait.
+///
+/// Joining the wrapper does not establish Python cleanup completion: the
+/// admission's separate completion token still owns that obligation.
+enum RequestTask {
+    /// The scope still owns the native wrapper's join handle.
+    Live {
+        task: JoinHandle<()>,
+        cancellation: CancellationProgress,
+    },
+    /// Native joining finished; admission completion remains separately tracked.
+    Joined,
+}
+
+/// Cancellation policy is consumed once; a deferred receive owns its wait.
+enum CancellationProgress {
+    /// The input-retirement policy has not been consumed.
+    Armed(RequestTaskCancellation),
+    /// An outstanding receive must publish its resolution before native abort.
+    WaitingForReceive(Pin<Box<dyn Future<Output = ()> + Send>>),
+    /// Native abort has been requested; joining still owns completion.
+    AbortRequested,
 }
 
 pub(super) enum RequestTaskCancellation {
@@ -427,50 +447,71 @@ pub(super) enum RequestTaskCancellation {
 
 impl RequestTask {
     fn begin_cancel(&mut self) {
-        if self.task.is_none() || self.cancellation.is_none() {
+        let Self::Live { task, cancellation } = self else {
             return;
-        }
-        if let Some(RequestTaskCancellation::AfterPendingReceive(disconnect)) =
-            self.cancellation.take()
-        {
+        };
+        let policy = match replace(cancellation, CancellationProgress::AbortRequested) {
+            CancellationProgress::Armed(policy) => policy,
+            other @ (CancellationProgress::WaitingForReceive(_)
+            | CancellationProgress::AbortRequested) => {
+                *cancellation = other;
+                return;
+            },
+        };
+        if let RequestTaskCancellation::AfterPendingReceive(disconnect) = policy {
             disconnect.retire();
             if let Some(pending) = disconnect.pending_resolution() {
-                self.pending_cancel = Some(Box::pin(pending.wait()));
+                *cancellation = CancellationProgress::WaitingForReceive(Box::pin(pending.wait()));
             }
         }
-        if self.pending_cancel.is_none()
-            && let Some(task) = &self.task
-        {
+        if matches!(cancellation, CancellationProgress::AbortRequested) {
             task.abort();
         }
     }
 
     fn poll_cancellation(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if let Some(pending) = &mut self.pending_cancel {
-            std::task::ready!(pending.as_mut().poll(cx));
-            self.pending_cancel = None;
-            if let Some(task) = &self.task {
-                task.abort();
-            }
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
+        let Self::Live { task, cancellation } = self else {
+            return Poll::Pending;
+        };
+        let CancellationProgress::WaitingForReceive(pending) = cancellation else {
+            return Poll::Pending;
+        };
+        std::task::ready!(pending.as_mut().poll(cx));
+        *cancellation = CancellationProgress::AbortRequested;
+        task.abort();
+        Poll::Ready(())
     }
 
     async fn settle_cancellation(&mut self, log_format: crate::config::LogFormat) {
         self.begin_cancel();
-        if let Some(pending) = &mut self.pending_cancel {
-            pending.await;
-            self.pending_cancel = None;
-            if let Some(task) = &self.task {
+        if let Self::Live { task, cancellation } = self {
+            if let CancellationProgress::WaitingForReceive(pending) = cancellation {
+                pending.await;
+                *cancellation = CancellationProgress::AbortRequested;
                 task.abort();
             }
-        }
-        if let Some(task) = self.task.as_mut() {
             Self::report_join(log_format, task.await);
         }
-        self.task = None;
+        *self = Self::Joined;
+    }
+
+    fn retire_input(&self) {
+        if let Self::Live {
+            cancellation:
+                CancellationProgress::Armed(RequestTaskCancellation::AfterPendingReceive(input)),
+            ..
+        } = self
+        {
+            input.retire();
+        }
+    }
+
+    /// Transfer the native join without changing the admission's completion token.
+    fn into_join(self) -> Option<JoinHandle<()>> {
+        match self {
+            Self::Live { task, .. } => Some(task),
+            Self::Joined => None,
+        }
     }
 
     fn report_join(log_format: crate::config::LogFormat, joined: Result<(), JoinError>) {
@@ -528,10 +569,9 @@ impl RequestTasks {
     {
         debug_assert!(self.active.len() < self.limit);
         let task = tokio::spawn(future);
-        let previous = self.active.insert(stream_id, RequestTask {
-            task: Some(task),
-            cancellation: Some(cancellation),
-            pending_cancel: None,
+        let previous = self.active.insert(stream_id, RequestTask::Live {
+            task,
+            cancellation: CancellationProgress::Armed(cancellation),
         });
         debug_assert!(previous.is_none(), "HTTP/2 stream ids are never reused");
     }
@@ -574,13 +614,10 @@ impl RequestTasks {
     }
 
     fn take_completed_task(&mut self, stream_id: StreamId, joins: &mut Vec<JoinHandle<()>>) {
-        if let Some(mut request) = self.active.remove(&stream_id) {
-            if let Some(RequestTaskCancellation::AfterPendingReceive(input)) = &request.cancellation
-            {
-                input.retire();
-            }
+        if let Some(request) = self.active.remove(&stream_id) {
+            request.retire_input();
             self.retired_inputs.push(stream_id);
-            if let Some(task) = request.task.take() {
+            if let Some(task) = request.into_join() {
                 joins.push(task);
             }
         }
@@ -656,10 +693,8 @@ impl RequestTasks {
     }
 
     pub(super) fn retire_input(&self, stream_id: StreamId) {
-        if let Some(request) = self.active.get(&stream_id)
-            && let Some(RequestTaskCancellation::AfterPendingReceive(input)) = &request.cancellation
-        {
-            input.retire();
+        if let Some(request) = self.active.get(&stream_id) {
+            request.retire_input();
         }
     }
 
@@ -680,13 +715,13 @@ impl Drop for RequestTasks {
             reason = "order-independent: every task is aborted, and nothing observes which went first"
         )]
         for request in active.values() {
-            if let Some(task) = request.task.as_ref() {
+            if let RequestTask::Live { task, .. } = request {
                 task.abort();
             }
         }
         let active = active
             .into_values()
-            .filter_map(|mut request| request.task.take())
+            .filter_map(RequestTask::into_join)
             .collect::<Vec<_>>();
         Self::observe_join_handles(&self.runtime, self.log_format, active);
     }
