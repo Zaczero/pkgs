@@ -1,3 +1,5 @@
+//! HTTP/1 response framing and transport progress after shared response admission.
+
 use core::fmt::NumBuffer;
 use std::io;
 
@@ -60,32 +62,35 @@ pub(super) enum BodyFraming {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StreamingBodyFraming {
-    Idle,
+enum ResponseProgress {
+    /// No status-bearing action has reached the transport.
+    Awaiting,
+    /// A non-streaming response action has reached the transport.
+    NonStreaming,
+    /// A streamed response has committed chunked framing.
     Chunked,
+    /// A streamed response has committed its controller-checked Content-Length.
     KnownLength,
 }
 
 pub(super) struct H1ResponseState {
     close_after: bool,
-    streaming_framing: StreamingBodyFraming,
-    /// Whether any status-bearing response action has been lowered. The
-    /// connection loop needs this after a concurrent body-limit failure so
-    /// it does not emit a second status line; request logging lives elsewhere.
-    response_started: bool,
+    /// Committed response framing, including whether a status-bearing action
+    /// has reached this transport. The connection loop uses that fact after a
+    /// concurrent body-limit failure to avoid emitting a second status line.
+    progress: ResponseProgress,
 }
 
 impl H1ResponseState {
     pub(super) const fn new(close_after: bool) -> Self {
         Self {
             close_after,
-            streaming_framing: StreamingBodyFraming::Idle,
-            response_started: false,
+            progress: ResponseProgress::Awaiting,
         }
     }
 
     pub(super) const fn response_started(&self) -> bool {
-        self.response_started
+        !matches!(self.progress, ResponseProgress::Awaiting)
     }
 
     /// Fold the app's response-level connection request into the request's
@@ -111,7 +116,7 @@ impl H1ResponseState {
     where
         W: AsyncWrite + Unpin,
     {
-        self.response_started = true;
+        self.progress = ResponseProgress::NonStreaming;
         write_empty_response(writer, config, status, close_after).await
     }
 }
@@ -164,7 +169,7 @@ where
 
 impl H1ResponseState {
     async fn write_streaming_body<W>(
-        &mut self,
+        &self,
         writer: &mut BufWriter<W>,
         body: &[u8],
     ) -> Result<(), H2CornError>
@@ -174,20 +179,22 @@ impl H1ResponseState {
         if body.is_empty() {
             return Ok(());
         }
-        match &mut self.streaming_framing {
-            StreamingBodyFraming::Chunked => write_chunk(writer, body).await,
+        match self.progress {
+            ResponseProgress::Chunked => write_chunk(writer, body).await,
             // The shared response controller has already checked the declared
             // length before this transport receives the action.
-            StreamingBodyFraming::KnownLength => {
+            ResponseProgress::KnownLength => {
                 writer.write_all(body).await?;
                 Ok(())
             },
-            StreamingBodyFraming::Idle => unreachable!("body follows response start"),
+            ResponseProgress::Awaiting | ResponseProgress::NonStreaming => {
+                unreachable!("body follows streaming response start")
+            },
         }
     }
 
     async fn write_streaming_file<W>(
-        &mut self,
+        &self,
         writer: &mut BufWriter<W>,
         segment: FileSegment,
     ) -> Result<(), H2CornError>
@@ -206,10 +213,12 @@ impl H1ResponseState {
             }
             let chunk = streamer.remaining();
             if !chunk.is_empty() {
-                match &mut self.streaming_framing {
-                    StreamingBodyFraming::Chunked => write_chunk(writer, chunk).await?,
-                    StreamingBodyFraming::KnownLength => writer.write_all(chunk).await?,
-                    StreamingBodyFraming::Idle => unreachable!("path follows response start"),
+                match self.progress {
+                    ResponseProgress::Chunked => write_chunk(writer, chunk).await?,
+                    ResponseProgress::KnownLength => writer.write_all(chunk).await?,
+                    ResponseProgress::Awaiting | ResponseProgress::NonStreaming => {
+                        unreachable!("path follows streaming response start")
+                    },
                 }
                 streamer.consume(chunk.len());
             }
@@ -225,12 +234,14 @@ impl H1ResponseState {
     where
         W: WriteTarget,
     {
-        match self.streaming_framing {
-            StreamingBodyFraming::Chunked => finish_chunked_response(writer).await?,
+        match self.progress {
+            ResponseProgress::Chunked => finish_chunked_response(writer).await?,
             // The controller emits Finish only after it has checked the final
             // byte count, so known-length framing has no local terminal work.
-            StreamingBodyFraming::KnownLength => writer.flush().await?,
-            StreamingBodyFraming::Idle => unreachable!("finish follows response start"),
+            ResponseProgress::KnownLength => writer.flush().await?,
+            ResponseProgress::Awaiting | ResponseProgress::NonStreaming => {
+                unreachable!("finish follows streaming response start")
+            },
         }
         if self.close_after {
             writer.get_mut().shutdown().await?;
@@ -255,7 +266,7 @@ impl H1ResponseState {
             // reaching this arm means the application invented the message.
             ResponseAction::EarlyHint(_) => Ok(()),
             ResponseAction::Final { mut start, body } => {
-                self.response_started = true;
+                self.progress = ResponseProgress::NonStreaming;
                 let directive = start.directive();
                 self.close_after |= directive == ResponseConnectionDirective::Close;
                 start.apply_default_headers(config);
@@ -270,15 +281,14 @@ impl H1ResponseState {
                 mut start,
                 expects_trailers,
             } => {
-                self.response_started = true;
                 let directive = start.directive();
                 self.close_after |= directive == ResponseConnectionDirective::Close;
                 let length = start.prepare_streaming(&config.response_headers, expects_trailers);
                 let (status, headers) = start.into_status_headers();
-                self.streaming_framing = if length.is_some() {
-                    StreamingBodyFraming::KnownLength
+                self.progress = if length.is_some() {
+                    ResponseProgress::KnownLength
                 } else {
-                    StreamingBodyFraming::Chunked
+                    ResponseProgress::Chunked
                 };
                 write_response_head(
                     writer,
@@ -296,7 +306,7 @@ impl H1ResponseState {
                 finish_chunked_with_trailers(writer, &trailers).await
             },
             ResponseAction::InternalError => {
-                self.response_started = true;
+                self.progress = ResponseProgress::NonStreaming;
                 write_empty_response(writer, config, status_code::INTERNAL_SERVER_ERROR, true).await
             },
             // Nothing to write: an HTTP/1 response the application abandoned
@@ -720,8 +730,8 @@ mod tests {
     use tokio::net::tcp::OwnedWriteHalf;
 
     use super::{
-        FileTransferMode, H1ResponseState, PATHSEND_SENDFILE_MIN, ResponseBuf,
-        StreamingBodyFraming, append_status_line,
+        FileTransferMode, H1ResponseState, PATHSEND_SENDFILE_MIN, ResponseBuf, ResponseProgress,
+        append_status_line,
     };
     use crate::http::response::FileSegment;
     use crate::http::types::{HttpStatusCode, common_status_codes, status_code};
@@ -860,7 +870,7 @@ mod tests {
     #[tokio::test]
     async fn a_mixed_streaming_body_does_not_flush_between_its_segments() {
         let mut state = H1ResponseState::new(false);
-        state.streaming_framing = StreamingBodyFraming::Chunked;
+        state.progress = ResponseProgress::Chunked;
         let mut writer = BufWriter::new(RecordingWriter::default());
 
         let payload = b"file contents";
