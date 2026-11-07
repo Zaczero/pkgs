@@ -1,3 +1,5 @@
+//! Local projection selection and jointly owned source/projected refinement.
+
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
@@ -40,11 +42,15 @@ pub(crate) struct PreparedLocalInput {
     /// First-occurrence members when the source contains repeated shared subtrees.
     source_members: Option<Shape>,
     projected_original: Shape,
-    /// Source-chart sequences with inserted samples where refinement was needed.
-    source_refined: Option<Shape>,
-    projected_refined: Option<Shape>,
-    /// Edge lineage retained only for refined chains used by minimum clearance.
-    refined_chains: Vec<RefinedChainProvenance>,
+    refined: Option<RefinedLocalInput>,
+}
+
+/// Refined source and its projection share the lineage of inserted samples.
+struct RefinedLocalInput {
+    source: Shape,
+    projected: Shape,
+    /// Edge lineage retained for refined chains used by minimum clearance.
+    chains: Vec<RefinedChainProvenance>,
 }
 
 impl PreparedLocalInput {
@@ -138,9 +144,7 @@ impl PreparedLocalInput {
                 frame,
                 source_members,
                 projected_original,
-                source_refined: None,
-                projected_refined: None,
-                refined_chains: Vec::new(),
+                refined: None,
             }));
         }
 
@@ -171,9 +175,7 @@ impl PreparedLocalInput {
                 frame,
                 source_members,
                 projected_original,
-                source_refined: None,
-                projected_refined: None,
-                refined_chains: Vec::new(),
+                refined: None,
             }));
         }
 
@@ -248,12 +250,16 @@ impl PreparedLocalInput {
             Ok(Some(refined))
         };
         let refined_source = shape.map_chains(&mut refine_chain)?;
-        let (source_refined, projected_refined) = if refined_any_chain {
+        let refined = if refined_any_chain {
             let projected = transform_at(&refined_source, source_crs, &local.definition, state)
                 .map_err(|error| local.annotate_error(error))?;
-            (Some(refined_source), Some(projected))
+            Some(RefinedLocalInput {
+                source: refined_source,
+                projected,
+                chains: refined_chains,
+            })
         } else {
-            (None, None)
+            None
         };
 
         Ok(Some(Self {
@@ -261,9 +267,7 @@ impl PreparedLocalInput {
             frame,
             source_members,
             projected_original,
-            source_refined,
-            projected_refined,
-            refined_chains,
+            refined,
         }))
     }
 
@@ -286,19 +290,21 @@ impl PreparedLocalInput {
 
     /// Projected input with certified chart-edge refinement for boundary work.
     pub(crate) fn projected_working(&self) -> &Shape {
-        self.projected_refined
+        self.refined
             .as_ref()
-            .unwrap_or(&self.projected_original)
+            .map_or(&self.projected_original, |refined| &refined.projected)
     }
 
     pub(super) fn source_working<'a>(&'a self, original: &'a Shape) -> &'a Shape {
-        self.source_refined
+        self.refined
             .as_ref()
-            .unwrap_or_else(|| self.source_original(original))
+            .map_or_else(|| self.source_original(original), |refined| &refined.source)
     }
 
     pub(super) fn refined_chains(&self) -> &[RefinedChainProvenance] {
-        &self.refined_chains
+        self.refined
+            .as_ref()
+            .map_or(&[], |refined| refined.chains.as_slice())
     }
 
     pub(super) fn restored_result_fits(
