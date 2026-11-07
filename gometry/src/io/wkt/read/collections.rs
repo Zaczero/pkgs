@@ -7,14 +7,8 @@ impl WktParser<'_> {
     pub(super) fn parse_geometry_collection_body(
         &mut self,
         depth: usize,
-        header: &WktHeader,
-        inherited_axes: Option<CoordinateAxes>,
+        child_axes: Option<CoordinateAxes>,
     ) -> Result<Shape> {
-        let child_axes = if header.axes_explicit {
-            Some(header.axes)
-        } else {
-            inherited_axes
-        };
         if self.at_parenthesis_close()? {
             return self
                 .fail("empty parenthesized WKT member list; use EMPTY for an empty geometry");
@@ -474,16 +468,17 @@ impl WktParser<'_> {
 pub(super) fn resolve_wkt_member_axes(
     header: &WktHeader,
     inherited_axes: Option<CoordinateAxes>,
-) -> Result<CoordinateAxes> {
-    if header.axes_explicit {
+) -> Result<Option<CoordinateAxes>> {
+    if let Some(tag) = header.axes {
         if let Some(outer) = inherited_axes
-            && header.axes != outer
+            && tag.axes != outer
         {
             return Err(IoError::wkt(
                 "WKT geometry collection member dimensional tag conflicts with the collection",
-            ));
+            )
+            .with_parse_position(tag.position));
         }
-        return Ok(header.axes);
+        return Ok(Some(tag.axes));
     }
-    Ok(inherited_axes.unwrap_or(header.axes))
+    Ok(inherited_axes)
 }

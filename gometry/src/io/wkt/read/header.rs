@@ -1,4 +1,7 @@
-use super::{CoordinateAxes, GeometryKind, IoError, ParseFormat, Result, WktHeader, WktParser};
+use super::{
+    CoordinateAxes, GeometryKind, IoError, ParseFormat, Result, WktDimensionalTag, WktHeader,
+    WktParser,
+};
 
 impl WktParser<'_> {
     pub(super) fn infer_axes(
@@ -158,14 +161,12 @@ pub(super) fn parse_wkt_header(
         .checked_add(keyword_len)
         .and_then(|position| position.checked_add(leading_rest_whitespace))
         .ok_or_else(|| header_error(leading_whitespace, "WKT input position overflow".into()))?;
-    let (mut axes, mut axes_explicit) =
-        compact_axes.map_or((CoordinateAxes::XY, false), |compact| (compact, true));
     let compact_axes_length = match compact_axes {
         Some(CoordinateAxes::XYZM) => 2,
         Some(_) => 1,
         None => 0,
     };
-    let mut axes_position = if compact_axes.is_some() {
+    let mut axes = if let Some(axes) = compact_axes {
         let suffix_start = keyword_len
             .checked_sub(compact_axes_length)
             .ok_or_else(|| {
@@ -179,7 +180,10 @@ pub(super) fn parse_wkt_header(
             .ok_or_else(|| {
                 header_error(leading_whitespace, "WKT input position overflow".into())
             })?;
-        Some(checked_wkt_position(input_offset, position)?)
+        Some(WktDimensionalTag {
+            axes,
+            position: checked_wkt_position(input_offset, position)?,
+        })
     } else {
         None
     };
@@ -188,7 +192,7 @@ pub(super) fn parse_wkt_header(
         .filter(|_| !rest.starts_with("EMPTY"))
     {
         if axis_len > 0 {
-            if axes_explicit {
+            if axes.is_some() {
                 return Err(header_error(
                     rest_position,
                     "invalid WKT dimensional tag".into(),
@@ -197,7 +201,7 @@ pub(super) fn parse_wkt_header(
             let axis = rest
                 .get(..axis_len)
                 .ok_or_else(|| header_error(rest_position, "invalid WKT dimensional tag".into()))?;
-            axes = if axis.eq_ignore_ascii_case("Z") {
+            let dimensional_axes = if axis.eq_ignore_ascii_case("Z") {
                 CoordinateAxes::XYZ
             } else if axis.eq_ignore_ascii_case("M") {
                 CoordinateAxes::XYM
@@ -209,8 +213,10 @@ pub(super) fn parse_wkt_header(
                     "invalid WKT dimensional tag".into(),
                 ));
             };
-            axes_explicit = true;
-            axes_position = Some(checked_wkt_position(input_offset, rest_position)?);
+            axes = Some(WktDimensionalTag {
+                axes: dimensional_axes,
+                position: checked_wkt_position(input_offset, rest_position)?,
+            });
             let after_axis = rest
                 .get(axis_len..)
                 .ok_or_else(|| header_error(rest_position, "invalid WKT dimensional tag".into()))?;
@@ -235,8 +241,6 @@ pub(super) fn parse_wkt_header(
         return Ok(WktHeader {
             geometry_type,
             axes,
-            axes_explicit,
-            axes_position,
             body: None,
         });
     }
@@ -254,8 +258,6 @@ pub(super) fn parse_wkt_header(
     Ok(WktHeader {
         geometry_type,
         axes,
-        axes_explicit,
-        axes_position,
         body: Some(()),
     })
 }

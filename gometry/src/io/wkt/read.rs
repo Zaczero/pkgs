@@ -1,3 +1,5 @@
+//! WKT cursor progression and geometry admission with inherited or explicit axes.
+
 #[cfg(test)]
 use std::cell::Cell;
 
@@ -33,10 +35,15 @@ struct WktParser<'a> {
 
 struct WktHeader {
     geometry_type: GeometryKind,
-    axes: CoordinateAxes,
-    axes_explicit: bool,
-    axes_position: Option<usize>,
+    axes: Option<WktDimensionalTag>,
     body: Option<()>,
+}
+
+/// An admitted explicit dimensional tag and its byte offset in the input.
+#[derive(Clone, Copy)]
+struct WktDimensionalTag {
+    axes: CoordinateAxes,
+    position: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -81,21 +88,17 @@ impl<'a> WktParser<'a> {
         let header = self
             .read_header(parent_scope)
             .map_err(|error| self.position_error(error))?;
-        let axes = match resolve_wkt_member_axes(&header, inherited_axes) {
-            Ok(axes) => axes,
-            Err(error) => {
-                let position = header.axes_position.unwrap_or_else(|| self.position());
-                return Err(error.with_parse_position(position));
-            },
-        };
-        let axes_fixed = header.axes_explicit || inherited_axes.is_some();
+        let axes = resolve_wkt_member_axes(&header, inherited_axes)?;
         if header.body.is_none() {
             self.check_parent_boundary(parent_scope)?;
-            return Ok(Shape::typed_empty(header.geometry_type, axes));
+            return Ok(Shape::typed_empty(
+                header.geometry_type,
+                axes.unwrap_or(CoordinateAxes::XY),
+            ));
         }
 
         let body_depth = self.parenthesis_depth;
-        let result = self.parse_body(header.geometry_type, axes, axes_fixed, depth, &header);
+        let result = self.parse_body(header.geometry_type, axes, depth);
         let shape = match result {
             Ok(shape) => shape,
             Err(error) => {
@@ -138,45 +141,34 @@ impl<'a> WktParser<'a> {
     fn parse_body(
         &mut self,
         geometry_type: GeometryKind,
-        axes: CoordinateAxes,
-        axes_fixed: bool,
+        axes: Option<CoordinateAxes>,
         depth: usize,
-        header: &WktHeader,
     ) -> Result<Shape> {
+        let default_axes = axes.unwrap_or(CoordinateAxes::XY);
         match geometry_type {
-            GeometryKind::GeometryCollection => {
-                self.parse_geometry_collection_body(depth, header, axes_fixed.then_some(axes))
-            },
-            GeometryKind::MultiPoint => {
-                self.parse_multi_point_body(axes_fixed.then_some(axes), axes)
-            },
-            GeometryKind::MultiLineString => {
-                self.parse_multi_line_body(axes_fixed.then_some(axes), axes)
-            },
-            GeometryKind::MultiPolygon => {
-                self.parse_multi_polygon_body(axes_fixed.then_some(axes), axes)
-            },
+            GeometryKind::GeometryCollection => self.parse_geometry_collection_body(depth, axes),
+            GeometryKind::MultiPoint => self.parse_multi_point_body(axes, default_axes),
+            GeometryKind::MultiLineString => self.parse_multi_line_body(axes, default_axes),
+            GeometryKind::MultiPolygon => self.parse_multi_polygon_body(axes, default_axes),
             GeometryKind::Point => {
-                let axes = if axes_fixed {
-                    axes
-                } else {
-                    self.infer_axes(false, false)?
+                let axes = match axes {
+                    Some(axes) => axes,
+                    None => self.infer_axes(false, false)?,
                 };
                 let point = self.parse_coordinate(axes, false)?;
                 let point = validate_wkt_point(point)?;
                 Ok(Shape::Point(point))
             },
             GeometryKind::LineString => {
-                let axes = if axes_fixed {
-                    axes
-                } else {
-                    self.infer_axes(true, true)?
+                let axes = match axes {
+                    Some(axes) => axes,
+                    None => self.infer_axes(true, true)?,
                 };
                 let coordinates = self.parse_coordinate_sequence(axes, true)?;
                 Ok(Shape::LineString(LineSeq::try_new(coordinates)?))
             },
             GeometryKind::Polygon => {
-                let mut polygon_axes = axes_fixed.then_some(axes);
+                let mut polygon_axes = axes;
                 let polygon = self.parse_polygon_rings(&mut polygon_axes)?;
                 Ok(Shape::Polygon(polygon))
             },
