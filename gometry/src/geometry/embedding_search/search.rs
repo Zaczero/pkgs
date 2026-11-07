@@ -1,3 +1,5 @@
+//! Resumable local solution streams and their globally checked Cartesian product.
+
 use std::cmp::Ordering;
 use std::hash::Hash;
 
@@ -18,8 +20,15 @@ pub(super) struct ClassSearchState<C, K> {
     pub(super) selected: Vec<Option<C>>,
     pub(super) selected_keys: Vec<Option<K>>,
     pub(super) used_keys: HashSet<K>,
-    pub(super) yielded: bool,
-    pub(super) exhausted: bool,
+    pub(super) progress: ClassProgress,
+}
+
+/// Whether a local solution stream starts, resumes after a yield, or is drained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ClassProgress {
+    Searching,
+    Yielded,
+    Exhausted,
 }
 
 impl<C: Copy, K: Copy + Eq + Hash> ClassSearchState<C, K> {
@@ -39,8 +48,7 @@ impl<C: Copy, K: Copy + Eq + Hash> ClassSearchState<C, K> {
             selected: vec![None; class.variables.len()],
             selected_keys: vec![None; class.variables.len()],
             used_keys: try_hash_set_with_capacity(candidate_count)?,
-            yielded: false,
-            exhausted: false,
+            progress: ClassProgress::Searching,
         })
     }
 
@@ -52,8 +60,7 @@ impl<C: Copy, K: Copy + Eq + Hash> ClassSearchState<C, K> {
         self.selected.fill(None);
         self.selected_keys.fill(None);
         self.used_keys.clear();
-        self.yielded = false;
-        self.exhausted = false;
+        self.progress = ClassProgress::Searching;
         Ok(())
     }
 
@@ -87,19 +94,18 @@ impl<C: Copy, K: Copy + Eq + Hash> ClassSearchState<C, K> {
     where
         P: Problem<Key = K, Candidate = C>,
     {
-        if self.exhausted {
-            return Ok(None);
-        }
         let variable_count = class.variables.len();
 
-        let mut rank = if self.yielded {
-            let last = variable_count.wrapping_sub(1);
-            self.unassign(last, account)?;
-            account.charge_into_error(1)?;
-            self.yielded = false;
-            last
-        } else {
-            0
+        let mut rank = match self.progress {
+            ClassProgress::Exhausted => return Ok(None),
+            ClassProgress::Yielded => {
+                let last = variable_count.wrapping_sub(1);
+                self.unassign(last, account)?;
+                account.charge_into_error(1)?;
+                self.progress = ClassProgress::Searching;
+                last
+            },
+            ClassProgress::Searching => 0,
         };
 
         loop {
@@ -119,7 +125,7 @@ impl<C: Copy, K: Copy + Eq + Hash> ClassSearchState<C, K> {
                     .expect("rank is within the class search state") = 0;
                 if rank == 0 {
                     account.charge_into_error(1)?;
-                    self.exhausted = true;
+                    self.progress = ClassProgress::Exhausted;
                     return Ok(None);
                 }
                 rank = rank.wrapping_sub(1);
@@ -166,7 +172,7 @@ impl<C: Copy, K: Copy + Eq + Hash> ClassSearchState<C, K> {
             }
             if rank.wrapping_add(1) == variable_count {
                 account.charge_product_into_error(variable_count, 2)?;
-                self.yielded = true;
+                self.progress = ClassProgress::Yielded;
                 let mut solution = Vec::with_capacity(variable_count);
                 for value in &self.selected {
                     solution

@@ -554,7 +554,7 @@ fn option_exhaustion_refusal_precedes_digit_reset() {
     ));
     assert_eq!(account.spent_ticks, 16);
     assert_eq!(state.next_candidate, [1]);
-    assert!(!state.exhausted);
+    assert_eq!(state.progress, ClassProgress::Searching);
     assert_eq!(problem.local_calls.get(), 0);
 }
 
@@ -571,7 +571,7 @@ fn reset_refusal_leaves_the_current_local_solution_intact() {
     state.selected[0] = Some(7);
     state.selected_keys[0] = Some(7);
     state.used_keys.insert(7);
-    state.yielded = true;
+    state.progress = ClassProgress::Yielded;
     let mut account = EvaluationBudget::new("search_test", 1).unwrap();
     account.limit = 1;
     account.spent_ticks = 14;
@@ -591,8 +591,7 @@ fn reset_refusal_leaves_the_current_local_solution_intact() {
     assert_eq!(state.selected, [Some(7)]);
     assert_eq!(state.selected_keys, [Some(7)]);
     assert!(state.used_keys.contains(&7));
-    assert!(state.yielded);
-    assert!(!state.exhausted);
+    assert_eq!(state.progress, ClassProgress::Yielded);
 }
 
 #[test]
@@ -626,7 +625,7 @@ fn solution_copy_refusal_does_not_mark_the_stream_as_yielded() {
     assert_eq!(state.selected, [Some(7)]);
     assert_eq!(state.selected_keys, [Some(7)]);
     assert!(state.used_keys.contains(&7));
-    assert!(!state.yielded);
+    assert_eq!(state.progress, ClassProgress::Searching);
     assert_eq!(problem.local_calls.get(), 1);
 }
 
