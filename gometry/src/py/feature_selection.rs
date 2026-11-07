@@ -78,9 +78,14 @@ impl RowContainer for FeatureSelection {
     freelist = 4
 )]
 pub(crate) struct FeatureIterator {
-    source: Option<FeatureSelection>,
-    factory: Option<Py<PyAny>>,
+    source: Option<FeatureIteratorSource>,
     state: RowIterState,
+}
+
+/// Snapshot and scalar factory retained and cleared as one iterator owner.
+struct FeatureIteratorSource {
+    selection: FeatureSelection,
+    factory: Py<PyAny>,
 }
 
 #[pymethods]
@@ -90,18 +95,22 @@ impl FeatureIterator {
     }
 
     fn __length_hint__(&self) -> usize {
-        self.source
-            .as_ref()
-            .map_or(0, |source| self.state.length_hint(source.row_count()))
+        self.source.as_ref().map_or(0, |source| {
+            self.state.length_hint(source.selection.row_count())
+        })
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let (Some(source), Some(factory)) = (&self.source, &self.factory) else {
+        let Some(source) = &self.source else {
             return Ok(None);
         };
         self.state
-            .next_row(source.row_count())
-            .map(|row| source.scalar_with_factory(py, row, factory.bind(py)))
+            .next_row(source.selection.row_count())
+            .map(|row| {
+                source
+                    .selection
+                    .scalar_with_factory(py, row, source.factory.bind(py))
+            })
             .transpose()
     }
 
@@ -111,20 +120,20 @@ impl FeatureIterator {
     )]
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         if let Some(source) = &self.source {
-            visit.call(&source.properties)?;
-            visit.call(&source.ids)?;
-            visit.call(&source.id_column)?;
+            visit.call(&source.selection.properties)?;
+            visit.call(&source.selection.ids)?;
+            visit.call(&source.selection.id_column)?;
+            visit.call(&source.factory)?;
         }
-        visit.call(&self.factory)
+        Ok(())
     }
 
     fn __clear__(slf: &Bound<'_, Self>) {
-        let (source, factory) = {
+        let source = {
             let mut borrowed = slf.borrow_mut();
-            (borrowed.source.take(), borrowed.factory.take())
+            borrowed.source.take()
         };
         drop(source);
-        drop(factory);
     }
 }
 
@@ -137,13 +146,15 @@ pub(crate) fn iter_feature_rows(
 ) -> PyResult<Py<FeatureIterator>> {
     let factory = feature_type(py)?.getattr("_from_snapshot")?.unbind();
     Py::new(py, FeatureIterator {
-        source: Some(FeatureSelection {
-            geometries: geometries.get().clone(),
-            properties: properties.clone().unbind(),
-            ids: ids.clone().unbind(),
-            id_column: None,
+        source: Some(FeatureIteratorSource {
+            selection: FeatureSelection {
+                geometries: geometries.get().clone(),
+                properties: properties.clone().unbind(),
+                ids: ids.clone().unbind(),
+                id_column: None,
+            },
+            factory,
         }),
-        factory: Some(factory),
         state: RowIterState::new(false),
     })
 }
