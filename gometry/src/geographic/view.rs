@@ -1,3 +1,5 @@
+//! Geographic admission views and operation-local shared-collection ownership.
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::marker::PhantomData;
@@ -22,51 +24,64 @@ const INLINE_MEMBER_DEPTH: usize = 4;
 /// leave all owner storage empty.
 #[derive(Default)]
 pub(crate) struct GeographicCollectionOwners<'owner> {
-    inline: Option<ShapeOwnerKey>,
-    hashed: Option<HashSet<ShapeOwnerKey>>,
-    entropy_fallback: Option<BTreeSet<ShapeOwnerKey>>,
-    entropy_error: Option<crate::error::Error>,
+    storage: CollectionOwnerStorage,
     _owner: PhantomData<&'owner Shape>,
+}
+
+/// One membership representation, promoted only when another owner arrives.
+#[derive(Default)]
+enum CollectionOwnerStorage {
+    #[default]
+    Empty,
+    Inline(ShapeOwnerKey),
+    Hashed(HashSet<ShapeOwnerKey>),
+    /// Ordered membership remains usable while its entropy error is reported.
+    Ordered {
+        owners: BTreeSet<ShapeOwnerKey>,
+        entropy_error: Option<crate::error::Error>,
+    },
 }
 
 impl GeographicCollectionOwners<'_> {
     pub(crate) fn observe(&mut self, key: ShapeOwnerKey) -> bool {
-        if let Some(owners) = self.hashed.as_mut() {
-            return owners.insert(key);
-        }
-        if let Some(owners) = self.entropy_fallback.as_mut() {
-            return owners.insert(key);
-        }
-        let Some(first) = self.inline else {
-            self.inline = Some(key);
-            return true;
+        let first = match &mut self.storage {
+            CollectionOwnerStorage::Empty => {
+                self.storage = CollectionOwnerStorage::Inline(key);
+                return true;
+            },
+            CollectionOwnerStorage::Inline(first) if *first == key => return false,
+            CollectionOwnerStorage::Inline(first) => *first,
+            CollectionOwnerStorage::Hashed(owners) => return owners.insert(key),
+            CollectionOwnerStorage::Ordered { owners, .. } => return owners.insert(key),
         };
-        if first == key {
-            return false;
-        }
         match crate::collections::collection_hash_state() {
             Ok(state) => {
                 let mut owners = HashSet::with_capacity_and_hasher(2, state.clone());
                 let _ = owners.insert(first);
                 let first = owners.insert(key);
-                self.inline = None;
-                self.hashed = Some(owners);
+                self.storage = CollectionOwnerStorage::Hashed(owners);
                 first
             },
             Err(error) => {
                 let mut owners = BTreeSet::new();
                 let _ = owners.insert(first);
                 let first = owners.insert(key);
-                self.inline = None;
-                self.entropy_fallback = Some(owners);
-                self.entropy_error = Some(error);
+                self.storage = CollectionOwnerStorage::Ordered {
+                    owners,
+                    entropy_error: Some(error),
+                };
                 first
             },
         }
     }
 
     pub(crate) const fn take_entropy_error(&mut self) -> Option<crate::error::Error> {
-        self.entropy_error.take()
+        match &mut self.storage {
+            CollectionOwnerStorage::Ordered { entropy_error, .. } => entropy_error.take(),
+            CollectionOwnerStorage::Empty
+            | CollectionOwnerStorage::Inline(_)
+            | CollectionOwnerStorage::Hashed(_) => None,
+        }
     }
 }
 
