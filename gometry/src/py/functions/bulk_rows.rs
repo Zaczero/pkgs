@@ -1,3 +1,8 @@
+//! Attached row acquisition, detached parsing and shared-frame admission.
+//!
+//! An acquisition failure stays pending while its already-owned prefix is
+//! parsed, preserving the earlier row's error precedence.
+
 use std::num::NonZeroU32;
 
 use pyo3::prelude::*;
@@ -36,9 +41,24 @@ pub(crate) struct StreamedSridRow {
 struct BulkState {
     rows: crate::array::StreamingShapes,
     first_crs: SharedRowCrs,
-    first_epoch: Option<f64>,
-    have_present_row: bool,
+    epoch: EpochAgreement,
     fallback: Option<Crs>,
+}
+
+/// A first present row establishes epoch absence as well as epoch presence.
+enum EpochAgreement {
+    Unseen,
+    Established(Option<f64>),
+}
+
+impl EpochAgreement {
+    /// The agreed epoch for publication; an all-missing input has none.
+    const fn value(self) -> Option<f64> {
+        match self {
+            Self::Unseen => None,
+            Self::Established(epoch) => epoch,
+        }
+    }
 }
 
 impl BulkState {
@@ -67,17 +87,18 @@ impl BulkState {
             .into());
         }
         if explicit_epoch.is_none() {
-            if !self.have_present_row {
-                self.first_epoch = epoch;
-                self.have_present_row = true;
-            } else if self.first_epoch != epoch {
-                return Err(FrameError::SharedEpoch {
-                    context: crs_context.unwrap_or("GeometryArray").to_owned().into(),
-                    index: row,
-                    first: self.first_epoch,
-                    other: epoch,
-                }
-                .into());
+            match &mut self.epoch {
+                EpochAgreement::Unseen => self.epoch = EpochAgreement::Established(epoch),
+                EpochAgreement::Established(first) if *first != epoch => {
+                    return Err(FrameError::SharedEpoch {
+                        context: crs_context.unwrap_or("GeometryArray").to_owned().into(),
+                        index: row,
+                        first: *first,
+                        other: epoch,
+                    }
+                    .into());
+                },
+                EpochAgreement::Established(_) => {},
             }
         }
         Ok(())
@@ -107,8 +128,7 @@ where
     let mut state = BulkState {
         rows: crate::array::StreamingShapes::with_capacity(0, row_capacity),
         first_crs: SharedRowCrs::Unseen,
-        first_epoch: None,
-        have_present_row: false,
+        epoch: EpochAgreement::Unseen,
         fallback,
     };
     for (row, item) in iter.enumerate() {
@@ -163,15 +183,14 @@ where
     let BulkState {
         rows,
         first_crs,
-        first_epoch,
+        epoch,
         fallback,
-        ..
     } = state;
     let result = py.detach(move || {
         iter_detach_finalize(
             rows,
             first_crs,
-            first_epoch,
+            epoch.value(),
             fallback,
             explicit_epoch,
             crs_context,
@@ -196,8 +215,7 @@ pub(crate) fn stream_bulk<'py>(
     let mut state = BulkState {
         rows: crate::array::StreamingShapes::with_capacity(0, row_capacity),
         first_crs: SharedRowCrs::Unseen,
-        first_epoch: None,
-        have_present_row: false,
+        epoch: EpochAgreement::Unseen,
         fallback,
     };
     for (row, item) in iter.enumerate() {
@@ -219,7 +237,7 @@ pub(crate) fn stream_bulk<'py>(
     py_finish_attached(
         state.rows,
         state.first_crs,
-        state.first_epoch,
+        state.epoch.value(),
         state.fallback,
         explicit_epoch,
         crs_context,
@@ -271,8 +289,17 @@ struct SridBulkState {
 
 struct AcquiredChunk<T> {
     rows: Vec<(usize, T)>,
-    error: Option<(usize, PyErr)>,
-    finished: bool,
+    boundary: ChunkBoundary,
+}
+
+/// What follows the owned prefix, observed before detached parsing begins.
+enum ChunkBoundary {
+    /// The chunk is full; acquisition may continue after parsing it.
+    More,
+    /// The source iterator is exhausted.
+    End,
+    /// This acquisition failed at the logical row after the owned prefix.
+    Failed { row: usize, error: PyErr },
 }
 
 fn acquire_owned_chunk<'py, T>(
@@ -285,8 +312,7 @@ fn acquire_owned_chunk<'py, T>(
         let Some(item) = iter.next() else {
             return AcquiredChunk {
                 rows,
-                error: None,
-                finished: true,
+                boundary: ChunkBoundary::End,
             };
         };
         let item = match item {
@@ -294,16 +320,14 @@ fn acquire_owned_chunk<'py, T>(
             Err(error) => {
                 return AcquiredChunk {
                     rows,
-                    error: Some((row, error)),
-                    finished: false,
+                    boundary: ChunkBoundary::Failed { row, error },
                 };
             },
         };
         if let Err(error) = crate::check_python_signals(item.py(), row) {
             return AcquiredChunk {
                 rows,
-                error: Some((row, error)),
-                finished: false,
+                boundary: ChunkBoundary::Failed { row, error },
             };
         }
         let owned = match own_row(&item, row) {
@@ -311,8 +335,7 @@ fn acquire_owned_chunk<'py, T>(
             Err(error) => {
                 return AcquiredChunk {
                     rows,
-                    error: Some((row, error)),
-                    finished: false,
+                    boundary: ChunkBoundary::Failed { row, error },
                 };
             },
         };
@@ -320,8 +343,7 @@ fn acquire_owned_chunk<'py, T>(
     }
     AcquiredChunk {
         rows,
-        error: None,
-        finished: false,
+        boundary: ChunkBoundary::More,
     }
 }
 
@@ -341,11 +363,8 @@ where
     let mut iter = iter;
     let mut first_row = 0;
     loop {
-        let AcquiredChunk {
-            rows,
-            error,
-            finished,
-        } = acquire_owned_chunk(&mut iter, &mut own_row, first_row);
+        let AcquiredChunk { rows, boundary } =
+            acquire_owned_chunk(&mut iter, &mut own_row, first_row);
         let acquired = rows.len();
         // A failed next acquisition stays pending until this prefix has had its
         // chance to produce the earlier row error.
@@ -353,11 +372,12 @@ where
             let parse = &parse_chunk;
             state = py.detach(move || parse(state, rows))?;
         }
-        if let Some((row, error)) = error {
-            return Err(crate::note_array_row(error, row));
-        }
-        if finished {
-            return Ok(state);
+        match boundary {
+            ChunkBoundary::Failed { row, error } => {
+                return Err(crate::note_array_row(error, row));
+            },
+            ChunkBoundary::End => return Ok(state),
+            ChunkBoundary::More => {},
         }
         // Both callers retain every source row in `StreamingShapes`, whose
         // addressable storage bounds this ordinal before it can wrap.
@@ -478,8 +498,7 @@ where
     let state = BulkState {
         rows: crate::array::StreamingShapes::with_capacity(0, row_capacity),
         first_crs: SharedRowCrs::Unseen,
-        first_epoch: None,
-        have_present_row: false,
+        epoch: EpochAgreement::Unseen,
         fallback,
     };
     let state = process_owned_chunks(py, iter, own_row, state, move |state, chunk| {
@@ -489,7 +508,7 @@ where
         iter_detach_finalize(
             state.rows,
             state.first_crs,
-            state.first_epoch,
+            state.epoch.value(),
             state.fallback,
             explicit_epoch,
             crs_context,
