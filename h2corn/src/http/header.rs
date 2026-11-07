@@ -904,29 +904,18 @@ pub(crate) fn apply_default_response_headers(headers: &mut ResponseHeaders, conf
 }
 
 pub(crate) fn request_header_name_needs_lowercase(name: &[u8]) -> Option<bool> {
-    if name.is_empty() {
-        return None;
+    match ascii::classify_header_name::<true>(name) {
+        ascii::HeaderNameClass::Invalid => None,
+        ascii::HeaderNameClass::Canonical => Some(false),
+        ascii::HeaderNameClass::Uppercase => Some(true),
     }
-
-    let mut needs_lowercase = false;
-    for &byte in name {
-        match ascii::classify_header_name_byte(byte) {
-            ascii::HeaderNameClass::Invalid => return None,
-            ascii::HeaderNameClass::Canonical => {},
-            ascii::HeaderNameClass::Uppercase => needs_lowercase = true,
-        }
-    }
-    Some(needs_lowercase)
 }
 
 pub(crate) fn lowercase_header_name_is_valid(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name.iter().all(|&byte| {
-            matches!(
-                ascii::classify_header_name_byte(byte),
-                ascii::HeaderNameClass::Canonical
-            )
-        })
+    matches!(
+        ascii::classify_header_name::<false>(name),
+        ascii::HeaderNameClass::Canonical
+    )
 }
 
 /// RFC 9110 7.8: protocol names are registered with a preferred case, but
