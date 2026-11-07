@@ -359,7 +359,9 @@ impl OrdinateSource {
         {
             return Ok((z.value(), m.value()));
         }
-        if self.segments.is_empty() || (z.conflict && m.conflict) {
+        if self.segments.is_empty()
+            || (matches!(z, AxisValue::Conflict) && matches!(m, AxisValue::Conflict))
+        {
             return Ok((z.value(), m.value()));
         }
         for &(start, end) in &self.segments {
@@ -391,9 +393,14 @@ impl OrdinateSource {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::geometry) struct AxisValue {
-    value: Option<f64>,
-    conflict: bool,
+pub(in crate::geometry) enum AxisValue {
+    /// No source has contributed this ordinate.
+    #[default]
+    Unseen,
+    /// Every contribution has this exact binary64 spelling.
+    Agreed(f64),
+    /// Distinct source spellings prevent publication of an ordinate.
+    Conflict,
 }
 
 impl AxisValue {
@@ -401,20 +408,27 @@ impl AxisValue {
         let Some(candidate) = candidate else {
             return;
         };
-        match self.value {
-            None => self.value = Some(candidate),
-            Some(value) if value.to_bits() == candidate.to_bits() => {},
-            Some(_) => self.conflict = true,
+        match *self {
+            Self::Unseen => *self = Self::Agreed(candidate),
+            Self::Agreed(value) if value.to_bits() == candidate.to_bits() => {},
+            Self::Agreed(_) => *self = Self::Conflict,
+            Self::Conflict => {},
         }
     }
 
-    pub(in crate::geometry) fn value(self) -> Option<f64> {
-        (!self.conflict).then_some(self.value).flatten()
+    pub(in crate::geometry) const fn value(self) -> Option<f64> {
+        match self {
+            Self::Agreed(value) => Some(value),
+            Self::Unseen | Self::Conflict => None,
+        }
     }
 
     pub(in crate::geometry) const fn merge(&mut self, other: Self) {
-        self.conflict |= other.conflict;
-        self.observe(other.value);
+        match other {
+            Self::Unseen => {},
+            Self::Agreed(value) => self.observe(Some(value)),
+            Self::Conflict => *self = Self::Conflict,
+        }
     }
 }
 
@@ -425,11 +439,11 @@ pub(crate) struct NodeOrdinates {
 }
 
 impl NodeOrdinates {
-    pub(crate) fn z_value(self) -> Option<f64> {
+    pub(crate) const fn z_value(self) -> Option<f64> {
         self.z.value()
     }
 
-    pub(crate) fn m_value(self) -> Option<f64> {
+    pub(crate) const fn m_value(self) -> Option<f64> {
         self.m.value()
     }
 
