@@ -1,5 +1,6 @@
-use std::simd::cmp::{SimdPartialEq as _, SimdPartialOrd as _};
-use std::simd::num::SimdFloat as _;
+//! Packed ordinate equality with shared scalar and vector tolerance semantics.
+
+use std::simd::cmp::SimdPartialEq as _;
 
 use pyo3::Python;
 
@@ -9,7 +10,8 @@ use crate::geometry::storage::packed_columns::{
 };
 use crate::geometry::storage::{GeometryArrayStorage, PackedStorage, column_window};
 use crate::geometry::{
-    ReduceSimd, pair_select_mask, same_topological_coordinate, topology_coordinate_bits_simd,
+    REDUCE_LANES, ReduceSimd, coord_within_simd, pair_select_mask, same_topological_coordinate,
+    topology_coordinate_bits_simd,
 };
 
 /// `equals_exact` over two resolved packed line column sets.
@@ -208,10 +210,6 @@ fn packed_points_equal_exact_columns_impl<const Z: bool, const M: bool>(
     out
 }
 
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "SIMD tolerance comparison intentionally uses IEEE subtraction, including overflow to infinities and NaN"
-)]
 fn packed_points_equal_contiguous<const Z: bool, const M: bool>(
     left: &PointColumns<'_>,
     right: &PointColumns<'_>,
@@ -259,8 +257,8 @@ fn packed_points_equal_contiguous<const Z: bool, const M: bool>(
             ordinate_equal(lxi, rxi, tolerance) && ordinate_equal(lyi, ryi, tolerance)
         },
         |lx, ly, rx, ry| {
-            let x_within = (lx - rx).abs().simd_le(tolerances) | lx.to_bits().simd_eq(rx.to_bits());
-            let y_within = (ly - ry).abs().simd_le(tolerances) | ly.to_bits().simd_eq(ry.to_bits());
+            let x_within = coord_within_simd(lx, rx, tolerances);
+            let y_within = coord_within_simd(ly, ry, tolerances);
             x_within & y_within
         },
     );
@@ -285,7 +283,22 @@ fn apply_optional_ordinate_equal(
 ) {
     match (left, right) {
         (Some(left), Some(right)) => {
-            for (slot, (&l, &r)) in out.iter_mut().zip(std::iter::zip(left, right)) {
+            let (slots, tail) = out.as_chunks_mut::<REDUCE_LANES>();
+            let (left, left_tail) = left.as_chunks::<REDUCE_LANES>();
+            let (right, right_tail) = right.as_chunks::<REDUCE_LANES>();
+            let tolerance_lanes = ReduceSimd::splat(tolerance);
+            for ((slots, left), right) in slots.iter_mut().zip(left).zip(right) {
+                let active = std::simd::Mask::<i64, REDUCE_LANES>::from_array(*slots);
+                if active.any() {
+                    let equal = coord_within_simd(
+                        ReduceSimd::from_array(*left),
+                        ReduceSimd::from_array(*right),
+                        tolerance_lanes,
+                    );
+                    *slots = (active & equal).to_array();
+                }
+            }
+            for (slot, (&l, &r)) in tail.iter_mut().zip(std::iter::zip(left_tail, right_tail)) {
                 if *slot {
                     *slot = ordinate_equal(l, r, tolerance);
                 }
@@ -354,4 +367,60 @@ fn pair_packed_equals_exact_impl<const Z: bool, const M: bool>(
             _ => unreachable!("storage kinds matched above"),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_optional_ordinate_equal;
+
+    #[test]
+    fn optional_ordinates_preserve_masks_tolerance_and_nonfinite_identity() {
+        let nan = f64::from_bits(0x7FF8_0000_0000_0001);
+        let other_nan = f64::from_bits(0x7FF8_0000_0000_0002);
+        let cases = [
+            (0.0, -0.0, true),
+            (1.0, 1.25, true),
+            (1.0, 1.5, false),
+            (nan, nan, true),
+            (nan, other_nan, false),
+            (f64::INFINITY, f64::INFINITY, true),
+            (f64::INFINITY, f64::NEG_INFINITY, false),
+            (f64::MAX, -f64::MAX, false),
+        ];
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 33] {
+            // Rotate the known answers so each exceptional pair also reaches
+            // a vector position and the scalar suffix.
+            for offset in 0..cases.len() {
+                let rows: Vec<_> = cases.iter().cycle().skip(offset).take(len).collect();
+                let left: Vec<_> = rows.iter().map(|row| row.0).collect();
+                let right: Vec<_> = rows.iter().map(|row| row.1).collect();
+                for mask in [
+                    vec![true; len],
+                    vec![false; len],
+                    (0..len).map(|row| row % 2 == 0).collect(),
+                ] {
+                    let expected: Vec<_> = mask
+                        .iter()
+                        .zip(&rows)
+                        .map(|(&active, row)| active && row.2)
+                        .collect();
+                    let mut actual = mask;
+                    apply_optional_ordinate_equal(&mut actual, Some(&left), Some(&right), 0.25);
+                    assert_eq!(actual, expected, "len={len}, offset={offset}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn absent_optional_ordinates_preserve_or_clear_existing_results() {
+        let mut slots = [true, false, true];
+        apply_optional_ordinate_equal(&mut slots, None, None, 0.0);
+        assert_eq!(slots, [true, false, true]);
+        apply_optional_ordinate_equal(&mut slots, Some(&[1.0, 2.0, 3.0]), None, 0.0);
+        assert_eq!(slots, [false; 3]);
+        slots = [true, false, true];
+        apply_optional_ordinate_equal(&mut slots, None, Some(&[1.0, 2.0, 3.0]), 0.0);
+        assert_eq!(slots, [false; 3]);
+    }
 }

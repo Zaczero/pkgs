@@ -307,13 +307,7 @@ pub(crate) fn columns_within(left: &[f64], right: &[f64], tolerance: f64) -> boo
     for (left_chunk, right_chunk) in std::iter::zip(left_chunks, right_chunks) {
         let left_lane = ReduceSimd::from_slice(left_chunk);
         let right_lane = ReduceSimd::from_slice(right_chunk);
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "IEEE subtraction intentionally permits finite overflow and NaN before the tolerance and bit-identity comparisons"
-        )]
-        let within = (left_lane - right_lane).abs().simd_le(tolerances);
-        let identical = left_lane.to_bits().simd_eq(right_lane.to_bits());
-        if !(within | identical.cast()).all() {
+        if !coord_within_simd(left_lane, right_lane, tolerances).all() {
             return false;
         }
     }
@@ -338,6 +332,22 @@ pub(crate) fn point_equals_exact<const Z: bool, const M: bool>(
 /// bits (so `inf == inf`, which the difference form would turn into `NaN`).
 pub(crate) fn coord_within(left: f64, right: f64, tolerance: f64) -> bool {
     same_topological_coordinate(left, right) || (left - right).abs() <= tolerance
+}
+
+/// Lane form of [`coord_within`] for an admitted finite nonnegative tolerance.
+///
+/// Bit identity keeps matching infinities and NaN payloads equal; the difference
+/// comparison treats signed zeros equally and admits the tolerance boundary.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "IEEE subtraction permits overflow and NaN before tolerance and bit-identity comparisons"
+)]
+pub(crate) fn coord_within_simd(
+    left: ReduceSimd,
+    right: ReduceSimd,
+    tolerance: ReduceSimd,
+) -> std::simd::Mask<i64, REDUCE_LANES> {
+    (left - right).abs().simd_le(tolerance) | left.to_bits().simd_eq(right.to_bits())
 }
 
 pub(crate) fn optional_coord_within(left: Option<f64>, right: Option<f64>, tolerance: f64) -> bool {

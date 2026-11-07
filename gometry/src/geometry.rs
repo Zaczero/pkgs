@@ -305,7 +305,7 @@ pub(crate) use predicates::{
 pub(in crate::geometry) use segments::clip::{SegmentParameter, clip_segment_parameter};
 pub(in crate::geometry) use segments::{DdInterval, dd_strict_cmp};
 pub(crate) use util::{
-    bounds_to_shape, columns_within, dedup_consecutive_points, empty_geometry,
+    bounds_to_shape, columns_within, coord_within_simd, dedup_consecutive_points, empty_geometry,
     geographic_bounds_chart, geographic_bounds_to_shape, point_equals_exact, points_equal_exact,
     push_distinct_active_position, push_distinct_xy_position, same_active_position, same_point,
     same_topological_coordinate, topology_coordinate_bits_simd, unique_xy_points, wrap_index,
