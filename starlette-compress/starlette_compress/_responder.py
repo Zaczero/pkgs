@@ -1,4 +1,10 @@
+"""Response admission and compression ownership across ASGI send messages."""
+
 from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import assert_never
 
 from starlette_compress._utils import (
     classify_start_message,
@@ -18,6 +24,27 @@ if TYPE_CHECKING:
 
     OneshotCompress = Callable[[bytes], bytes]
     EncoderFactory = Callable[[int], StreamEncoder]
+
+
+class _ResponsePhase(Enum):
+    AWAITING_START = auto()
+    FORWARDING = auto()
+
+
+@dataclass(slots=True)
+class _PendingStart:
+    """Original response start retained until its body selects an encoding."""
+
+    message: Message
+    streaming: bool
+
+
+@dataclass(slots=True)
+class _Encoding:
+    """Live stream compressor with its response flush policy."""
+
+    encoder: StreamEncoder
+    streaming: bool
 
 
 def _content_length_from_raw(headers: Iterable[tuple[bytes, bytes]]) -> int:
@@ -57,10 +84,9 @@ class CompressionResponder:
         self.create_encoder = create_encoder
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        started = False
-        start_message: Message | None = None
-        encoder: StreamEncoder | None = None
-        streaming = False
+        state: _ResponsePhase | _PendingStart | _Encoding = (
+            _ResponsePhase.AWAITING_START
+        )
         extensions: dict[str, object] = scope.get('extensions', {})
         pathsend_capable = 'http.response.pathsend' in extensions
 
@@ -73,17 +99,17 @@ class CompressionResponder:
             scope = {**scope, 'extensions': extensions}
 
         async def wrapper(message: Message) -> None:
-            nonlocal started, start_message, encoder, streaming
+            nonlocal state
 
             message_type: str = message['type']
 
             if message_type == 'http.response.start':
-                if started:
+                if state is not _ResponsePhase.AWAITING_START:
                     raise RuntimeError('http.response.start has already been received')
 
                 verdict = classify_start_message(message)
                 if verdict == 'skip':
-                    started = True
+                    state = _ResponsePhase.FORWARDING
                     await send(message)
                     return
 
@@ -94,20 +120,21 @@ class CompressionResponder:
                 if streaming and not pathsend_capable:
                     # Streaming: never pledge Content-Length to the encoder
                     # (SSE body size may not match the header).
-                    encoder = self.create_encoder(-1)
+                    active = _Encoding(self.create_encoder(-1), streaming)
                     headers = mutable_response_headers(message)
                     headers['Content-Encoding'] = self.encoding
                     headers.add_vary_header('Accept-Encoding')
                     del headers['Content-Length']
-                    started = True
+                    state = active
                     await send(message)
                     return
 
-                start_message = message
-                started = True
+                state = _PendingStart(message, streaming)
                 return
 
-            if encoder is not None:
+            current = state
+            if isinstance(current, _Encoding):
+                active = current
                 if message_type != 'http.response.body':
                     # Trailers / extensions after start — do not re-send start
                     await send(message)
@@ -116,11 +143,13 @@ class CompressionResponder:
                 body: bytes = message.get('body', b'')
                 more_body: bool = message.get('more_body', False)
 
-            elif start_message is not None:
+            elif isinstance(current, _PendingStart):
+                start_message = current.message
+                streaming = current.streaming
                 if message_type != 'http.response.body':
                     # pathsend / trailers / unknown: forward original start raw
                     pending = start_message
-                    start_message = None
+                    state = _ResponsePhase.FORWARDING
                     await send(pending)
                     await send(message)
                     return
@@ -130,7 +159,7 @@ class CompressionResponder:
 
                 if not streaming and not more_body and len(body) < self.minimum_size:
                     pending = start_message
-                    start_message = None
+                    state = _ResponsePhase.FORWARDING
                     await send(pending)
                     await send(message)
                     return
@@ -146,7 +175,7 @@ class CompressionResponder:
                     message['body'] = compressed_body
                     del body
                     pending = start_message
-                    start_message = None
+                    state = _ResponsePhase.FORWARDING
                     await send(pending)
                     await send(message)
                     return
@@ -158,21 +187,26 @@ class CompressionResponder:
                     content_length = -1
                 else:
                     content_length = _content_length_from_raw(start_message['headers'])
-                encoder = self.create_encoder(content_length)
+                active = _Encoding(self.create_encoder(content_length), streaming)
+                state = active
                 headers = mutable_response_headers(start_message)
                 headers['Content-Encoding'] = self.encoding
                 headers.add_vary_header('Accept-Encoding')
                 del headers['Content-Length']
                 pending = start_message
-                start_message = None
                 await send(pending)
 
             else:
                 # Passthrough, finished, or a pre-start extension message.
-                await send(message)
-                return
+                match current:
+                    case _ResponsePhase.AWAITING_START | _ResponsePhase.FORWARDING:
+                        await send(message)
+                        return
+                    case _:
+                        assert_never(current)
 
-            assert encoder is not None
+            encoder = active.encoder
+            streaming = active.streaming
 
             if more_body:
                 if not body:
@@ -206,6 +240,6 @@ class CompressionResponder:
                         })
                     final_chunk = chunk
             await send({'type': 'http.response.body', 'body': final_chunk})
-            encoder = None
+            state = _ResponsePhase.FORWARDING
 
         await self.app(scope, receive, wrapper)
