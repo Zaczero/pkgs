@@ -8,6 +8,7 @@
   compiler ? "clang",
   candidateRecipes ? null,
   installedCargo ? /run/current-system/sw/bin/cargo,
+  compilerCache ? null,
 }:
 let
   inherit (pkgs) lib;
@@ -30,7 +31,7 @@ let
   # package's immutable JSON from its real output, then restore its tool roots.
   baseFile = builtins.elemAt client 1;
   base = builtins.fromJSON (builtins.unsafeDiscardStringContext (builtins.readFile baseFile));
-  cargo = installed base.Cargo;
+  cargo = installed (if compilerCache == null then base.Cargo else compilerCache.Cargo);
   nextest = pkgs.writeShellScriptBin "cargo-nextest" ''
     exec /run/current-system/sw/bin/cargo-nextest "$@"
   '';
@@ -45,7 +46,8 @@ let
     exec ${fleet} cargo "$config" "$@"
   '';
   projectPath = "${cargoEntry}/bin:${builtins.dirOf cargo}:${nextest}/bin:${toolPath}";
-  mbx = installed base.Mbx;
+  mbx = installed (if compilerCache == null then base.Mbx else compilerCache.Mbx);
+  resolver = if compilerCache == null then null else installed compilerCache.ResolveOutputs;
   cc =
     if compiler == "clang" then
       pkgs.clang
@@ -113,29 +115,37 @@ let
     pkgs.writeText "gometry-native-environment" (
       lib.concatStringsSep "\n" [
         (declarations debug)
-        ("@PATH\t${builtins.dirOf cargo}:${projectPath}")
+        ("@PATH\t${toolPath}")
         ("@LD_LIBRARY_PATH\t${builtins.dirOf (builtins.dirOf cargo)}/lib/rustlib/${host}/lib${cargoSecret}")
         (builtins.readFile ./build-context.env)
       ]
     );
   # Run the same pinned stdenv setup hooks in a clean Nix build. Record only
   # the native controls we recognize, never the user's activated shell.
-  shellOut = builtins.unsafeDiscardStringContext ordinaryShell.outPath;
   shellDefaults = ordinaryShell.overrideAttrs (_: {
     name = "gometry-native-shell-defaults";
+    shellHook = "";
     buildPhase = ''
-      legacy=${lib.escapeShellArg shellOut}
       deriveSeed() { local tail=''${1##*/}; printf '%s' "''${tail:0:10}"; }
       buildSeed=$(deriveSeed "$out")
-      legacySeed=$(deriveSeed "$legacy")
       for key in CC CXX AR RANLIB AS LD NM OBJCOPY OBJDUMP READELF SIZE STRINGS STRIP \
         NIX_CC NIX_BINTOOLS NIX_CFLAGS_COMPILE NIX_LDFLAGS NIX_HARDENING_ENABLE \
         NIX_CC_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu NIX_BINTOOLS_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu \
         CMAKE_INCLUDE_PATH CMAKE_LIBRARY_PATH NIXPKGS_CMAKE_PREFIX_PATH; do
         if [[ -v $key ]]; then
           value=''${!key}
-          value="''${value//-frandom-seed=$buildSeed/-frandom-seed=$legacySeed}"
-          value="''${value//-rpath $out\//-rpath $legacy\/}"
+          case "$key" in
+            NIX_CFLAGS_COMPILE)
+              value=" $value "
+              value="''${value// -frandom-seed=$buildSeed / -frandom-seed=@GOMETRY_SHELL_SEED@ }"
+              value="''${value:1:-1}"
+              ;;
+            NIX_LDFLAGS)
+              value=" $value "
+              value="''${value// -rpath $out\/lib / -rpath @GOMETRY_SHELL_OUT@\/lib }"
+              value="''${value:1:-1}"
+              ;;
+          esac
           printf '%s\t%s\n' "$key" "$value"
         fi
       done > "$out"
@@ -164,7 +174,6 @@ let
     cp ${context "true"} "$out/spherical.env"
     printf %s ${lib.escapeShellArg "${pkgs.stdenv.cc}"} > "$out/ordinary-compiler"
     cp ${./native-controls} "$out/native-controls"
-    printf %s ${lib.escapeShellArg shellOut} > "$out/ordinary-shell"
     cp ${shellDefaults} "$out/shell-defaults"
     cat > "$out/fleet-defaults" <<'EOF'
     ${"CMAKE_PREFIX_PATH\t/run/current-system/sw"}
@@ -192,6 +201,8 @@ let
       #!${lib.getExe pkgs.python3}
       ${builtins.readFile ./worker.py}
       main(
+          bwrap=${builtins.toJSON (lib.getExe pkgs.bubblewrap)},
+          resolver=${if resolver == null then "None" else builtins.toJSON resolver},
           cargo=${builtins.toJSON cargo},
           mbx=${builtins.toJSON mbx},
           compiler=${builtins.toJSON "${cc}"},
@@ -264,5 +275,6 @@ pkgs.symlinkJoin {
         "$@"
     '')
   ];
+  passthru.projectWorker = worker;
   meta.mainProgram = "gometry-native-shell";
 }

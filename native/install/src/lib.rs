@@ -72,7 +72,7 @@ impl Environment {
             let declaration = store_root(&env::var_os(CONTRACT)?)?;
             let contract = fs::read_to_string(declaration.join(contract_name)).ok()?;
             if scope.ordinary {
-                default_inputs::verify(&declaration)?;
+                default_inputs::verify(&declaration, scope.shell_out.as_deref())?;
             }
             let native_env = verify_context(
                 &contract,
@@ -211,19 +211,45 @@ impl Environment {
         {
             return None;
         }
-        let entry = aggregate.join(role);
-        let resolved = entry.canonicalize().ok()?;
-        let component = if resolved == entry {
-            resolved
-        } else {
-            store_root(resolved.as_os_str())?
-        };
-        if !component.is_dir() {
-            return None;
+        if let Some(component) = select_component(&aggregate, role, identity) {
+            return Some(component);
         }
-        let recorded = fs::read_to_string(component.join("identity")).ok()?;
-        (recorded == identity).then_some(component)
+        // The fleet collection carries standard immutable catalogs by reference.
+        // Catalog names do not participate in the owner selection.
+        let mut selected = None;
+        for entry in fs::read_dir(&aggregate).ok()? {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_symlink() {
+                continue;
+            }
+            let resolved = entry.path().canonicalize().ok()?;
+            let Some(catalog) = store_root(resolved.as_os_str()) else {
+                continue;
+            };
+            if !catalog.join("catalog.json").is_file() {
+                continue;
+            }
+            if let Some(component) = select_component(&catalog, role, identity) {
+                if selected.as_ref().is_some_and(|prior| prior != &component) {
+                    return None;
+                }
+                selected = Some(component);
+            }
+        }
+        selected
     }
+}
+
+fn select_component(catalog: &Path, role: &Path, identity: &str) -> Option<PathBuf> {
+    let entry = catalog.join(role);
+    let resolved = entry.canonicalize().ok()?;
+    let component = if resolved == entry {
+        resolved
+    } else {
+        store_root(resolved.as_os_str())?
+    };
+    let recorded = fs::read_to_string(component.join("identity")).ok()?;
+    (recorded == identity).then_some(component)
 }
 
 /// Check the *actual* post-Cargo context, not the desktop shell or cc-rs's

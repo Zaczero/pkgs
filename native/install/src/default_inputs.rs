@@ -8,7 +8,7 @@ use std::path::Path;
 use std::{env, fs};
 
 /// Verify the final Cargo context against the same declaration read before mbx.
-pub(super) fn verify(declaration: &Path) -> Option<()> {
+pub(super) fn verify(declaration: &Path, shell_out: Option<&Path>) -> Option<()> {
     let controls = fs::read_to_string(declaration.join("native-controls")).ok()?;
     let rules: Vec<_> = controls
         .lines()
@@ -19,22 +19,35 @@ pub(super) fn verify(declaration: &Path) -> Option<()> {
     let mut defaults = BTreeMap::new();
     for row in fleet.lines() {
         let (name, value) = row.split_once('\t')?;
-        defaults.insert(name, value);
+        defaults.insert(name, std::borrow::Cow::Borrowed(value));
     }
-    let fleet_loader = *defaults.get("NIX_LD_LIBRARY_PATH")?;
+    let fleet_loader = defaults.get("NIX_LD_LIBRARY_PATH")?.clone();
     let mode = env::var_os("IN_NIX_SHELL");
     if let Some(mode) = &mode {
         if mode != "pure" && mode != "impure" {
             return None;
         }
-        let expected = fs::read_to_string(declaration.join("ordinary-shell")).ok()?;
-        if env::var("out").ok()? != expected {
+        let out = shell_out?;
+        if env::var_os("out").as_deref() != Some(out.as_os_str())
+            || env::var_os("GOMETRY_NATIVE_SHELL_OUT").as_deref() != Some(out.as_os_str())
+            || out.parent()? != Path::new("/nix/store")
+        {
             return None;
         }
+        let seed = out.file_name()?.to_str()?.get(..10)?;
         for row in shell.lines() {
             let (name, value) = row.split_once('\t')?;
-            defaults.insert(name, value);
+            defaults.insert(
+                name,
+                std::borrow::Cow::Owned(match name {
+                    "NIX_CFLAGS_COMPILE" => value.replace("@GOMETRY_SHELL_SEED@", seed),
+                    "NIX_LDFLAGS" => value.replace("@GOMETRY_SHELL_OUT@", out.to_str()?),
+                    _ => value.to_owned(),
+                }),
+            );
         }
+    } else if shell_out.is_some() {
+        return None;
     }
     for (name, value) in env::vars_os() {
         let name = name.to_str()?;
@@ -57,7 +70,11 @@ pub(super) fn verify(declaration: &Path) -> Option<()> {
             Some(("=", key)) => name == key,
             Some(("+", prefix)) => name.starts_with(prefix),
             _ => false,
-        }) && defaults.get(name).map(OsString::from).as_ref() != Some(&value)
+        }) && defaults
+            .get(name)
+            .map(|value| OsString::from(value.as_ref()))
+            .as_ref()
+            != Some(&value)
         {
             return None;
         }

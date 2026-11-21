@@ -1,4 +1,13 @@
-# Qualify native development installs
+# Native development builds
+
+On supported fleet hosts, enter the ordinary project shell and run Cargo as
+usual. Fleet configuration provides the compiler-cache descriptor and immutable
+catalog collection. The shell selects the project worker without replacing Cargo
+or requiring per-user setup. The native build scripts select matching installs by
+recipe identity, not by branch name. Unsupported settings or missing installs
+continue to build from source.
+
+## Qualify native installs
 
 Build a disposable qualification application from the repository root on an x86-64
 Linux build-offload host. The optional catalog is the realized path printed by the
@@ -7,17 +16,16 @@ Linux build-offload host. The optional catalog is the realized path printed by t
 ```sh
 app=$(nix-build shell.nix --arg nativeTrial true \
   --argstr nativeTrialCatalog "$catalog" --out-link ./native-qualification)
-nix-shell --run '"./native-qualification/bin/gometry-native-shell" cargo build -p gometry --lib'
+"$app/bin/gometry-native-shell" --qualification cargo build -p gometry --lib
 ```
 
 The out-link retains the application's immutable closure during qualification.
 The normal project shell does not read per-user catalog paths. Omit the catalog
 argument to qualify managed source without a catalog.
 
-The qualification command changes only the Cargo entry in the inherited environment. The user Cargo home,
-project Cargo configuration, pre-existing environment overrides and other project commands still
-apply. The private entry recognizes the unmodified project shell’s Nix setup defaults and
-exact fleet search defaults, without replacing the interactive environment. On an admitted
+The ordinary shell preserves the user Cargo home, project Cargo configuration and
+environment overrides. The worker recognizes unchanged Nix setup defaults and
+exact fleet search defaults without replacing the interactive environment. On an admitted
 build, only the bundled dependencies use the pinned native tools, headers, and linker defaults,
 whether they select an installation or compile from source. Additional compiler, flag,
 generator, header, library or loader settings use stock Cargo. A shell that has inherited native

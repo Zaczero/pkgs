@@ -21,6 +21,8 @@ pub(super) struct RequestScope {
     pub cmake: Option<PathBuf>,
     /// Whether ordinary native inputs are replaced by the sealed child recipe.
     pub ordinary: bool,
+    /// Ordinary shell output proved by the request provider, if present.
+    pub shell_out: Option<PathBuf>,
 }
 
 impl RequestScope {
@@ -31,12 +33,25 @@ impl RequestScope {
         if request.len() != 64 || !request.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-        let directory = Path::new(WORKER_SCOPE).join(&request);
-        let selection = directory.join("selected");
-        let scope = Self::read(&directory, &selection, &request);
-        if scope.is_some() {
+        let remote = Path::new(WORKER_SCOPE).join(&request);
+        #[cfg(target_os = "linux")]
+        let local = {
+            use std::os::unix::fs::MetadataExt as _;
+            let uid = fs::metadata("/proc/self").ok()?.uid();
+            PathBuf::from(format!("/run/user/{uid}/gometry-native-v1")).join(&request)
+        };
+        let directories = [
+            #[cfg(target_os = "linux")]
+            local,
+            remote,
+        ];
+        let scope = directories.into_iter().find_map(|directory| {
+            let selection = directory.join("selected");
+            let scope = Self::read(&directory, &selection, &request)?;
             println!("cargo:rerun-if-changed={}", selection.display());
-        } else {
+            Some(scope)
+        });
+        if scope.is_none() {
             // A nonprovider request that copied a managed stamp must not
             // publish under that stamp, or become Fresh when the worker is
             // selected again. The Cargo manifest is a file, never a directory.
@@ -85,6 +100,10 @@ impl RequestScope {
             "1" => true,
             _ => return None,
         };
+        let shell_out = match fields.next()? {
+            "" => None,
+            path => Some(PathBuf::from(path)),
+        };
         if fields.next().is_some()
             || !target.is_absolute()
             || !build.is_absolute()
@@ -99,6 +118,7 @@ impl RequestScope {
             build,
             cmake,
             ordinary,
+            shell_out,
         })
     }
 }
