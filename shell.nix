@@ -171,7 +171,9 @@ let
     && builtins.pathExists compilerCacheFile;
   fleetNative = nativeBuild {
     catalog = builtins.storePath fleetCatalogPath;
-    compilerCache = builtins.fromJSON (builtins.readFile compilerCacheFile);
+    compilerCache = builtins.fromJSON (
+      builtins.unsafeDiscardStringContext (builtins.readFile compilerCacheFile)
+    );
   };
 in
 if nativeTrial then
