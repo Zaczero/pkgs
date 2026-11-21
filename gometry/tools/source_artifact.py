@@ -729,10 +729,6 @@ def inspect_sdist(
         f'{root}/tools/quality_runtime.py',
         f'{root}/tools/release_artifact.py',
         f'{root}/native/cmake-flags/src/lib.rs',
-        f'{root}/native/install/src/lib.rs',
-        f'{root}/vendor/libsqlite3-sys/LICENSE',
-        f'{root}/vendor/libsqlite3-sys/sqlite3/sqlite3.c',
-        f'{root}/vendor/libsqlite3-sys/sqlite3/sqlite3.h',
         f'{root}/vendor/libtiff/libtiff.pin',
         f'{root}/vendor/libtiff/notices/libtiff-license.md',
         f'{root}/vendor/libtiff/notices/libtiff-lzw-license.md',
@@ -1027,7 +1023,7 @@ def required_source_records(
         (
             'libsqlite3-sys',
             '0.38.2',
-            None,
+            REGISTRY_SOURCE,
             (
                 'bundled',
                 'bundled_bindings',
@@ -1037,9 +1033,8 @@ def required_source_records(
                 'pkg-config',
                 'vcpkg',
             ),
-            'vendor/libsqlite3-sys',
+            None,
         ),
-        ('gometry-native-install', '0.1.0', None, (), 'native/install'),
         ('gometry-libtiff-sys', '0.1.0', None, (), 'native/libtiff-sys'),
         ('cmake-flags', '0.1.0', None, (), 'native/cmake-flags'),
     )

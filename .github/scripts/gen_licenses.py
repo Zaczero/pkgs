@@ -421,7 +421,6 @@ def _cargo_notice_text(
     cargo_package = metadata.get('cargo-package')
     cargo_version = metadata.get('cargo-version')
     cargo_checksum = metadata.get('cargo-checksum')
-    cargo_manifest = metadata.get('cargo-vendored-manifest')
     cargo_source = metadata.get('cargo-source')
     required_features = metadata.get('cargo-features', [])
     forbidden_features = metadata.get('cargo-forbidden-features', [])
@@ -430,17 +429,15 @@ def _cargo_notice_text(
         or not cargo_package
         or not isinstance(cargo_version, str)
         or not cargo_version
-        or (cargo_manifest is None) == (cargo_checksum is None)
-        or not isinstance(cargo_manifest if cargo_checksum is None else cargo_checksum, str)
-        or not (cargo_manifest if cargo_checksum is None else cargo_checksum)
+        or not isinstance(cargo_checksum, str)
+        or not cargo_checksum
         or not isinstance(cargo_source, str)
         or not cargo_source
     ):
         raise _native_error(
             package,
             component,
-            'cargo-package, cargo-version, cargo-source and exactly one of '
-            'cargo-checksum or cargo-vendored-manifest are required',
+            'cargo-package, cargo-version, cargo-checksum, and cargo-source are required',
         )
     if not isinstance(required_features, list) or not all(
         isinstance(feature, str) and feature for feature in required_features
@@ -472,9 +469,8 @@ def _cargo_notice_text(
             f'Cargo.lock must contain one {cargo_package} {cargo_version}, found {len(locked)}',
         )
     locked_package = locked[0]
-    expected_source = CARGO_REGISTRY_SOURCE if cargo_manifest is None else None
     if (
-        locked_package.get('source') != expected_source
+        locked_package.get('source') != CARGO_REGISTRY_SOURCE
         or locked_package.get('checksum') != cargo_checksum
     ):
         raise _native_error(
@@ -514,7 +510,7 @@ def _cargo_notice_text(
         for entry in cargo_metadata.get('packages', [])
         if entry.get('name') == cargo_package
         and entry.get('version') == cargo_version
-        and entry.get('source') == expected_source
+        and entry.get('source') == CARGO_REGISTRY_SOURCE
     ]
     if len(packages) != 1:
         raise _native_error(
@@ -524,11 +520,7 @@ def _cargo_notice_text(
             f'found {len(packages)}',
         )
     resolved = packages[0]
-    if cargo_manifest is not None and Path(resolved['manifest_path']).resolve() != (
-        ROOT / cargo_manifest
-    ).resolve():
-        raise _native_error(package, component, 'unexpected vendored Cargo manifest')
-    node_id = resolved['id']
+    node_id = f'{CARGO_REGISTRY_SOURCE}#{cargo_package}@{cargo_version}'
     nodes = [
         node
         for node in (cargo_metadata.get('resolve') or {}).get('nodes', [])

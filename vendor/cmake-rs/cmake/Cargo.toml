@@ -38,4 +38,4 @@ name = "cmake"
 path = "src/lib.rs"
 
 [dependencies.cc]
-version = "1.10.0"
+version = "1.2.46"

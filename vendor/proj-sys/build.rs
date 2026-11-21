@@ -12,8 +12,6 @@ use std::path::{Path, PathBuf};
 #[cfg(not(feature = "nobuild"))]
 use flate2::read::GzDecoder;
 #[cfg(not(feature = "nobuild"))]
-use gometry_native_install::{Environment, Identity, SourceState, watch_catalog, write_receipt};
-#[cfg(not(feature = "nobuild"))]
 use proj_patches::MINIMUM_PROJ_VERSION;
 #[cfg(not(feature = "nobuild"))]
 use tar::Archive;
@@ -137,8 +135,7 @@ fn generate_bindings(include_path: std::path::PathBuf) -> Result<(), Box<dyn std
 }
 
 /// The actual upstream static-library selections consumed by bundled PROJ.
-/// Keep configure inputs and emitted link paths together: an immutable PROJ
-/// install must not substitute a separate copy of the dependency graph.
+/// Keep the paths used by CMake and rustc tied to the same dependencies.
 #[cfg(not(feature = "nobuild"))]
 struct BundledInputs {
     sqlite_include: Option<PathBuf>,
@@ -183,26 +180,6 @@ impl BundledInputs {
         }
     }
 
-    fn record_native_inputs(&self, key: &mut Identity) -> std::io::Result<()> {
-        let required = |path: Option<&Path>| {
-            path.map(Path::to_owned)
-                .ok_or_else(|| std::io::Error::other("missing bundled SQLite input"))
-        };
-        let include = required(self.sqlite_include.as_deref())?;
-        key.add(b"sqlite include");
-        key.tree(&include)?;
-        key.file("sqlite archive", &required(self.sqlite_archive.as_deref())?)?;
-        if let Some(tiff) = &self.tiff {
-            key.add(b"tiff include");
-            key.tree(&tiff.include)?;
-            key.file("tiff archive", &tiff.archive)?;
-            key.file("tiff zlib archive", &tiff.zlib_archive)?;
-        } else {
-            key.add(b"no tiff");
-        }
-        Ok(())
-    }
-
     fn configure(&self, config: &mut cmake::Config) {
         // Unbundled SQLite may be discovered by CMake. When bundled SQLite
         // advertises its metadata, configure against that very archive.
@@ -245,60 +222,6 @@ impl BundledInputs {
     }
 }
 
-/// Completeness contract for the private static installation. Runtime data
-/// required by Gometry is embedded in libproj; it is not a second catalog input.
-#[cfg(not(feature = "nobuild"))]
-const PROJ_HEADERS: &[&str] = &[
-    "geodesic.h",
-    "proj.h",
-    "proj_experimental.h",
-    "proj_constants.h",
-    "proj_symbol_rename.h",
-    "projapps_lib.h",
-    "proj/util.hpp",
-    "proj/metadata.hpp",
-    "proj/common.hpp",
-    "proj/coordinates.hpp",
-    "proj/crs.hpp",
-    "proj/datum.hpp",
-    "proj/coordinatesystem.hpp",
-    "proj/coordinateoperation.hpp",
-    "proj/io.hpp",
-    "proj/nn.hpp",
-];
-
-#[cfg(not(feature = "nobuild"))]
-fn record_proj_recipe(key: &mut Identity, archive: &Path, patches: &Path) -> std::io::Result<()> {
-    key.add(include_bytes!("Cargo.toml"));
-    key.add(include_bytes!("build.rs"));
-    key.add(include_bytes!("../../patches/proj/apply.rs"));
-    key.file("proj source archive", archive)?;
-    key.tree(patches)
-}
-
-#[cfg(not(feature = "nobuild"))]
-fn proj_portable_identity(
-    policy: &cmake_flags::ManagedCmake,
-    dependencies: &BundledInputs,
-    content: &str,
-    sqlite_program: &Path,
-) -> Option<String> {
-    if !cfg!(feature = "bundled_proj") {
-        return None;
-    }
-    let mut key = policy.portable_identity("proj")?;
-    key.dependency_path("sqlite database generator", sqlite_program)?;
-    key.dependency_path("sqlite include", dependencies.sqlite_include.as_deref()?)?;
-    key.dependency_path("sqlite archive", dependencies.sqlite_archive.as_deref()?)?;
-    if let Some(tiff) = &dependencies.tiff {
-        key.dependency_path("tiff include", &tiff.include)?;
-        key.dependency_path("tiff archive", &tiff.archive)?;
-        key.dependency_path("tiff zlib archive", &tiff.zlib_archive)?;
-    }
-    key.identity().add(content.as_bytes());
-    Some(key.finish())
-}
-
 #[cfg(not(feature = "nobuild"))]
 fn emit_proj_link(libdir: &Path, name: &str, dependencies: &BundledInputs) {
     println!("cargo:rustc-link-search=native={}", libdir.display());
@@ -321,121 +244,43 @@ fn build_from_source(
     }
 
     let out_path = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
-    let receipt = out_path.join("gometry-native-identity");
-    watch_catalog();
-    gometry_native_install::invalidate_receipt(&receipt)?;
     let dependencies = BundledInputs::from_cargo();
-    let managed = cmake_flags::ManagedCmake::discover_for(&[
-        "CARGO_FEATURE_BUNDLED_PROJ",
-        "CARGO_FEATURE_TIFF",
-        "DEP_SQLITE3_INCLUDE",
-        "DEP_SQLITE3_LIB_DIR",
-        "DEP_SQLITE3_PREBUILT_IDENTITY",
-        "DEP_TIFF_INCLUDE",
-        "DEP_TIFF_LIBRARY",
-        "DEP_TIFF_PREBUILT_IDENTITY",
-        "DEP_TIFF_ROOT",
-        "DEP_TIFF_Z_LIBRARY",
-    ]);
-    // CMake uses the CLI to generate proj.db; its inputs differ from the
-    // SQLite archive that PROJ and rustc link. Pin both independently.
-    let managed = managed.and_then(|policy| {
-        let sqlite_program = policy.executable("sqlite3")?;
-        Some((policy, sqlite_program))
-    });
     verify_pinned_proj_archive(archive_path)?;
-    let content = managed.as_ref().and_then(|_| {
-        let mut key = Identity::new("proj-recipe-content");
-        record_proj_recipe(&mut key, archive_path, patch_dir).ok()?;
-        dependencies.record_native_inputs(&mut key).ok()?;
-        Some(key.finish())
-    });
-    let install_identity = managed.as_ref().and_then(|(policy, sqlite_program)| {
-        proj_portable_identity(policy, &dependencies, content.as_deref()?, sqlite_program)
-    });
-    if let Some(identity) = &install_identity
-        && let Some(root) = Environment::select("proj", identity)
-    {
-        let include = root.join("include");
-        let libdir = root.join("lib");
-        if libdir.join("libproj.a").is_file()
-            && root.join("COPYING").is_file()
-            && PROJ_HEADERS.iter().all(|name| include.join(name).is_file())
-        {
-            println!("cargo:prebuilt_identity={}", identity.trim_end());
-            emit_proj_link(&libdir, "proj", &dependencies);
-            return Ok(include);
-        }
-        println!("cargo:warning=Gometry PROJ install is incomplete; rebuilding bundled PROJ");
-    }
-    let state_identity = managed.as_ref().and_then(|(policy, sqlite_program)| {
-        let mut identity = policy.source_identity("proj-source-state");
-        identity.add(sqlite_program.as_os_str().as_encoded_bytes());
-        identity.add(content.as_deref()?.as_bytes());
-        for path in dependencies
-            .sqlite_include
-            .iter()
-            .chain(dependencies.sqlite_archive.iter())
-        {
-            identity.add(path.as_os_str().as_encoded_bytes());
-        }
-        if let Some(tiff) = &dependencies.tiff {
-            for path in [&tiff.include, &tiff.archive, &tiff.zlib_archive] {
-                identity.add(path.as_os_str().as_encoded_bytes());
-            }
-        }
-        Some(identity.finish())
-    });
-    let owned = SourceState::prepare(&out_path, state_identity.as_deref())?;
-    let source_root = owned.root().join("PROJSRC/proj");
+    let build_root = cmake_flags::fresh_source_dir(&out_path)?;
+    let source_root = build_root.join("PROJSRC/proj");
     let source_dir = source_root.join(format!("proj-{MINIMUM_PROJ_VERSION}"));
-    if !owned.is_compatible() {
-        let tar_gz = File::open(archive_path)?;
-        let tar = GzDecoder::new(tar_gz);
-        let mut archive = Archive::new(tar);
-        archive.unpack(&source_root)?;
-        for &(source, destination) in &PROJ_SOURCE_OVERRIDES {
-            let patch_path = patch_dir.join(source);
-            if !patch_path.is_file() {
-                return Err(format!(
-                    "bundled PROJ {MINIMUM_PROJ_VERSION} requires a reviewed source override at {}",
-                    patch_path.display()
-                )
-                .into());
-            }
-            fs::copy(patch_path, source_dir.join(destination))?;
-        }
-        proj_patches::apply_pinned_semantic_patches(&source_dir)?;
-        let source_list = source_dir.join("src/lib_proj.cmake");
-        let source_list_contents = fs::read_to_string(&source_list)?;
-        let source_list_marker = "  ctx.cpp\n";
-        let source_list_replacement = "  ctx.cpp\n  gometry_proj_context.cpp\n";
-        if source_list_contents.matches(source_list_marker).count() != 1 {
+    let tar_gz = File::open(archive_path)?;
+    let tar = GzDecoder::new(tar_gz);
+    let mut archive = Archive::new(tar);
+    archive.unpack(&source_root)?;
+    for &(source, destination) in &PROJ_SOURCE_OVERRIDES {
+        let patch_path = patch_dir.join(source);
+        if !patch_path.is_file() {
             return Err(format!(
-                "bundled PROJ {MINIMUM_PROJ_VERSION} source list has an unexpected ctx.cpp entry"
+                "bundled PROJ {MINIMUM_PROJ_VERSION} requires a reviewed source override at {}",
+                patch_path.display()
             )
             .into());
         }
-        fs::write(
-            source_list,
-            source_list_contents.replacen(source_list_marker, source_list_replacement, 1),
-        )?;
+        fs::copy(patch_path, source_dir.join(destination))?;
     }
+    proj_patches::apply_pinned_semantic_patches(&source_dir)?;
+    let source_list = source_dir.join("src/lib_proj.cmake");
+    let source_list_contents = fs::read_to_string(&source_list)?;
+    let source_list_marker = "  ctx.cpp\n";
+    let source_list_replacement = "  ctx.cpp\n  gometry_proj_context.cpp\n";
+    if source_list_contents.matches(source_list_marker).count() != 1 {
+        return Err(format!(
+            "bundled PROJ {MINIMUM_PROJ_VERSION} source list has an unexpected ctx.cpp entry"
+        )
+        .into());
+    }
+    fs::write(
+        source_list,
+        source_list_contents.replacen(source_list_marker, source_list_replacement, 1),
+    )?;
     let mut config = cmake::Config::new(&source_dir);
-    config.out_dir(owned.root());
-    if let Some((policy, sqlite_program)) = &managed {
-        eprintln!("Gometry PROJ native recipe: managed source");
-        policy.configure(&mut config);
-        config.define("EXE_SQLITE3", sqlite_program);
-    } else {
-        eprintln!("Gometry PROJ native recipe: stock source");
-    }
-    if owned.is_compatible() {
-        config.always_configure(false);
-    } else {
-        eprintln!("Gometry PROJ native state: fresh owned source/build/install");
-        cmake_flags::configure_fresh_build(&mut config);
-    }
+    config.out_dir(&build_root);
     config.define("BUILD_SHARED_LIBS", "OFF");
     config.define("BUILD_TESTING", "OFF");
     config.define("BUILD_CCT", "OFF");
@@ -479,23 +324,11 @@ fn build_from_source(
             _ => None,
         })
         .ok_or("bundled PROJ install manifest contains no static PROJ archive")?;
+    if !archive.is_absolute() || !archive.is_file() {
+        return Err(format!("bundled PROJ did not install {}", archive.display()).into());
+    }
     let libdir = archive.parent().ok_or("missing PROJ archive directory")?;
     let include = proj.join("include");
-    if let Some(identity) = &install_identity {
-        let license = source_dir.join("COPYING");
-        let headers = PROJ_HEADERS
-            .iter()
-            .map(|name| (format!("include/{name}"), include.join(name)));
-        let headers: Vec<_> = headers.collect();
-        let mut files = vec![("lib/libproj.a", archive), ("COPYING", license.as_path())];
-        files.extend(
-            headers
-                .iter()
-                .map(|(name, path)| (name.as_str(), path.as_path())),
-        );
-        write_receipt(&receipt, identity, &files)?;
-    }
-    owned.finish()?;
     emit_proj_link(libdir, name, &dependencies);
     Ok(include)
 }

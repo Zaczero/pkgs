@@ -384,14 +384,6 @@ def content_leaks(
         ):
             continue
         for match in ABSOLUTE_BUILD_PATH.finditer(value):
-            # This is the fixed request-local rendezvous, not a build host path.
-            if name.endswith(
-                '/native/install/src/request_scope.rs'
-            ) and value.startswith(
-                '/tmp/gometry-native-v1"',  # ruff: ignore[hardcoded-temp-file]
-                match.start(),
-            ):
-                continue
             if any(
                 value.startswith(prefix, match.start())
                 for prefix in NON_BUILD_PATH_PREFIXES

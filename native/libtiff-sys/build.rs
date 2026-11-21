@@ -4,20 +4,12 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::{env, fs, io};
-
-use cmake_flags::ManagedCmake;
-use gometry_native_install::{Environment, Identity, SourceState, watch_catalog, write_receipt};
+use std::{env, fs};
 
 const LIBTIFF_VERSION: &str = "4.7.2";
 const LIBTIFF_COMMIT: &str = "d01a94be176f5f6a87f7ee1c0b32e65416aa2b4d";
 const PUBLIC_HEADERS: [&str; 4] = ["tiffio.h", "tiff.h", "tiffconf.h", "tiffvers.h"];
 const ZLIB_ROOT: &str = "DEP_Z_ROOT";
-const ZLIB_INCLUDE: &str = "DEP_Z_INCLUDE";
-const CATALOG_COMPONENT: &str = "tiff";
-const CATALOG_ARCHIVE: &str = "lib/libtiff.a";
-const CATALOG_NOTICE: &str = "LICENSE.libtiff";
-
 type BuildResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn main() -> BuildResult {
@@ -31,68 +23,16 @@ fn main() -> BuildResult {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
     let libtiff = workspace_root.join("vendor/libtiff/source");
     let pin = workspace_root.join("vendor/libtiff/libtiff.pin");
-    let license = libtiff.join("LICENSE.md");
-    let receipt = out_dir.join("gometry-native-identity");
     println!("cargo:rerun-if-changed={}", libtiff.display());
     println!("cargo:rerun-if-changed={}", pin.display());
-    watch_catalog();
-    gometry_native_install::invalidate_receipt(&receipt)?;
 
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    verify_pinned_source(&libtiff, &pin)?;
     let zlib = Zlib::from_cargo(msvc)?;
-    let managed = ManagedCmake::discover_for(&[ZLIB_ROOT, ZLIB_INCLUDE])
-        .filter(|_| zlib.agrees_with_cargo_include());
-    verify_pinned_source(&libtiff, &pin, managed.as_ref())?;
     let mut config = configure(&libtiff, &zlib)?;
-
-    let mut install_identity = None;
-    let mut state_identity = None;
-    if let Some(policy) = &managed
-        && let Ok(content) = input_identity(&libtiff, &pin, &license, &zlib)
-    {
-        let mut key = policy.source_identity("tiff-source-state");
-        key.add(content.as_bytes());
-        for path in [&libtiff, &zlib.root] {
-            key.add(path.as_os_str().as_encoded_bytes());
-        }
-        state_identity = Some(key.finish());
-
-        install_identity = portable_identity(policy, &zlib, &content);
-        if let Some(identity) = &install_identity
-            && let Some(root) = Environment::select(CATALOG_COMPONENT, identity)
-        {
-            if let Some(install) = TiffInstall::from_catalog(&root) {
-                println!("cargo:root={}", root.display());
-                println!("cargo:prebuilt_identity={}", identity.trim_end());
-                install.emit(&zlib.library);
-                return Ok(());
-            }
-            println!(
-                "cargo:warning=Gometry TIFF install is incomplete; rebuilding bundled libtiff"
-            );
-        }
-    }
-
-    let owned = SourceState::prepare(&out_dir, state_identity.as_deref())?;
-    config.out_dir(owned.root());
-    if let Some(policy) = &managed {
-        eprintln!("Gometry TIFF native recipe: managed source");
-        policy.configure(&mut config);
-    } else {
-        eprintln!("Gometry TIFF native recipe: stock source");
-    }
-    if owned.is_compatible() {
-        config.always_configure(false);
-    } else {
-        eprintln!("Gometry TIFF native state: fresh owned build/install");
-        cmake_flags::configure_fresh_build(&mut config);
-    }
+    config.out_dir(cmake_flags::fresh_source_dir(&out_dir)?);
     let archive_name = if msvc { "tiff.lib" } else { "libtiff.a" };
     let install = TiffInstall::from_manifest(&config.build(), archive_name)?;
-    if let Some(identity) = install_identity {
-        install.write_receipt(&receipt, &identity, &license)?;
-    }
-    owned.finish()?;
     install.emit(&zlib.library);
     Ok(())
 }
@@ -129,14 +69,9 @@ impl Zlib {
             library,
         })
     }
-
-    /// The stock provider declares the same include directory under both keys.
-    fn agrees_with_cargo_include(&self) -> bool {
-        env::var_os(ZLIB_INCLUDE).is_some_and(|path| Path::new(&path) == self.include)
-    }
 }
 
-/// Configure the same TIFF targets and zlib files in every source mode.
+/// Configure the bundled TIFF targets against Cargo’s zlib files.
 fn configure(source: &Path, zlib: &Zlib) -> BuildResult<cmake::Config> {
     let mut config = cmake::Config::new(source);
     config
@@ -168,44 +103,6 @@ fn configure(source: &Path, zlib: &Zlib) -> BuildResult<cmake::Config> {
     Ok(config)
 }
 
-/// Bind build inputs shared by owned mutable state and the immutable recipe.
-fn input_identity(source: &Path, pin: &Path, license: &Path, zlib: &Zlib) -> io::Result<String> {
-    let mut key = Identity::new("tiff-inputs");
-    key.add(include_bytes!("build.rs"));
-    key.add(include_bytes!("Cargo.toml"));
-    key.file("libtiff.pin", pin)?;
-    key.file("upstream license", license)?;
-    for name in [
-        "CMakeLists.txt",
-        "configure.ac",
-        "VERSION",
-        "RELEASE-DATE",
-        "libtiff-4.pc.in",
-        "placeholder.h",
-        "build/CMakeLists.txt",
-    ] {
-        key.file(name, &source.join(name))?;
-    }
-    for tree in ["cmake", "libtiff", "port"] {
-        key.add(tree.as_bytes());
-        key.tree(&source.join(tree))?;
-    }
-    key.file("stock zlib archive", &zlib.library)?;
-    key.add(b"stock zlib include tree");
-    key.tree(&zlib.include)?;
-    Ok(key.finish())
-}
-
-/// Admit only the canonical mapped Cargo-output layout for the zlib headers.
-fn portable_identity(policy: &ManagedCmake, zlib: &Zlib, content: &str) -> Option<String> {
-    let mut key = policy.portable_identity(CATALOG_COMPONENT)?;
-    key.identity().add(content.as_bytes());
-    key.dependency_path("stock zlib root", &zlib.root)?;
-    key.dependency_path("stock zlib include", &zlib.include)?;
-    key.dependency_path("stock zlib archive", &zlib.library)?;
-    Some(key.finish())
-}
-
 /// One installed libtiff archive and its matching public headers.
 struct TiffInstall {
     include: PathBuf,
@@ -213,18 +110,6 @@ struct TiffInstall {
 }
 
 impl TiffInstall {
-    /// Verify the normalized immutable layout before emitting Cargo metadata.
-    fn from_catalog(root: &Path) -> Option<Self> {
-        let include = root.join("include");
-        let library = root.join(CATALOG_ARCHIVE);
-        (library.is_file()
-            && root.join(CATALOG_NOTICE).is_file()
-            && PUBLIC_HEADERS
-                .iter()
-                .all(|name| include.join(name).is_file()))
-        .then_some(Self { include, library })
-    }
-
     /// Resolve this CMake invocation's outputs, not leftovers in the prefix.
     fn from_manifest(prefix: &Path, archive_name: &str) -> BuildResult<Self> {
         let manifest_path = prefix.join("build/install_manifest.txt");
@@ -275,29 +160,9 @@ impl TiffInstall {
         println!("cargo:library={}", self.library.display());
         println!("cargo:z_library={}", zlib_library.display());
     }
-
-    /// Certify actual manifest outputs; the producer stages only these files.
-    fn write_receipt(&self, receipt: &Path, identity: &str, license: &Path) -> io::Result<()> {
-        let headers =
-            PUBLIC_HEADERS.map(|name| (format!("include/{name}"), self.include.join(name)));
-        let mut files = vec![
-            (CATALOG_ARCHIVE, self.library.as_path()),
-            (CATALOG_NOTICE, license),
-        ];
-        files.extend(
-            headers
-                .iter()
-                .map(|(name, path)| (name.as_str(), path.as_path())),
-        );
-        write_receipt(receipt, identity, &files)
-    }
 }
 
-fn verify_pinned_source(
-    source: &Path,
-    pin_path: &Path,
-    managed: Option<&ManagedCmake>,
-) -> BuildResult {
+fn verify_pinned_source(source: &Path, pin_path: &Path) -> BuildResult {
     let cmake = source.join("CMakeLists.txt");
     let version = source.join("VERSION");
     let hint = "run `git submodule update --init vendor/libtiff/source`";
@@ -335,8 +200,7 @@ fn verify_pinned_source(
         return Ok(());
     }
     let git = |args: &[&str]| {
-        managed
-            .map_or_else(|| Command::new("git"), ManagedCmake::git_command)
+        Command::new("git")
             .arg("-C")
             .arg(source)
             .args(args)

@@ -1,9 +1,4 @@
-{
-  nativeTrial ? false,
-  nativeTrialCatalog ? null,
-  nativeTrialCompiler ? "clang",
-  nativeTrialRecipes ? null,
-}:
+{ }:
 
 let
   pkgs = import (fetchTarball {
@@ -40,6 +35,7 @@ let
     oha
     python
     pyright
+    sqlite
 
     (makeScript "nixpkgs-update" ''
       revision=$(curl -fsSL https://channels.nixos.org/nixpkgs-unstable/git-revision)
@@ -151,44 +147,8 @@ let
     # h2corn/bench/README.md.
     export MATURIN_PEP517_ARGS="--profile dev"
   '';
-  ordinaryShell = pkgs.mkShell {
-    buildInputs = packages';
-    shellHook = shell';
-  };
-  nativeBuild = args: import ./gometry/tools/native-build ({ inherit pkgs ordinaryShell; } // args);
-  catalogPointer = "/etc/native-build/gometry";
-  compilerCacheFile = "/etc/cargo/compiler-cache.json";
-  fleetCatalogPath =
-    if builtins.pathExists catalogPointer then
-      pkgs.lib.removeSuffix "\n" (builtins.readFile catalogPointer)
-    else
-      "";
-  hasFleetNative =
-    pkgs.stdenv.hostPlatform.isLinux
-    && pkgs.stdenv.hostPlatform.isx86_64
-    && builtins.match "/nix/store/[0-9a-z]{32}-gometry-native-catalogs" fleetCatalogPath != null
-    && builtins.pathExists fleetCatalogPath
-    && builtins.pathExists compilerCacheFile;
-  fleetNative = nativeBuild {
-    catalog = builtins.storePath fleetCatalogPath;
-    compilerCache = builtins.fromJSON (
-      builtins.unsafeDiscardStringContext (builtins.readFile compilerCacheFile)
-    );
-  };
 in
-if nativeTrial then
-  nativeBuild {
-    catalog = nativeTrialCatalog;
-    compiler = nativeTrialCompiler;
-    candidateRecipes = nativeTrialRecipes;
-  }
-else if hasFleetNative then
-  ordinaryShell.overrideAttrs (previous: {
-    shellHook = previous.shellHook + ''
-      export FLEET_CARGO_MBX=${fleetNative.projectWorker}
-      export GOMETRY_NATIVE_SHELL_PROVIDER="$FLEET_CARGO_MBX"
-      export GOMETRY_NATIVE_SHELL_OUT="$out"
-    '';
-  })
-else
-  ordinaryShell
+pkgs.mkShell {
+  buildInputs = packages';
+  shellHook = shell';
+}

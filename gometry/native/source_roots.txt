@@ -1,11 +1,9 @@
 # `cargo` roots are included through Maturin's path-dependency traversal.
 # `root` roots are copied into the standalone sdist by source_artifact.py.
 cargo native/cmake-flags
-cargo native/install
 cargo native/libtiff-sys
 cargo vendor/cmake-rs/cmake
 cargo vendor/h3o
-cargo vendor/libsqlite3-sys
 cargo vendor/pyo3/pyo3
 cargo vendor/proj-sys
 cargo vendor/rust-numpy
