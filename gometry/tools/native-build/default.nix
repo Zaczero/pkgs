@@ -12,9 +12,18 @@
 }:
 let
   inherit (pkgs) lib;
-  client = builtins.match ''exec ([^ ]+) cargo ([^ ]+) "\$@"'' (
-    builtins.elemAt (lib.splitString "\n" (builtins.readFile installedCargo)) 1
-  );
+  # Only the private offload client needs the desktop launcher's command line.
+  # Fleet workers get their Cargo, mbx and output resolver from compilerCache.
+  client =
+    let
+      parsed = builtins.match ''exec ([^ ]+) cargo ([^ ]+) "\$@"'' (
+        builtins.elemAt (lib.splitString "\n" (builtins.readFile installedCargo)) 1
+      );
+    in
+    if parsed == null then
+      throw "the private Gometry trial requires the installed build-offload Cargo launcher"
+    else
+      parsed;
   # Attach Nix dependency context to paths read from the installed package.
   installed =
     path:
@@ -239,9 +248,6 @@ assert lib.assertMsg (
   && builtins.all (recipe: builtins.elem recipe supportedCandidates) selectedRecipes
   && lib.unique selectedRecipes == selectedRecipes
 ) "Gometry native trial candidate recipes must be distinct supported components";
-assert lib.assertMsg (
-  client != null
-) "the private Gometry trial requires the installed build-offload Cargo launcher";
 pkgs.symlinkJoin {
   name = "gometry-native-shell";
   paths = [
