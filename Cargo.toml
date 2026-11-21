@@ -9,6 +9,7 @@ members = [
   "h2corn",
   "lrucache-rs",
   "native/cmake-flags",
+  "native/install",
   "native/libtiff-sys",
   "osm-shortlink",
   "polyline-rs",

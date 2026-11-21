@@ -48,6 +48,7 @@ name = "proj_sys"
 path = "src/lib.rs"
 
 [dependencies.libsqlite3-sys]
+path = "../libsqlite3-sys"
 version = "0.38.2"
 
 [dependencies.link-cplusplus]
@@ -76,6 +77,9 @@ version = "0.4.40"
 
 [build-dependencies.cmake-flags]
 path = "../../native/cmake-flags"
+
+[build-dependencies.gometry-native-install]
+path = "../../native/install"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

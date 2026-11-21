@@ -1,4 +1,9 @@
-{ }:
+{
+  nativeTrial ? false,
+  nativeTrialCatalog ? null,
+  nativeTrialCompiler ? "clang",
+  nativeTrialRecipes ? null,
+}:
 
 let
   pkgs = import (fetchTarball {
@@ -145,9 +150,19 @@ let
     # not source this shell), and benchmarks must still build release -- see
     # h2corn/bench/README.md.
     export MATURIN_PEP517_ARGS="--profile dev"
+
   '';
+  ordinaryShell = pkgs.mkShell {
+    buildInputs = packages';
+    shellHook = shell';
+  };
 in
-pkgs.mkShell {
-  buildInputs = packages';
-  shellHook = shell';
-}
+if nativeTrial then
+  import ./gometry/tools/native-build {
+    inherit pkgs ordinaryShell;
+    catalog = nativeTrialCatalog;
+    compiler = nativeTrialCompiler;
+    candidateRecipes = nativeTrialRecipes;
+  }
+else
+  ordinaryShell

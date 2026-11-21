@@ -14,7 +14,6 @@ from pathlib import Path
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPO = PACKAGE_ROOT.parent
 CRATE = REPO / 'native' / 'libtiff-sys'
-HELPER = REPO / 'native' / 'cmake-flags'
 PROVIDER = REPO / 'vendor' / 'libtiff'
 LIBTIFF = PROVIDER / 'source'
 COMMIT = 'd01a94be176f5f6a87f7ee1c0b32e65416aa2b4d'
@@ -50,23 +49,18 @@ def initialized_check() -> None:
 
 
 def workspace_copy(destination: Path) -> Path:
+    """Materialize the real workspace, except the libtiff source gitlink."""
     root = destination / 'workspace'
-    root.mkdir(parents=True)
-    (root / 'Cargo.toml').write_text(
-        '[workspace]\n'
-        'members = ["native/cmake-flags", "native/libtiff-sys"]\n'
-        'resolver = "3"\n\n'
-        '[workspace.package]\n'
-        'edition = "2024"\n'
-        'publish = false\n\n'
-        '[workspace.lints.rust]\n'
-        'unused_crate_dependencies = "warn"\n'
-    )
-    (root / 'native').mkdir()
-    shutil.copytree(HELPER, root / 'native' / 'cmake-flags')
-    shutil.copytree(CRATE, root / 'native' / 'libtiff-sys')
-    shutil.copytree(PROVIDER, root / 'vendor' / 'libtiff')
-    shutil.rmtree(root / 'vendor' / 'libtiff' / 'source')
+    tracked = run(['git', 'ls-files', '--cached', '-z'], cwd=REPO)
+    assert tracked.returncode == 0, tracked.stderr
+    source_gitlink = LIBTIFF.relative_to(REPO)
+    for entry in tracked.stdout.rstrip('\0').split('\0'):
+        relative = Path(entry)
+        if relative == source_gitlink:
+            continue
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / relative, target, follow_symlinks=False)
     return root
 
 
@@ -79,8 +73,9 @@ def cargo_check(root: Path, target: Path) -> subprocess.CompletedProcess[str]:
             'cargo',
             'check',
             '--offline',
+            '--locked',
             '--manifest-path',
-            str(root / 'native' / 'libtiff-sys' / 'Cargo.toml'),
+            str(root / CRATE.relative_to(REPO) / 'Cargo.toml'),
         ],
         cwd=root,
         env=environment,
@@ -93,16 +88,19 @@ def negative_check() -> None:
         root = workspace_copy(base)
         build = cargo_check(root, base / 'target')
         output = build.stdout + build.stderr
-        assert build.returncode != 0
-        assert 'libtiff source is not initialized' in output
-        assert HINT in output
+        assert build.returncode != 0, output
+        assert 'libtiff source is not initialized' in output, output
+        assert HINT in output, output
 
 
 def dirty_check() -> None:
     with tempfile.TemporaryDirectory(prefix='gometry-libtiff-dirty-') as temporary:
-        base = Path(temporary)
-        root = workspace_copy(base)
-        copy = root / 'vendor' / 'libtiff' / 'source'
+        root = Path(temporary)
+        provider = root / PROVIDER.relative_to(REPO)
+        provider.mkdir(parents=True)
+        shutil.copy2(PROVIDER / 'libtiff.pin', provider)
+        shutil.copytree(PROVIDER / 'notices', provider / 'notices')
+        copy = provider / 'source'
         clone = run(['git', 'clone', '--no-local', str(LIBTIFF), str(copy)], cwd=REPO)
         assert clone.returncode == 0, clone.stderr
         verify_checkout_for(root, copy)

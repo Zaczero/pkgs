@@ -1,0 +1,13 @@
+[package]
+name = "gometry-native-install"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Admission and lifecycle of Gometry native installations"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

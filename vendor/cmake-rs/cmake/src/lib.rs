@@ -50,8 +50,8 @@ use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::prelude::*;
 use std::io::ErrorKind;
+use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -73,6 +73,9 @@ pub struct Config {
     build_args: Vec<OsString>,
     cmake_target: Option<String>,
     env: Vec<(OsString, OsString)>,
+    native_env: Option<HashMap<OsString, OsString>>,
+    #[cfg(unix)]
+    native_cmake_dispatch: Option<NativeCmakeDispatch>,
     static_crt: Option<bool>,
     uses_cxx11: bool,
     always_configure: bool,
@@ -104,6 +107,13 @@ pub struct Config {
 ///
 pub fn build<P: AsRef<Path>>(path: P) -> PathBuf {
     Config::new(path.as_ref()).build()
+}
+
+#[cfg(unix)]
+struct NativeCmakeDispatch {
+    executable: PathBuf,
+    invocation: OsString,
+    environment: Vec<(OsString, OsString)>,
 }
 
 impl Config {
@@ -140,7 +150,7 @@ impl Config {
                         unknown
                     );
                     RustProfile::Release
-                }
+                },
             };
 
             let opt_level = match &getenv_unwrap("OPT_LEVEL")[..] {
@@ -157,7 +167,7 @@ impl Config {
                         unknown, default_opt_level
                     );
                     default_opt_level
-                }
+                },
             };
 
             let debug_info: bool = match &getenv_unwrap("DEBUG")[..] {
@@ -166,7 +176,7 @@ impl Config {
                 unknown => {
                     eprintln!("Warning: unknown debug={}; defaulting to `true`.", unknown);
                     true
-                }
+                },
             };
 
             match (opt_level, debug_info) {
@@ -199,6 +209,9 @@ impl Config {
             build_args: Vec::new(),
             cmake_target: None,
             env: Vec::new(),
+            native_env: None,
+            #[cfg(unix)]
+            native_cmake_dispatch: None,
             static_crt: None,
             uses_cxx11: false,
             always_configure: true,
@@ -374,6 +387,34 @@ impl Config {
         self
     }
 
+    /// Select a complete environment snapshot for a native Linux build.
+    ///
+    /// Tool selection, compiler discovery, CMake version discovery, configure,
+    /// and build use this snapshot instead of inheriting the process environment.
+    /// Include the `PATH`, Cargo context and toolchain inputs the native tools
+    /// need; omitted keys do not fall back to the process environment. Settings
+    /// from [`Config::env`] still take precedence for configure and build.
+    /// Cargo's jobserver and parallelism settings continue to come from Cargo.
+    ///
+    /// This does not change the build script's own environment. The caller owns
+    /// invalidation when the supplied snapshot changes and must not reuse
+    /// incompatible CMake build or install state. Omit this call for the stock
+    /// environment behavior.
+    pub fn native_env_snapshot<I, K, V>(&mut self, vars: I) -> &mut Config
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        self.native_env = Some(
+            vars.into_iter()
+                .map(|(key, value)| (key.as_ref().to_owned(), value.as_ref().to_owned()))
+                .collect(),
+        );
+        self.env_cache.clear();
+        self
+    }
+
     /// Sets the build target for the final `cmake` build step, this will
     /// default to "install" if not specified.
     pub fn build_target(&mut self, target: &str) -> &mut Config {
@@ -453,6 +494,10 @@ impl Config {
         };
         let host = self.host.clone().unwrap_or_else(|| getenv_unwrap("HOST"));
 
+        if self.native_env.is_some() && (!cfg!(target_os = "linux") || target != host) {
+            fail("a native environment snapshot requires a native Linux build");
+        }
+
         // Some decisions later on are made if CMAKE_TOOLCHAIN_FILE is defined,
         // so we need to read it from the environment variables from the beginning.
         if !self.defined("CMAKE_TOOLCHAIN_FILE") {
@@ -492,7 +537,7 @@ impl Config {
                             "powerpc64le" => (name, "ppc64le"),
                             _ => (name, arch),
                         }
-                    }
+                    },
                     ("netbsd", arch) => ("NetBSD", arch),
                     ("openbsd", "x86_64") => ("OpenBSD", "amd64"),
                     ("openbsd", arch) => ("OpenBSD", arch),
@@ -558,6 +603,10 @@ impl Config {
             c_cfg.pic(explicit_flag);
             cxx_cfg.pic(explicit_flag);
         }
+        if let Some(vars) = &self.native_env {
+            c_cfg.set_envs_snapshot(vars);
+            cxx_cfg.set_envs_snapshot(vars);
+        }
         let c_compiler = c_cfg.get_compiler();
         let cxx_compiler = cxx_cfg.get_compiler();
         let asm_compiler = c_cfg.get_compiler();
@@ -589,7 +638,8 @@ impl Config {
         // Build up the first cmake command to build the build system.
         let mut cmd = self.cmake_configure_command(&target);
 
-        let version = Version::from_command(cmd.get_program()).unwrap_or_default();
+        let version =
+            Version::from_command(self.cmake_native_command(cmd.get_program())).unwrap_or_default();
 
         if self.verbose_cmake {
             cmd.arg("-Wdev");
@@ -631,7 +681,9 @@ impl Config {
                     let generator = match (has_msys2, has_mingw32) {
                         (true, _) => "MSYS Makefiles",
                         (false, true) => "MinGW Makefiles",
-                        (false, false) => fail("no valid generator found for GNU toolchain; MSYS or MinGW must be installed")
+                        (false, false) => fail(
+                            "no valid generator found for GNU toolchain; MSYS or MinGW must be installed",
+                        ),
                     };
 
                     cmd.arg("-G").arg(generator);
@@ -642,7 +694,7 @@ impl Config {
                 // systems may need the `windres` or `dlltool` variables set, so
                 // set them if possible.
                 if !self.defined("CMAKE_RC_COMPILER") {
-                    let exe = find_exe(c_compiler.path());
+                    let exe = self.find_exe(c_compiler.path());
                     if let Some(name) = exe.file_name().unwrap().to_str() {
                         let name = name.replace("gcc", "windres");
                         let windres = exe.with_file_name(name);
@@ -796,7 +848,7 @@ impl Config {
                     let mut ccompiler = OsString::from("-D");
                     ccompiler.push(&tool_var);
                     ccompiler.push("=");
-                    ccompiler.push(find_exe(compiler.path()));
+                    ccompiler.push(self.find_exe(compiler.path()));
                     #[cfg(windows)]
                     {
                         // CMake doesn't like unescaped `\`s in compiler paths
@@ -831,13 +883,14 @@ impl Config {
             cmd.arg("-DCMAKE_VERBOSE_MAKEFILE:BOOL=ON");
         }
 
-        for (k, v) in c_compiler.env().iter().chain(&self.env) {
-            cmd.env(k, v);
-        }
-
+        self.apply_cmake_env(&mut cmd, &c_compiler);
         if self.always_configure || !build_dir.join("CMakeCache.txt").exists() {
             cmd.args(&self.configure_args);
-            run(cmd.env("CMAKE_PREFIX_PATH", cmake_prefix_path), "cmake");
+            run(
+                cmd.env("CMAKE_PREFIX_PATH", cmake_prefix_path),
+                "cmake",
+                self.native_env.is_some(),
+            );
         } else {
             println!("CMake project was already configured. Skipping configuration step.");
         }
@@ -845,10 +898,7 @@ impl Config {
         // And build!
         let mut cmd = self.cmake_build_command(&target);
         cmd.current_dir(&build_dir);
-
-        for (k, v) in c_compiler.env().iter().chain(&self.env) {
-            cmd.env(k, v);
-        }
+        self.apply_cmake_env(&mut cmd, &c_compiler);
 
         // If the generated project is Makefile based we should carefully transfer corresponding CARGO_MAKEFLAGS
         let mut use_jobserver = false;
@@ -873,8 +923,8 @@ impl Config {
                 {
                     use_jobserver = true;
                     cmd.env("MAKEFLAGS", makeflags);
-                }
-                _ => {}
+                },
+                _ => {},
             }
         }
 
@@ -903,10 +953,50 @@ impl Config {
             cmd.arg("--").args(&self.build_args);
         }
 
-        run(&mut cmd, "cmake");
+        run(&mut cmd, "cmake", self.native_env.is_some());
 
         println!("cargo:root={}", dst.display());
         dst
+    }
+
+    /// Run all native CMake invocations (including the version probe) through
+    /// a selected Unix multicall executable without opening its dispatch alias.
+    /// The caller owns the executable and dispatch-name validation. The extra
+    /// environment is scoped to CMake, not to compiler discovery in cc-rs.
+    #[cfg(unix)]
+    pub fn native_cmake_dispatch<I, K, V>(
+        &mut self,
+        executable: impl AsRef<Path>,
+        invocation: impl AsRef<OsStr>,
+        environment: I,
+    ) -> &mut Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        self.native_cmake_dispatch = Some(NativeCmakeDispatch {
+            executable: executable.as_ref().to_path_buf(),
+            invocation: invocation.as_ref().to_owned(),
+            environment: environment
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+        });
+        self
+    }
+
+    fn cmake_native_command(&self, fallback: &OsStr) -> Command {
+        #[cfg(unix)]
+        if let Some(dispatch) = &self.native_cmake_dispatch {
+            use std::os::unix::process::CommandExt as _;
+            let mut command = self.native_command(&dispatch.executable);
+            command
+                .arg0(&dispatch.invocation)
+                .envs(dispatch.environment.iter().map(|(key, value)| (key, value)));
+            return command;
+        }
+        self.native_command(fallback)
     }
 
     fn cmake_executable(&mut self, target: &str) -> OsString {
@@ -939,7 +1029,8 @@ impl Config {
             cmd.arg(self.cmake_executable(target));
             cmd
         } else {
-            Command::new(self.cmake_executable(target))
+            let cmake = self.cmake_executable(target);
+            self.cmake_native_command(&cmake)
         }
     }
 
@@ -953,8 +1044,40 @@ impl Config {
             cmd.arg(self.cmake_executable(target));
             cmd
         } else {
-            Command::new(self.cmake_executable(target))
+            let cmake = self.cmake_executable(target);
+            self.cmake_native_command(&cmake)
         }
+    }
+
+    fn native_command(&self, program: impl AsRef<OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        if let Some(vars) = &self.native_env {
+            cmd.env_clear().envs(vars);
+        }
+        cmd
+    }
+
+    fn apply_cmake_env(&self, cmd: &mut Command, compiler: &cc::Tool) {
+        cmd.envs(compiler.get_envs())
+            .envs(self.env.iter().map(|(key, value)| (key, value)));
+    }
+
+    fn native_var(&self, key: &str) -> Option<OsString> {
+        match &self.native_env {
+            Some(vars) => vars.get(OsStr::new(key)).cloned(),
+            None => env::var_os(key),
+        }
+    }
+
+    fn find_exe(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            return path.to_owned();
+        }
+        rerun_if_env_changed("PATH");
+        env::split_paths(&self.native_var("PATH").unwrap_or_default())
+            .map(|p| p.join(path))
+            .find(|p| fs::metadata(p).is_ok())
+            .unwrap_or_else(|| path.to_owned())
     }
 
     fn getenv_os(&mut self, v: &str) -> Option<OsString> {
@@ -962,7 +1085,7 @@ impl Config {
             return val.clone();
         }
         rerun_if_env_changed(v);
-        let r = env::var_os(v);
+        let r = self.native_var(v);
         println!("{} = {:?}", v, r);
         self.env_cache.insert(v.to_string(), r.clone());
         r
@@ -985,7 +1108,7 @@ impl Config {
     }
 
     fn visual_studio_generator(&self, target: &str) -> String {
-        use cc::windows_registry::{find_vs_version, VsVers};
+        use cc::windows_registry::{VsVers, find_vs_version};
 
         // This cc-rs lookup reads VisualStudioVersion outside Build's tracking.
         rerun_if_env_changed("VisualStudioVersion");
@@ -1096,8 +1219,8 @@ impl Version {
         Some(Version::new(major, minor))
     }
 
-    fn from_command(executable: &OsStr) -> Option<Self> {
-        let output = Command::new(executable).arg("--version").output().ok()?;
+    fn from_command(mut cmd: Command) -> Option<Self> {
+        let output = cmd.arg("--version").output().ok()?;
         if !output.status.success() {
             return None;
         }
@@ -1115,8 +1238,13 @@ impl Default for Version {
     }
 }
 
-fn run(cmd: &mut Command, program: &str) {
-    eprintln!("running: {:?}", cmd);
+fn run(cmd: &mut Command, program: &str, snapshot: bool) {
+    if snapshot {
+        // Avoid exposing the complete environment to Cargo's build logs.
+        eprintln!("running: {:?} {:?}", cmd.get_program(), cmd.get_args());
+    } else {
+        eprintln!("running: {:?}", cmd);
+    }
     let status = match cmd.status() {
         Ok(status) => status,
         Err(ref e) if e.kind() == ErrorKind::NotFound => {
@@ -1124,7 +1252,7 @@ fn run(cmd: &mut Command, program: &str) {
                 "failed to execute command: {}\nis `{}` not installed?",
                 e, program
             ));
-        }
+        },
         Err(e) => fail(&format!("failed to execute command: {}", e)),
     };
     if !status.success() {
@@ -1139,17 +1267,6 @@ fn run(cmd: &mut Command, program: &str) {
             status
         ));
     }
-}
-
-fn find_exe(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_owned();
-    }
-    rerun_if_env_changed("PATH");
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join(path))
-        .find(|p| fs::metadata(p).is_ok())
-        .unwrap_or_else(|| path.to_owned())
 }
 
 fn rerun_if_env_changed(variable: &str) {
@@ -1265,8 +1382,9 @@ fn find_cmake_executable(_target: &str) -> Option<OsString> {
 
 #[cfg(test)]
 mod tests {
-    use super::uses_named_pipe_jobserver;
-    use super::Version;
+    use std::process::Command;
+
+    use super::{Version, uses_named_pipe_jobserver};
 
     #[test]
     fn test_cmake_version() {
@@ -1279,7 +1397,7 @@ CMake suite maintained and supported by Kitware (kitware.com/cmake).
         assert!(Version::new(3, 22) > Version::new(3, 21));
         assert!(Version::new(3, 22) < Version::new(3, 23));
 
-        let _v = Version::from_command("cmake".as_ref()).unwrap();
+        let _v = Version::from_command(Command::new("cmake")).unwrap();
     }
 
     #[test]
