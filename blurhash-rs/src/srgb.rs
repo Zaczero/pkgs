@@ -22,11 +22,7 @@ pub(crate) fn linear_to_srgb_u8(v: f32) -> u8 {
         return 255;
     }
 
-    // Approximation mode: map linear -> u8 via a dense LUT.
-    //
-    // This is much faster than calling powf() per channel per pixel and is
-    // visually indistinguishable for BlurHash previews, but not byte-identical
-    // to reference implementations.
+    // Dense LUT avoids per-channel powf(); differs from exact sRGB by at most 1 level.
     let idx = (v * LAST_INDEX as f32 + 0.5) as usize;
     LINEAR_TO_SRGB_U8
         .get(idx.min(LAST_INDEX))

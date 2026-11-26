@@ -1,13 +1,12 @@
 """Structural stub checks mypy cannot express.
 
-Four gates over the stub AST + live runtime:
+Five checks over the stub AST and live runtime:
 
 * **overload hygiene** — in a same-name multi-def group every def must carry
   ``@overload``, and the variants must agree on parameter names, kinds, order
   and defaults (``gen-docs-sync`` owns where the shared docstring sits).
   An undecorated def in a group is the silent dead-overload class: pyright
-  applies last-def-wins without a diagnostic, so the narrowing simply vanishes
-  (this exact corruption shipped once — 22 dead defs from a stray codemod).
+  applies last-def-wins without a diagnostic, so the narrowing simply vanishes.
 * **finality** — a runtime class that cannot be subclassed (any PyO3 class
   without ``#[pyclass(subclass)]``) must be ``@final`` in the stub, and vice
   versa, so user subclassing fails statically instead of at import time.
@@ -174,10 +173,7 @@ def _collect_overload_hygiene(ctx: CheckContext, errors: list[str]) -> None:
 def _check_duplicate_decorators(
     ctx: CheckContext, path: str, errors: list[str]
 ) -> None:
-    """A def carrying the same decorator twice is codemod residue (60 stacked
-    ``@overload`` lines once shipped silently — Python tolerates the
-    duplicates, so only this lint sees them).
-    """
+    """Flag duplicate decorators on a def, which Python tolerates silently."""
     for node in ast.walk(ctx.stub_ast):
         if not isinstance(node, ast.FunctionDef):
             continue

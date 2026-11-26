@@ -71,11 +71,8 @@ DEFAULT_IGNORED_TYPE_NAMES: frozenset[str] = frozenset({
 class MacroExport:
     """A project macro that declares a ``#[pyclass]`` the attribute scan cannot see.
 
-    gometry writes ``geometry_leaf!(PyPoint, "Point", "docstring")``, so the
-    Rust identifier and the Python export name are the invocation's first two
-    arguments. Positions, not a regex: the arguments come from the parsed token
-    tree, so there is no pattern to get subtly wrong and no capture-group
-    convention to remember.
+    Arguments are indexed by position in the parsed token tree (for example,
+    ``rust=0, python=1`` for ``my_macro!(PyPoint, "Point", "docstring")``).
 
     Parameters
     ----------
@@ -164,8 +161,6 @@ class TokenConfig:
     types_module: str
     vocabulary_export: str
     enum_macro: str = 'token_enum'
-    #: Runtime vocabularies backed by a non-macro owner (for example an error
-    #: attribute enum). They still compare their stub Literal exactly.
     extra_vocabulary: frozenset[str] = frozenset()
 
 

@@ -50,20 +50,13 @@ _Def = TypeVar('_Def', cst.ClassDef, cst.FunctionDef)
 
 
 def _escape(text: str) -> str:
-    """Docstring text made safe as the body of a triple-quoted literal.
+    """Escape docstring text for a triple-quoted Python literal.
 
-    Escaping the backslash and the triple quote was not enough, and both
-    survivors were quiet rather than loud. A doc ending in one quote closed the
-    literal a character early — an unterminated string, so ``gen-docs``
-    aborted. A doc ending in two parsed as a *shorter* literal, and the stub
-    kept the truncated text with ``gen-docs-sync`` calling it in sync forever.
-    Escaping a trailing quote fixes both. A carriage return needs escaping too:
-    raw, the tokenizer folds it into a newline and the prose silently changes.
+    Escapes backslashes, carriage returns, any run of three quotes, and a
+    trailing quote so the emitted literal round-trips intact while keeping
+    ordinary quoted prose readable.
     """
     text = '\n'.join('' if not line.strip() else line for line in text.split('\n'))
-    # The body of a `"""` literal is safe exactly when it contains no run of
-    # three quotes and does not end in one. Escape only the quotes that break
-    # those two rules, so ordinary quoted prose stays readable in the stub.
     out: list[str] = []
     run = 0
     for char in text.replace('\\', '\\\\').replace('\r', '\\r'):

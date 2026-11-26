@@ -1,4 +1,4 @@
-//! Numeric protocol calls preserving provider exceptions and ownership.
+//! Numeric index and buffer protocol checks preserving provider exceptions and ownership.
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyBool;
@@ -6,7 +6,7 @@ use pyo3::types::PyBool;
 /// Whether Python's numeric index slot is present on the value's type.
 ///
 /// This is deliberately a type-slot query rather than an attribute lookup:
-/// an instance-only ``__index__`` attribute is not part of Python's index
+/// an instance-only `__index__` attribute is not part of Python's index
 /// protocol and must not be invoked or used for classification.
 pub fn has_index(value: &Bound<'_, PyAny>) -> bool {
     // SAFETY: `value` is a live Python object while its `Bound` is held.

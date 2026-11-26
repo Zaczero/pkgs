@@ -13,7 +13,7 @@ fn type_has_slot(value: &Bound<'_, PyAny>, slot: std::ffi::c_int) -> bool {
 
 /// Whether the type supplies Python's iterator or legacy sequence protocol.
 ///
-/// Instance attributes named ``__iter__`` and ``__getitem__`` do not
+/// Instance attributes named `__iter__` and `__getitem__` do not
 /// participate in implicit special-method lookup.
 pub fn has_iter_protocol(value: &Bound<'_, PyAny>) -> bool {
     type_has_slot(value, ffi::Py_tp_iter) || type_has_slot(value, ffi::Py_sq_item)

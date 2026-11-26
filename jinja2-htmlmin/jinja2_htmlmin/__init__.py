@@ -130,25 +130,15 @@ def minify_loader(
     PrefixLoader. ModuleLoader and Environment.from_string bypass this boundary.
     Dynamic rendered values are not minified or sanitized.
 
-    :param loader: Jinja2 loader instance to enhance
-    :param kwargs: Minifier configuration options (see
-                   https://htmlmin.readthedocs.io/en/latest/reference.html)
-    :return: The same loader instance, with get_source replaced in place.
-    :raises: Source-loader, Jinja, and htmlmin2 errors propagate. Minifier options
-             are applied when source is loaded.
+    Args:
+        loader: Jinja2 loader instance to wrap in place.
+        **kwargs: Minifier options passed to ``htmlmin2`` when source is loaded.
 
-    Example::
+    Returns:
+        The same loader instance with ``get_source`` replaced in place.
 
-        from jinja2 import DictLoader, Environment
-        from jinja2_htmlmin import minify_loader
-
-        loader = minify_loader(DictLoader({
-            "index.html": "<!-- greeting --><p>{{ title }}</p>",
-        }), remove_comments=True)
-        env = Environment(loader=loader, autoescape=True)
-        assert env.get_template("index.html").render(title="<Hello>") == (
-            "<p>&lt;Hello&gt;</p>"
-        )
+    Raises:
+        Exception: Source-loader, Jinja2, and ``htmlmin2`` errors propagate.
     """
     if 'pre_tags' in kwargs:
         kwargs['pre_tags'] = tuple(kwargs['pre_tags'])

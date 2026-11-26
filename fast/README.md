@@ -52,8 +52,8 @@ fast --separator +++ printf '%s' ::: +++ printf '%s' other
 ```
 
 Only a complete argument matching the marker is special; `name:::suffix` is
-ordinary data. Quoting `:::` does not escape it because the shell removes those
-quotes before calling `fast`. Empty commands and empty separators are errors.
+ordinary data. Quoting `:::` does not escape it. Empty commands and empty
+separators are errors.
 To use pipelines, redirections, shell expansion, or shell builtins, explicitly
 invoke the shell, for example `sh -c 'producer | consumer'`. Shell startup is then
 part of that command's timing.

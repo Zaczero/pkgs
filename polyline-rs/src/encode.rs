@@ -33,6 +33,7 @@ fn encode_coordinate(
     coordinate: Coordinate,
 ) -> Result<i32, PolylineError> {
     let scaled = coordinate_value * scale;
+    // `f64::round` preserves this codec's half-away-from-zero rule.
     let rounded = scaled.round();
     if !rounded.is_finite() || rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
         return Err(PolylineError::CoordinateOutOfRange { index, coordinate });
@@ -74,7 +75,6 @@ impl Encoder {
             (second, first)
         };
 
-        // `f64::round` preserves this codec's half-away-from-zero rule.
         self.last_lat = encode_coordinate(
             &mut self.out,
             lat_f,

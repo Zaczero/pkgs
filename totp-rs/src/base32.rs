@@ -78,7 +78,6 @@ pub(crate) fn decode_base32_secret(encoded: &str) -> Result<Vec<u8>, TotpError> 
             .checked_add(5)
             .expect("a base32 remainder has fewer than eight bits");
 
-        // Each digit adds five bits to a remainder below eight.
         if bits >= 8 {
             bits = bits.checked_sub(8).expect("a complete byte is available");
             out.push((acc >> bits) as u8);

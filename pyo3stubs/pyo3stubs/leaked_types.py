@@ -21,13 +21,7 @@ if TYPE_CHECKING:
 
 
 def _all_args(args: ast.arguments) -> list[ast.arg]:
-    """Every annotated parameter, including the kinds a partial walk misses.
-
-    `posonlyargs`, `*args` and `**kwargs` were skipped, so a leaked pyclass in
-    a positional-only parameter was invisible -- and gometry's stub alone has
-    136 `, /` markers. `structural._parameters` already walks all five kinds;
-    the two modules disagreed about what a parameter list is.
-    """
+    """Return all five parameter kinds (posonly, regular, kwonly, vararg, kwarg)."""
     optional = [args.vararg, args.kwarg]
     return [
         *args.posonlyargs,

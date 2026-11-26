@@ -170,10 +170,8 @@ original headers.
 
 Ordinary streams have no per-message flush guarantee; register a type as
 [streaming](#server-sent-events-sse) for incremental delivery. Omitted
-`more_body` means false. Configure the process-wide registry before serving
-requests. Registration is
-case-insensitive and idempotent; a plain re-add retains streaming membership,
-and removal clears both memberships.
+`more_body` means `False`. Registration is case-insensitive and idempotent; a
+plain re-add retains streaming membership, and removal clears both memberships.
 
 `http.response.pathsend` is forwarded uncompressed when it is the first
 content message. The identity path preserves zero-copy capability; an encoded

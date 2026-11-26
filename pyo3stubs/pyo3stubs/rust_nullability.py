@@ -68,10 +68,8 @@ def _optional_attrs(cfg: StubConfig) -> dict[tuple[str, str], str]:
     found: dict[tuple[str, str], str] = {}
     for source in iter_sources(cfg):
         for item in source.walk():
-            # Keyed on the member's `#[getter]`, not the impl's `#[pymethods]`:
-            # a project macro may supply the latter, which hid 29 of gometry's
-            # 195 getters from this gate. `#[getter]` does not compile outside
-            # `#[pymethods]`, so it is the sound signal anyway.
+            # Key on `#[getter]` rather than `#[pymethods]`: project macros may
+            # supply the impl attribute, and `#[getter]` only compiles inside `#[pymethods]`.
             if item.kind != 'impl_item':
                 continue
             py_class = classes.get(item.name)

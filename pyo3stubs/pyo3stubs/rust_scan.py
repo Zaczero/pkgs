@@ -8,8 +8,7 @@ classes of defect unrepresentable rather than merely unlikely:
   string, not an export;
 * an item's body is the body the grammar gives it, so a unit struct cannot
   inherit the next struct's ``#[pyo3(get)]`` fields;
-* delimiters inside literals cannot derail a scan, so a ``(`` in a Rust default
-  no longer raises ``IndexError`` out of a gate;
+* delimiters inside literals cannot derail attribute splitting;
 * a ``macro_rules!`` *definition* declares nothing — only its invocations do;
 * the export view drops items provably disabled when ``test = false`` while
   retaining unknown cfg expressions; the raw view also includes test items.
@@ -200,9 +199,8 @@ def iter_sources(
 ) -> tuple[RustSource, ...]:
     """Every ``.rs`` file under ``src_root``, parsed once per run.
 
-    A ``check-all`` used to read and re-scan the tree once per Rust-facing
-    gate. The parse is shared, keyed on what the files look like right now, so
-    a suite that mutates a fixture between gates still sees its own edit.
+    Cached by file mtime and size so concurrent gates share one parse while
+    edits remain visible.
 
     ``export`` excludes only items provably disabled with ``test = false``.
     Unknown cfg predicates remain visible. ``all`` returns the raw attributed
@@ -284,9 +282,7 @@ def constructor_doc_sources(cfg: StubConfig) -> ConstructorDocInventory:
 
     PyO3 does not attach a ``#[new]``'s doc comment to anything Python can read:
     the class docstring comes from the ``#[pyclass]``, and ``__new__`` carries
-    CPython's inherited boilerplate. Without this the prose is written,
-    maintained, and unreachable — 16 of gometry's 20 constructors, several with
-    full numpydoc parameter tables. A configured macro may carry that same
+    CPython's inherited boilerplate. A configured macro may carry that same
     prose on the class ``impl`` in its invocation when the expanded ``#[new]``
     is not present in the retained syntax tree. Missing and unsupported
     carriers remain records so consumers cannot mistake them for no source.
@@ -543,12 +539,9 @@ def _name_and_type(node: Node) -> tuple[Node | None, Node | None]:
 def _macro_body_items(node: Node, trees: list[Tree]) -> tuple[Item, ...]:
     """Items declared inside a macro *invocation*'s token tree.
 
-    The grammar hands a macro body back as opaque tokens, so an
-    ``frozen_pymethods! { impl PyCrs { … } }`` wrapper hid its whole ``impl``
-    from every scan — 29 of gometry's 195 ``#[getter]``s and 3 of its
-    constructors. Re-parsing the body as Rust recovers them. A body that is not
-    Rust items simply yields none, so this cannot go wrong noisily; a
-    ``macro_rules!`` *definition* is a different node and is never reached here.
+    Re-parse macro invocation token trees as Rust so items wrapped in project
+    macros remain visible. Non-item macro bodies yield nothing; ``macro_rules!``
+    definitions are separate nodes and are not visited.
     """
     tree = _first(node, 'token_tree')
     if tree is None:

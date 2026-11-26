@@ -120,9 +120,8 @@ def _defaults_agree(
 def _declared(item: Item) -> tuple[str | None, str | None, int]:
     """``(signature, text_signature, line)`` across one item's attributes.
 
-    PyO3 accepts them on one attribute or several — the fixture's own function
-    carries ``#[pyfunction]`` and ``#[pyo3(signature = ..., text_signature =
-    ...)]`` — so the item, not the attribute, is the unit of comparison.
+    PyO3 allows ``signature`` and ``text_signature`` on separate attributes, so
+    collect them across the item.
     """
     signature = text_signature = None
     line = item.line

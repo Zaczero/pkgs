@@ -1,9 +1,7 @@
-"""How a violation is phrased, in one place.
+"""Consistent violation formatting and allowlist-rot checks.
 
-Every violation starts with a navigable location when the gate has one, so an
-editor can jump straight to it — several gates used to emit a bare symbol name
-and leave the reader to grep. Every allowlist is checked for rot the same way,
-because an allowlist nobody prunes is how a real violation goes quiet.
+Every violation starts with a navigable ``path:line`` location when available,
+and every allowlist is checked for unused entries.
 """
 
 from __future__ import annotations
@@ -19,15 +17,11 @@ if TYPE_CHECKING:
 
 
 class Findings(list[str]):  # ruff: ignore[subclass-builtin] - An annotated list; inherited mutation is intentional.
-    """A gate's violations, and how many subjects it examined finding them.
+    """A gate's violations and how many subjects it examined finding them.
 
-    A ``list`` subclass because the violations *are* the result; the count is
-    an annotation on it, produced by the same walk, so the two cannot drift.
-
-    Without it, a gate that finds no subjects at all is indistinguishable from
-    one that checked everything and was happy — `text-signature` printed
-    "matches signature attributes" on two packages that have no
-    ``text_signature`` attribute anywhere.
+    A ``list`` subclass so the violations and examined count stay coupled;
+    distinguishes a clean run from ``nothing to check`` when a gate finds zero
+    subjects.
     """
 
     __slots__ = ('examined',)

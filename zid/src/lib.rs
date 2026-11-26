@@ -26,7 +26,7 @@ impl From<ZidError> for PyErr {
 }
 
 #[pyfunction]
-/// Generate a process-local, monotonically reserved signed-63-bit identifier.
+/// Reserve one increasing, signed-64-bit-compatible identifier in this process's shared state.
 ///
 /// Logical milliseconds advance on sequence exhaustion and never move backward.
 /// Raises OverflowError when the 47-bit timestamp horizon is exhausted.

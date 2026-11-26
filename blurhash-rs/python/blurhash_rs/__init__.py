@@ -60,8 +60,8 @@ def blurhash_encode(
     ------
     ValueError
         If the image dimensions or component counts are invalid.
-    TypeError, OverflowError
-        If an argument cannot be converted to the native input type.
+    TypeError
+        If an argument has an incompatible type.
     OSError
         If Pillow cannot read the image source.
     """
@@ -114,8 +114,8 @@ def blurhash_decode(
         If the hash is malformed or the dimensions are nonpositive or outside
         the supported storage range, or ``punch`` is negative or nonfinite.
         The exception retains ``blurhash``.
-    TypeError, OverflowError
-        If an argument cannot be converted to the native input type.
+    TypeError
+        If an argument has an incompatible type.
     MemoryError
         If Pillow or Python cannot allocate the output image.
     """

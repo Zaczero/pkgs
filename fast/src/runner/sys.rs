@@ -427,7 +427,7 @@ fn poll_fds(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<(
     Ok(())
 }
 
-/// Convert nonnegative kernel CPU usage to the nanosecond observation domain.
+/// Convert a nonnegative kernel `timeval` to nanoseconds.
 pub(super) fn timeval_ns(time: libc::timeval) -> io::Result<u64> {
     let seconds = u64::try_from(time.tv_sec).map_err(io::Error::other)?;
     let micros = u64::try_from(time.tv_usec).map_err(io::Error::other)?;

@@ -38,15 +38,12 @@ def sizestr(size: float) -> str:
     TypeError
         If ``size`` is not a supported numeric value.
     """
-    # Handle non-finite values
     if not isinstance(size, int) and not isfinite(size):
         return f'({size})'
 
-    # Handle sign
     prefix = '-' if size < 0 else ''
     size = abs(size)
 
-    # Fast path for small values
     if size < 1024:
         return f'{prefix}{int(size)} B'
 

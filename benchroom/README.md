@@ -169,7 +169,7 @@ between requests. Label the population the plot actually shows.
 - `benchroom.sampling.fits_budget(remaining_seconds=..., required_seconds=...,
   optional_seconds=..., reserve_seconds=0)` admits optional work only after
   protecting required collection and finishing costs. Costs must be finite and
-  nonnegative; negative remaining time returns false.
+  nonnegative; negative remaining time returns `False`.
 - `benchroom.plot.curves(series, ...)` and `benchroom.plot.distribution(series,
   ...)` draw scaling/percentile curves and empirical CDFs; `benchroom.plot.save`
   writes figures and `benchroom.plot.theme` exposes the shared light/dark theme.

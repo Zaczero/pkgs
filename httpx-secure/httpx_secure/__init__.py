@@ -345,19 +345,24 @@ def httpx_ssrf_protection(
     for that connection's lifetime; cache expiry affects new connections only.
     Close and recreate the client to apply changed custom policy immediately.
 
+    Requests can raise ``SSRFProtectionError`` with the current request,
+    hostname, selected IP, and port. DNS/connect failures and connect deadlines
+    retain HTTPX's ``ConnectError``/``ConnectTimeout`` behavior. Custom-validator
+    exceptions propagate.
+
     Args:
-        client: Existing client, with no pending requests or open response streams.
+        client: Existing client with no pending requests or open response streams.
         check_globally_reachable: Block non-global IPs, including non-global IPv4
-            destinations embedded in the well-known NAT64 prefix. Defaults to True.
-        custom_validator: Optional sync or async function(hostname, ip, port)
-            returning bool. It runs after the global check. Required when
-            check_globally_reachable is False.
-        dns_cache_size: Maximum cached address selections or denials; defaults
-            to 1000. Entries distinguish hostname, port and local bind address.
-        dns_cache_ttl: Cache lifetime in seconds; defaults to 600. Expiry does
-            not revoke established connections.
-        happy_eyeballs_delay: Probe connection-attempt delay in seconds;
-            defaults to 0.25.
+            destinations embedded in the well-known NAT64 prefix.
+        custom_validator: Optional sync or async ``(hostname, ip, port) -> bool``
+            hook run after the global check. Required when
+            ``check_globally_reachable`` is ``False``.
+        dns_cache_size: Maximum cached address selections or denials. Entries
+            distinguish hostname, port, and local bind address.
+        dns_cache_ttl: Cache lifetime in seconds. Expiry does not revoke
+            established connections.
+        happy_eyeballs_delay: Probe connection-attempt delay in seconds.
+
     Returns:
         The same client instance with SSRF protection configured.
 
@@ -368,10 +373,6 @@ def httpx_ssrf_protection(
             custom transport/backend, or unsupported transport layout is present.
         RuntimeError: The client is closed, already protected, or has active or
             pending requests. Finish or close outstanding responses before retrying.
-
-    Requests can raise SSRFProtectionError with the current request, hostname,
-    selected IP and port. DNS/connect failures and connect deadlines retain HTTPX's
-    ConnectError/ConnectTimeout behavior. Custom-validator exceptions propagate.
     """
     if not isinstance(client, AsyncClient):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError(

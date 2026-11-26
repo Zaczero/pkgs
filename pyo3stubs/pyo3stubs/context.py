@@ -1,8 +1,7 @@
 """Shared state built once per gate invocation.
 
-The stub is read, parsed and indexed once. Four gates used to re-derive the
-same class index — one of them three times in a single run — which is both
-waste and a place for two spellings of "the stub's classes" to drift apart.
+Reads, parses, and indexes the stub once per invocation so every gate shares
+one view of its classes.
 """
 
 from __future__ import annotations

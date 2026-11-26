@@ -1,7 +1,6 @@
-"""mypy-backed gates: stub validity and the stub/runtime stubtest oracle.
+"""Type-checker-backed gates: stub validity, pyright, and stubtest.
 
-Two independent battle-tested detectors replace the former homegrown
-``parity``/``nullability`` modules:
+Three independent type-checker gates:
 
 * **validity** — ``mypy`` type-checks the ``.pyi`` itself. Catches everything a
   non-pyright checker would choke on: bare implementation defs in a stub
@@ -17,12 +16,11 @@ Two independent battle-tested detectors replace the former homegrown
 * **stubtest** — ``mypy.stubtest`` imports the compiled module and compares it
   against the stub: missing/extra members, signature names/kinds/defaults
   (by value, not repr), classmethod/staticmethod/property mismatches, variables
-  whose runtime value does not satisfy the declared type (which subsumes the
-  old attribute-nullability gate: ``attr: str`` that is ``None`` at runtime
-  fails), ``__all__`` parity, and overload/runtime compatibility.
+  whose runtime value does not satisfy the declared type, ``__all__`` parity,
+  and overload/runtime compatibility.
 
-Both run the interpreter's own installed mypy, so results match what a user's
-``mypy`` sees.
+The mypy-backed gates run the current interpreter's installed ``mypy``;
+``pyright`` invokes Pyright against the same interpreter.
 """
 
 from __future__ import annotations
@@ -46,7 +44,7 @@ if TYPE_CHECKING:
 def _stub_root(cfg: StubConfig) -> Path:
     """Directory that makes ``cfg.module`` importable as stubs.
 
-    ``python/shaper/_lib.pyi`` with module ``shaper._lib`` → ``python``.
+    ``python/mypkg/_lib.pyi`` with module ``mypkg._lib`` → ``python``.
     """
     return cfg.stub_path.parents[len(cfg.module.split('.')) - 1]
 
@@ -55,10 +53,8 @@ def _mypy_cache_dir(cfg: StubConfig) -> Path:
     """A persistent mypy cache per stub, outside the project tree.
 
     mypy keys each cache entry on the source's hash, its own version and the
-    options, so reuse is exact; a warm run re-analyses only what changed
-    (about half a second against eighteen cold for gometry's stub). stubtest
-    cannot share it: it needs full semantic trees, which it builds with
-    incremental mode off.
+    options, so a warm run re-analyses only what changed. stubtest cannot share
+    it: it needs full semantic trees, which it builds with incremental mode off.
     """
     root = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
     key = hashlib.sha256(str(cfg.stub_path.resolve()).encode()).hexdigest()[:16]

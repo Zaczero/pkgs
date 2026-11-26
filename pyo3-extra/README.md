@@ -31,12 +31,13 @@ fn message<'py>(
 ```
 
 `dict!` reuses literal keys and values and accepts ordinary `IntoPyObject`
-expressions. Unconditional fields use PyO3's borrowed bulk constructor, allowing
-CPython to select compact string-key storage without Python pair objects.
-Conditional fields are inserted incrementally. Borrowed Python values stay
-borrowed during construction. Expressions run once; omitted
-conditional fields do not evaluate their values. Conversion errors release
-temporary construction state and propagate through the caller's `PyResult`.
+expressions. Both unconditional and conditional forms materialize the dictionary
+in one presized `PyDict::from_borrowed_items` call, allowing CPython to select
+compact string-key storage without intermediate table growth or Python pair
+objects. Borrowed Python values stay borrowed during construction. Expressions
+run once; omitted conditional fields do not evaluate their values. Conversion
+errors release temporary construction state and propagate through the caller's
+`PyResult`.
 
 Use PyO3's `intern!` directly for individual key lookups. `cached_string!` and
 `cached_bytes!` select from a fixed vocabulary with an uncached fallback. Their
@@ -49,7 +50,7 @@ These static caches follow PyO3's single-interpreter extension model.
   length providers. Acquire the iterator first; use the length to reserve
   storage without limiting consumption.
 - `protocol` admits and invokes Python's integer-index protocol
-  (`has_non_bool_index`, `non_bool_index`) without replacing provider
+  (`has_index`, `has_non_bool_index`, `index`) without replacing provider
   exceptions with application-specific errors, and probes PEP 3118 buffer
   support (`supports_buffer`) without acquiring a view.
 - `types` supplies exact-first downcasting (`cast_exact_first`), runtime GIL

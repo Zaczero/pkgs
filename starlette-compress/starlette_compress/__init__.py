@@ -64,22 +64,24 @@ class CompressMiddleware:
         Relative quality values do not reorder that priority. Missing/unsupported
         encodings fall back to identity, without a 406 response.
 
-        :param app: ASGI application to wrap.
-        :param minimum_size: Minimum ordinary one-shot body size in bytes.
-            Multi-message responses begin compression without buffering to this
-            threshold. Streaming content types (e.g. ``text/event-stream``) also
-            bypass it for one-shot bodies and flush each non-empty continuing
-            body message.
-        :param zstd: Enable Zstandard compression.
-        :param zstd_level: Zstandard compression level. Valid values are all negative integers (faster) to 22 (best).
-        :param brotli: Enable Brotli compression.
-        :param brotli_quality: Brotli quality level, 0 (fastest) to 11 (best). Checked when enabled.
-        :param gzip: Enable Gzip compression.
-        :param gzip_level: Gzip compression level, 0 (fastest) to 9 (best). Checked when enabled.
-        :param remove_accept_encoding: Remove request Accept-Encoding after reading it.
+        Args:
+            app: ASGI application to wrap.
+            minimum_size: Minimum ordinary one-shot body size in bytes.
+                Multi-message responses begin compression without buffering to
+                this threshold. Streaming content types (e.g.
+                ``text/event-stream``) also bypass it for one-shot bodies and
+                flush each non-empty continuing body message.
+            zstd: Enable Zstandard compression.
+            zstd_level: Zstandard compression level (negative integers through 22).
+            brotli: Enable Brotli compression.
+            brotli_quality: Brotli quality level (0-11). Checked when enabled.
+            gzip: Enable Gzip compression.
+            gzip_level: Gzip compression level (0-9). Checked when enabled.
+            remove_accept_encoding: Remove request ``Accept-Encoding`` after reading it.
 
-        :raises TypeError: An enabled Brotli quality or Gzip level is not an integer.
-        :raises ValueError: An enabled Brotli quality or Gzip level is outside its valid range.
+        Raises:
+            TypeError: An enabled Brotli quality or Gzip level is not an integer.
+            ValueError: An enabled Brotli quality or Gzip level is outside its valid range.
         """
         if brotli:
             brotli_quality = _validate_level('brotli_quality', brotli_quality, 11)

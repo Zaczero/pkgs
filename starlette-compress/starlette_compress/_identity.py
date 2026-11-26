@@ -48,7 +48,6 @@ class IdentityResponder:
                 if streaming and not pathsend_capable:
                     headers = mutable_response_headers(message)
                     headers.add_vary_header('Accept-Encoding')
-                    # Content-Length is preserved for identity
                     state = ResponsePhase.FORWARDING
                     await send(message)
                     return

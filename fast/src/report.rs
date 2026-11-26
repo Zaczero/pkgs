@@ -726,10 +726,9 @@ fn terminal_width() -> usize {
     }
 }
 
-/// Breaks lines at spaces with a three-cell continuation indent; only a word wider
-/// than the remaining line is split.
+/// Breaks lines at spaces, preserving leading indent or hanging by three cells;
+/// splits a word only if it exceeds the line width.
 fn wrapped(out: &mut impl io::Write, text: &str, width: usize) -> io::Result<()> {
-    // Indented lines continue at their own indent; others hang by three cells.
     let indent = match text.bytes().take_while(|&byte| byte == b' ').count() {
         0 => 3,
         indent => indent,

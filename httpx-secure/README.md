@@ -162,7 +162,7 @@ active use. Finish or close outstanding responses before retrying setup.
 
 An HTTPX `RequestError` raised when the selected destination is denied. Each
 failure is a fresh exception with the current `request`, logical `hostname`,
-selected `ip_addr` (`IPv4Address`, `IPv6Address`, or None for an invalid address)
+selected `ip_addr` (`IPv4Address`, `IPv6Address`, or `None` for an invalid address)
 and effective `port`.
 
 Its `invalid_ip`, `non_global` and `custom_validation_failed` classmethods construct

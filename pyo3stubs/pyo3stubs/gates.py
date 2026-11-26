@@ -1,9 +1,7 @@
 """Single gate registry: CLI, pytest, and check-all share this list.
 
-Every gate is one :class:`Gate` record. Adding a monorepo standard means adding
-one entry here — not a plugin bag, and not three parallel tables keyed by the
-same names, which is how a gate could once be registered with no success
-message and greet its user with a ``KeyError``.
+Every gate is one :class:`Gate` record in :data:`GATES`; CLI, pytest, and
+``check-all`` all read from this table.
 
 Two properties this file is responsible for:
 
@@ -11,8 +9,8 @@ Two properties this file is responsible for:
 are distinct outcomes, and none of them prints success.
 
 **A gate that crashes is a violation, not an abort.** Collectors are wrapped at
-this boundary, so one broken gate reports itself with its raising frame and the
-other eleven still run — and the exit status is still non-zero.
+this boundary, so one broken gate reports itself with its raising frame while
+the remaining gates still run — and the exit status is still non-zero.
 """
 
 from __future__ import annotations
