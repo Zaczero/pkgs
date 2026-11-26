@@ -52,6 +52,15 @@ impl<T> LazyTypeObject<T> {
             PhantomData,
         )
     }
+    /// Returns the raw type pointer if the type object has already been created.
+    #[inline]
+    pub(crate) fn get_raw_if_init(&self, py: Python<'_>) -> Option<*mut ffi::PyTypeObject> {
+        if let Some(ty) = self.0.fully_initialized_type.get(py) {
+            Some(ty.as_ptr().cast())
+        } else {
+            self.0.value.get(py).map(|v| v.type_object.as_ptr().cast())
+        }
+    }
 }
 
 impl<T: PyClass> LazyTypeObject<T> {

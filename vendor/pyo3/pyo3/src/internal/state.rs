@@ -194,6 +194,41 @@ impl Drop for AttachGuard {
     }
 }
 
+/// Zero-sized RAII guard for trampolines where the current thread is already attached.
+///
+/// Unlike [`AttachGuard`], this carries no `PyGILState_STATE` discriminant or
+/// `PyGILState_Release` branch on drop.
+pub(crate) struct AssumedAttachGuard;
+
+impl AssumedAttachGuard {
+    /// Acquires an attach guard assuming the current thread is already attached
+    /// to the interpreter.
+    ///
+    /// # Safety
+    /// Current thread must already be attached to the interpreter.
+    #[inline(always)]
+    pub(crate) unsafe fn new() -> Self {
+        increment_attach_count();
+        // SAFETY: invariant of calling this function
+        drop_deferred_references(unsafe { Python::assume_attached() });
+        Self
+    }
+
+    /// Gets the Python token associated with this [`AssumedAttachGuard`].
+    #[inline(always)]
+    pub(crate) fn python(&self) -> Python<'_> {
+        // SAFETY: this guard guarantees the thread is attached
+        unsafe { Python::assume_attached() }
+    }
+}
+
+impl Drop for AssumedAttachGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        decrement_attach_count();
+    }
+}
+
 #[cfg(not(pyo3_disable_reference_pool))]
 type PyObjVec = Vec<Py<PyAny>>;
 

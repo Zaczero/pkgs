@@ -54,10 +54,10 @@ macro_rules! py_format {
         let __py = $py;
         // A match extends the formatting temporaries through both paths without
         // evaluating dynamic arguments again after the static-string probe.
-        match format_args!($($arg)*) {
-            __args => if let Some(static_string) = __args.as_str() {
+        match ::core::format_args!($($arg)*) {
+            __args => if let ::core::option::Option::Some(static_string) = __args.as_str() {
                 static INTERNED: $crate::sync::PyOnceLock<$crate::Py<$crate::types::PyString>> = $crate::sync::PyOnceLock::new();
-                Ok($crate::Bound::clone(
+                ::core::result::Result::Ok(::core::clone::Clone::clone(
                     INTERNED
                     .get_or_init(__py, || $crate::types::PyString::intern(__py, static_string).unbind())
                     .bind(__py)

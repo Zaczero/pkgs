@@ -45,10 +45,17 @@ pub enum PyMethodDefType {
     StructMember(ffi::PyMemberDef),
 }
 
+/// Internal sentinel slot ID used by `#[new]` to pass a `tp_vectorcall` candidate to
+/// `PyTypeBuilder::push_slot`, which strips it before building `PyType_Spec::slots` and
+/// installs it only on eligible `#[pyclass(immutable_type)]` types.
+pub const PY_TP_VECTORCALL_SLOT: c_int = -1;
+
 #[derive(Copy, Clone, Debug)]
 pub enum PyMethodType {
     PyCFunction(ffi::PyCFunction),
     PyCFunctionWithKeywords(ffi::PyCFunctionWithKeywords),
+    #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
+    PyCFunctionFast(ffi::PyCFunctionFast),
     #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
     PyCFunctionFastWithKeywords(ffi::PyCFunctionFastWithKeywords),
 }
@@ -72,13 +79,14 @@ pub struct PyClassAttributeDef {
 #[derive(Copy, Clone)]
 pub struct PyGetterDef {
     pub(crate) name: &'static CStr,
-    pub(crate) meth: Getter,
+    pub(crate) meth: ffi::getter,
     pub(crate) doc: Option<&'static CStr>,
 }
 
 #[derive(Copy, Clone)]
 pub struct PySetterDef {
     pub(crate) name: &'static CStr,
+    pub(crate) ffi_setter: ffi::setter,
     pub(crate) meth: Setter,
     pub(crate) doc: Option<&'static CStr>,
 }
@@ -86,6 +94,7 @@ pub struct PySetterDef {
 #[derive(Copy, Clone)]
 pub struct PyDeleterDef {
     pub(crate) name: &'static CStr,
+    pub(crate) ffi_deleter: ffi::setter,
     pub(crate) meth: Deleter,
     pub(crate) doc: Option<&'static CStr>,
 }
@@ -163,6 +172,173 @@ macro_rules! maybe_extract_arguments_fastcall {
 
 pub use crate::maybe_extract_arguments_fastcall;
 
+/// Abstraction around positional-only `METH_FASTCALL` (without `METH_KEYWORDS`).
+#[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_define_fastcall_function {
+    ($name:ident, $py:ident, $slf:ident, $args:ident, $nargs:ident, $kwargs:ident, $body:block) => {
+        #[allow(non_snake_case)]
+        unsafe fn $name<'py>(
+            $py: $crate::Python<'py>,
+            $slf: *mut $crate::ffi::PyObject,
+            $args: *mut *mut $crate::ffi::PyObject,
+            $nargs: $crate::ffi::Py_ssize_t,
+        ) -> $crate::PyResult<*mut $crate::ffi::PyObject> $body
+    };
+}
+
+#[cfg(not(any(Py_3_10, not(Py_LIMITED_API))))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_define_fastcall_function {
+    ($name:ident, $py:ident, $slf:ident, $args:ident, $nargs:ident, $kwargs:ident, $body:block) => {
+        #[allow(non_snake_case)]
+        unsafe fn $name<'py>(
+            $py: $crate::Python<'py>,
+            $slf: *mut $crate::ffi::PyObject,
+            $args: *mut $crate::ffi::PyObject,
+            $kwargs: *mut $crate::ffi::PyObject,
+        ) -> $crate::PyResult<*mut $crate::ffi::PyObject> $body
+    };
+}
+
+pub use crate::maybe_define_fastcall_function;
+
+#[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_extract_arguments_fastcall_positional {
+    ($description:ident, $py:ident, $args:ident, $nargs:ident, $kwargs:ident, $args_array:ident, $args_handler:ty) => {
+        // SAFETY: guaranteed by the proc macro that all args to extract_arguments_fastcall_positional are valid
+        unsafe {
+            $description
+                .extract_arguments_fastcall_positional::<$args_handler>(
+                    $py,
+                    $args,
+                    $nargs,
+                    &mut $args_array,
+                )
+                .map(|varargs| (varargs, ()))
+        }
+    };
+}
+
+#[cfg(not(any(Py_3_10, not(Py_LIMITED_API))))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_extract_arguments_fastcall_positional {
+    ($description:ident, $py:ident, $args:ident, $nargs:ident, $kwargs:ident, $args_array:ident, $args_handler:ty) => {
+        // SAFETY: guaranteed by the proc macro that all args to extract_arguments_tuple_dict are valid
+        unsafe {
+            $description.extract_arguments_tuple_dict::<$args_handler, $crate::impl_::extract_argument::NoVarkeywords>(
+                $py,
+                $args,
+                $kwargs,
+                &mut $args_array,
+            )
+        }
+    };
+}
+
+pub use crate::maybe_extract_arguments_fastcall_positional;
+
+/// Defines the `tp_vectorcall` companion wrapper for `#[new]` on ABIs where PyO3 installs
+/// `tp_vectorcall` on `#[pyclass(immutable_type)]` classes.
+#[cfg(any(
+    Py_3_15,
+    all(
+        Py_3_10,
+        not(Py_LIMITED_API),
+        not(any(PyPy, GraalPy, RustPython))
+    )
+))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_define_vectorcall_new {
+    ($name:ident, $py:ident, $slf:ident, $args:ident, $nargsf:ident, $kwargs:ident, $body:block) => {
+        #[allow(non_snake_case)]
+        unsafe fn $name(
+            $py: $crate::Python<'_>,
+            $slf: *mut $crate::ffi::PyObject,
+            $args: *const *mut $crate::ffi::PyObject,
+            $nargsf: ::core::primitive::usize,
+            $kwargs: *mut $crate::ffi::PyObject,
+        ) -> $crate::PyResult<*mut $crate::ffi::PyObject> $body
+    };
+}
+
+#[cfg(not(any(
+    Py_3_15,
+    all(
+        Py_3_10,
+        not(Py_LIMITED_API),
+        not(any(PyPy, GraalPy, RustPython))
+    )
+)))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_define_vectorcall_new {
+    ($name:ident, $py:ident, $slf:ident, $args:ident, $nargsf:ident, $kwargs:ident, $body:block) => {};
+}
+
+pub use crate::maybe_define_vectorcall_new;
+
+/// Emits the internal `PY_TP_VECTORCALL_SLOT` sentinel slot for `#[new]`.
+///
+/// Uses a `const` block so static rvalue promotion of `&[PyType_Slot]` succeeds in
+/// `#[pymethods]` specialization impls, and produces a null pointer on non-immutable types
+/// or unsupported ABIs so LLVM eliminates the vectorcall wrapper completely.
+#[cfg(any(
+    Py_3_15,
+    all(
+        Py_3_10,
+        not(Py_LIMITED_API),
+        not(any(PyPy, GraalPy, RustPython))
+    )
+))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_vectorcall_new_slot {
+    ($cls:ty, $wrapper:ident) => {
+        $crate::ffi::PyType_Slot {
+            slot: $crate::impl_::pymethods::PY_TP_VECTORCALL_SLOT,
+            pfunc: const {
+                if <$cls as $crate::impl_::pyclass::PyClassImpl>::IS_IMMUTABLE_TYPE {
+                    type __Pyo3Cls = $cls;
+                    $crate::impl_::trampoline::get_trampoline_function!(
+                        vectorcall,
+                        __Pyo3Cls::$wrapper
+                    ) as $crate::ffi::vectorcallfunc as *mut ::core::ffi::c_void
+                } else {
+                    ::core::ptr::null_mut()
+                }
+            },
+        }
+    };
+}
+
+#[cfg(not(any(
+    Py_3_15,
+    all(
+        Py_3_10,
+        not(Py_LIMITED_API),
+        not(any(PyPy, GraalPy, RustPython))
+    )
+)))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_vectorcall_new_slot {
+    ($cls:ty, $wrapper:ident) => {
+        $crate::ffi::PyType_Slot {
+            slot: $crate::impl_::pymethods::PY_TP_VECTORCALL_SLOT,
+            pfunc: ::core::ptr::null_mut(),
+        }
+    };
+}
+
+pub use crate::maybe_vectorcall_new_slot;
+
 impl PyMethodDef {
     /// Define a function that takes no arguments.
     pub const fn noargs(
@@ -178,6 +354,20 @@ impl PyMethodDef {
         }
     }
 
+    /// Define a function that takes a single positional-only argument (`METH_O`).
+    pub const fn one_arg(
+        ml_name: &'static CStr,
+        cfunction: ffi::PyCFunction,
+        ml_doc: &'static CStr,
+    ) -> Self {
+        Self {
+            ml_name,
+            ml_meth: PyMethodType::PyCFunction(cfunction),
+            ml_flags: ffi::METH_O,
+            ml_doc,
+        }
+    }
+
     /// Define a function that takes arbitrary arguments as a tuple and dict.
     pub const fn cfunction_with_keywords(
         ml_name: &'static CStr,
@@ -189,6 +379,39 @@ impl PyMethodDef {
             ml_meth: PyMethodType::PyCFunctionWithKeywords(cfunction),
             ml_flags: ffi::METH_VARARGS | ffi::METH_KEYWORDS,
             ml_doc,
+        }
+    }
+
+    /// Define a function that takes positional-only arguments as a C-style array (`METH_FASTCALL`).
+    #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
+    pub const fn fastcall_cfunction(
+        ml_name: &'static CStr,
+        cfunction: ffi::PyCFunctionFast,
+        ml_doc: &'static CStr,
+    ) -> Self {
+        Self {
+            ml_name,
+            ml_meth: PyMethodType::PyCFunctionFast(cfunction),
+            ml_flags: ffi::METH_FASTCALL,
+            ml_doc,
+        }
+    }
+
+    /// Abstraction over positional-only fastcall to fall back to varargs on older abi3 versions.
+    pub const fn maybe_fastcall_cfunction(
+        ml_name: &'static CStr,
+        #[cfg(any(Py_3_10, not(Py_LIMITED_API)))] cfunction: ffi::PyCFunctionFast,
+        #[cfg(not(any(Py_3_10, not(Py_LIMITED_API))))] cfunction: ffi::PyCFunctionWithKeywords,
+        ml_doc: &'static CStr,
+    ) -> Self {
+        #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
+        {
+            Self::fastcall_cfunction(ml_name, cfunction, ml_doc)
+        }
+
+        #[cfg(not(any(Py_3_10, not(Py_LIMITED_API))))]
+        {
+            Self::cfunction_with_keywords(ml_name, cfunction, ml_doc)
         }
     }
 
@@ -238,6 +461,10 @@ impl PyMethodDef {
                 PyCFunctionWithKeywords: meth,
             },
             #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
+            PyMethodType::PyCFunctionFast(meth) => ffi::PyMethodDefPointer {
+                PyCFunctionFast: meth,
+            },
+            #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
             PyMethodType::PyCFunctionFastWithKeywords(meth) => ffi::PyMethodDefPointer {
                 PyCFunctionFastWithKeywords: meth,
             },
@@ -269,9 +496,7 @@ impl fmt::Debug for PyClassAttributeDef {
     }
 }
 
-/// Class getter / setters
-pub(crate) type Getter =
-    for<'py> unsafe fn(Python<'py>, NonNull<ffi::PyObject>) -> PyResult<*mut ffi::PyObject>;
+/// Class setter / deleter Rust callbacks (used when combining both on one property).
 pub(crate) type Setter = for<'py> unsafe fn(
     Python<'py>,
     NonNull<ffi::PyObject>,
@@ -282,7 +507,7 @@ pub(crate) type Deleter =
 
 impl PyGetterDef {
     /// Define a getter.
-    pub const fn new(name: &'static CStr, getter: Getter, doc: Option<&'static CStr>) -> Self {
+    pub const fn new(name: &'static CStr, getter: ffi::getter, doc: Option<&'static CStr>) -> Self {
         Self {
             name,
             meth: getter,
@@ -293,9 +518,15 @@ impl PyGetterDef {
 
 impl PySetterDef {
     /// Define a setter.
-    pub const fn new(name: &'static CStr, setter: Setter, doc: Option<&'static CStr>) -> Self {
+    pub const fn new(
+        name: &'static CStr,
+        ffi_setter: ffi::setter,
+        setter: Setter,
+        doc: Option<&'static CStr>,
+    ) -> Self {
         Self {
             name,
+            ffi_setter,
             meth: setter,
             doc,
         }
@@ -304,12 +535,61 @@ impl PySetterDef {
 
 impl PyDeleterDef {
     /// Define a deleter.
-    pub const fn new(name: &'static CStr, deleter: Deleter, doc: Option<&'static CStr>) -> Self {
+    pub const fn new(
+        name: &'static CStr,
+        ffi_deleter: ffi::setter,
+        deleter: Deleter,
+        doc: Option<&'static CStr>,
+    ) -> Self {
         Self {
             name,
+            ffi_deleter,
             meth: deleter,
             doc,
         }
+    }
+}
+
+/// Shared non-generic `tp_traverse` for `PyAny`-based classes with no custom `__traverse__`
+/// and no `#[pyclass(dict)]`.
+///
+/// Visits only `Py_TYPE(slf)`, which CPython requires for all heap types (and which
+/// Python subclasses delegate to their base heap type via `subtype_traverse`).
+#[doc(hidden)]
+pub unsafe extern "C" fn tp_traverse_type_only(
+    slf: *mut ffi::PyObject,
+    visit: ffi::visitproc,
+    arg: *mut c_void,
+) -> c_int {
+    let ty = unsafe { ffi::Py_TYPE(slf) };
+    #[cfg(not(PyPy))]
+    debug_assert!(unsafe { ffi::PyType_HasFeature(ty, Py_TPFLAGS_HEAPTYPE) } != 0);
+    unsafe { visit(ty.cast(), arg) }
+}
+
+/// Lightweight `tp_traverse` for `PyAny`-based `#[pyclass(dict)]` classes with no custom
+/// `__traverse__`: visits `Py_TYPE(slf)` and the instance `__dict__` without panic trapping
+/// or MRO walks.
+#[doc(hidden)]
+pub unsafe extern "C" fn tp_traverse_type_and_dict<T: PyClass>(
+    slf: *mut ffi::PyObject,
+    visit: ffi::visitproc,
+    arg: *mut c_void,
+) -> c_int {
+    let ty = unsafe { ffi::Py_TYPE(slf) };
+    #[cfg(not(PyPy))]
+    debug_assert!(unsafe { ffi::PyType_HasFeature(ty, Py_TPFLAGS_HEAPTYPE) } != 0);
+    let ret = unsafe { visit(ty.cast(), arg) };
+    if ret != 0 {
+        return ret;
+    }
+    let slf = unsafe {
+        PyBorrowedUnbound::from_non_null(NonNull::new_unchecked(slf)).cast_unchecked::<T>()
+    };
+    unsafe {
+        T::Layout::contents_during_gc(slf)
+            .dict
+            .traverse_dict(visit, arg)
     }
 }
 

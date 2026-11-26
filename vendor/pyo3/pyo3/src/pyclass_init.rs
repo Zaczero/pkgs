@@ -153,7 +153,75 @@ impl<T: PyClass> PyClassInitializer<T> {
     where
         T: PyClass,
     {
-        let obj = unsafe { self.super_init.into_new_object(py, target_type)? };
+        #[derive(Clone, Copy)]
+        enum TrackState {
+            AlreadyTracked,
+            NeedsTrack,
+            CheckIfTracked,
+        }
+
+        let (obj, track_state) = if <T::BaseType as PyClassBaseType>::IS_PYANY {
+            #[cfg(not(Py_3_13))]
+            let use_fast_alloc = !eagerly_created_dict_possible::<T>(py);
+            #[cfg(Py_3_13)]
+            let use_fast_alloc = true;
+
+            if use_fast_alloc {
+                let is_exact_type =
+                    !T::IS_BASETYPE || core::ptr::eq(target_type, T::type_object_raw(py));
+                if is_exact_type {
+                    if T::HAS_FREELIST {
+                        if let Some(reused) = T::pop_freelist(py) {
+                            // SAFETY: `reused` is an exclusively owned, untracked allocation of exact type `T`.
+                            unsafe { ffi::PyObject_Init(reused.as_ptr(), target_type) };
+                            (reused.as_ptr(), TrackState::NeedsTrack)
+                        } else {
+                            (
+                                unsafe { alloc_exact_pyany(py, target_type)? },
+                                TrackState::AlreadyTracked,
+                            )
+                        }
+                    } else {
+                        (
+                            unsafe { alloc_exact_pyany(py, target_type)? },
+                            TrackState::AlreadyTracked,
+                        )
+                    }
+                } else if unsafe {
+                    ffi::PyType_HasFeature(target_type, ffi::Py_TPFLAGS_IS_ABSTRACT)
+                } != 0
+                {
+                    // Abstract Python subclass: delegate to `object_new` for its exact TypeError message.
+                    (
+                        unsafe { self.super_init.into_new_object(py, target_type)? },
+                        TrackState::AlreadyTracked,
+                    )
+                } else {
+                    let tp_alloc = unsafe {
+                        crate::internal::get_slot::get_slot(
+                            target_type,
+                            crate::internal::get_slot::TP_ALLOC,
+                        )
+                    }
+                    .ok_or_else(|| crate::exceptions::PyTypeError::new_err("type without tp_alloc"))?;
+                    let obj = unsafe { tp_alloc(target_type, 0) };
+                    if obj.is_null() {
+                        return Err(crate::PyErr::fetch(py));
+                    }
+                    (obj, TrackState::AlreadyTracked)
+                }
+            } else {
+                (
+                    unsafe { self.super_init.into_new_object(py, target_type)? },
+                    TrackState::CheckIfTracked,
+                )
+            }
+        } else {
+            (
+                unsafe { self.super_init.into_new_object(py, target_type)? },
+                TrackState::CheckIfTracked,
+            )
+        };
 
         // SAFETY: `obj` is constructed using `T::Layout` but has not been initialized yet
         let contents = unsafe { <T as PyClassImpl>::Layout::contents_uninit(obj) };
@@ -192,15 +260,50 @@ impl<T: PyClass> PyClassInitializer<T> {
 
         // Reused storage is untracked. Only the outermost initializer can
         // restore tracking after all Rust bases and the complete subtype exist.
-        // SAFETY: the object is initialized; fresh/native allocations may
-        // already be tracked, while cache hits require tracking here.
-        if COMPLETE && T::HAS_FREELIST && unsafe { ffi::PyObject_GC_IsTracked(obj) } == 0 {
-            unsafe { ffi::PyObject_GC_Track(obj.cast()) };
+        if COMPLETE && T::HAS_FREELIST {
+            match track_state {
+                TrackState::AlreadyTracked => {}
+                TrackState::NeedsTrack => {
+                    // SAFETY: `obj` came untracked from `T`'s freelist and is now fully initialized.
+                    unsafe { ffi::PyObject_GC_Track(obj.cast()) };
+                }
+                TrackState::CheckIfTracked => {
+                    // SAFETY: the object is initialized; fresh/native allocations may
+                    // already be tracked, while cache hits require tracking here.
+                    if unsafe { ffi::PyObject_GC_IsTracked(obj) } == 0 {
+                        unsafe { ffi::PyObject_GC_Track(obj.cast()) };
+                    }
+                }
+            }
         }
 
         // SAFETY: T and its Rust bases are initialized. A base initializer only
         // transfers this temporary owner back to the enclosing initializer.
         Ok(unsafe { obj.assume_owned(py).cast_into_unchecked() })
+    }
+}
+
+/// Allocates a fresh instance of an exact `PyAny`-based `#[pyclass]` directly via
+/// `PyType_GenericAlloc` on CPython (or `tp_alloc` on alternative interpreters).
+#[inline]
+unsafe fn alloc_exact_pyany(
+    py: Python<'_>,
+    target_type: *mut PyTypeObject,
+) -> PyResult<*mut ffi::PyObject> {
+    #[cfg(not(any(PyPy, GraalPy, RustPython)))]
+    let obj = unsafe { ffi::PyType_GenericAlloc(target_type, 0) };
+    #[cfg(any(PyPy, GraalPy, RustPython))]
+    let obj = {
+        let tp_alloc = unsafe {
+            crate::internal::get_slot::get_slot(target_type, crate::internal::get_slot::TP_ALLOC)
+        }
+        .ok_or_else(|| crate::exceptions::PyTypeError::new_err("type without tp_alloc"))?;
+        unsafe { tp_alloc(target_type, 0) }
+    };
+    if obj.is_null() {
+        Err(crate::PyErr::fetch(py))
+    } else {
+        Ok(obj)
     }
 }
 

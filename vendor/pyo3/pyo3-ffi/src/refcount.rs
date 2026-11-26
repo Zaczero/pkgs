@@ -13,7 +13,7 @@ use core::ffi::c_uint;
 use core::ffi::c_ulong;
 use core::ptr;
 #[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 use crate::PyObject;
 use crate::pyport::Py_ssize_t;
@@ -193,21 +193,19 @@ extern_libpython! {
     #[cfg(all(Py_3_10, not(PyPy)))]
     fn _Py_DecRef(o: *mut PyObject);
 
+    #[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
+    fn _Py_DecRefShared(o: *mut PyObject);
+    #[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
+    fn _Py_MergeZeroLocalRefcount(o: *mut PyObject);
+
     #[cfg(GraalPy)]
     fn _Py_REFCNT(arg1: *const PyObject) -> Py_ssize_t;
 }
 
 #[inline(always)]
 pub unsafe fn Py_INCREF(op: *mut PyObject) {
-    // On limited API, the free-threaded build, or with refcount debugging, let the interpreter do refcounting
-    // TODO: reimplement the logic in the header in the free-threaded build, for a little bit of performance.
-    #[cfg(any(
-        Py_GIL_DISABLED,
-        Py_LIMITED_API,
-        py_sys_config = "Py_REF_DEBUG",
-        GraalPy,
-        PyPy
-    ))]
+    // On limited API or with refcount debugging, let the interpreter do refcounting.
+    #[cfg(any(Py_LIMITED_API, py_sys_config = "Py_REF_DEBUG", GraalPy, PyPy))]
     {
         // _Py_IncRef was added to the ABI in 3.10; skips null checks
         #[cfg(all(Py_3_10, not(PyPy)))]
@@ -221,7 +219,29 @@ pub unsafe fn Py_INCREF(op: *mut PyObject) {
         }
     }
 
-    // version-specific builds are allowed to directly manipulate the reference count
+    // Free-threaded non-limited builds implement biased reference counting inline,
+    // matching CPython's `Include/refcount.h`.
+    #[cfg(all(
+        Py_GIL_DISABLED,
+        not(any(Py_LIMITED_API, py_sys_config = "Py_REF_DEBUG", GraalPy, PyPy))
+    ))]
+    {
+        let local = (*op).ob_ref_local.load(Relaxed);
+        let new_local = local.wrapping_add(1);
+        if new_local == 0 {
+            // local == _Py_IMMORTAL_REFCNT_LOCAL: immortal object, do nothing
+            return;
+        }
+        if crate::object::_Py_IsOwnedByCurrentThread(op) {
+            (*op).ob_ref_local.store(new_local, Relaxed);
+        } else {
+            (*op)
+                .ob_ref_shared
+                .fetch_add(1 << _Py_REF_SHARED_SHIFT, SeqCst);
+        }
+    }
+
+    // version-specific GIL builds are allowed to directly manipulate the reference count
     #[cfg(not(any(
         Py_GIL_DISABLED,
         Py_LIMITED_API,
@@ -278,17 +298,20 @@ pub unsafe fn Py_INCREF(op: *mut PyObject) {
 
 #[inline(always)]
 #[cfg_attr(
-    all(py_sys_config = "Py_REF_DEBUG", Py_3_12, not(Py_LIMITED_API)),
+    all(
+        py_sys_config = "Py_REF_DEBUG",
+        Py_3_12,
+        not(Py_LIMITED_API),
+        not(Py_GIL_DISABLED)
+    ),
     track_caller
 )]
 pub unsafe fn Py_DECREF(op: *mut PyObject) {
-    // On limited API, the free-threaded build, or with refcount debugging, let the interpreter do refcounting
-    // On 3.12+ we implement refcount debugging to get better assertion locations on negative refcounts
-    // TODO: reimplement the logic in the header in the free-threaded build, for a little bit of performance.
+    // On limited API, refcount debugging on pre-3.12 or free-threaded builds, let the interpreter do refcounting.
+    // On 3.12+ GIL builds we implement refcount debugging to get better assertion locations on negative refcounts.
     #[cfg(any(
-        Py_GIL_DISABLED,
         Py_LIMITED_API,
-        all(py_sys_config = "Py_REF_DEBUG", not(Py_3_12)),
+        all(py_sys_config = "Py_REF_DEBUG", any(not(Py_3_12), Py_GIL_DISABLED)),
         GraalPy,
         PyPy
     ))]
@@ -302,6 +325,28 @@ pub unsafe fn Py_DECREF(op: *mut PyObject) {
         #[cfg(any(not(Py_3_10), PyPy))]
         {
             Py_DecRef(op);
+        }
+    }
+
+    // Free-threaded non-limited builds implement biased reference counting inline,
+    // matching CPython's `Include/refcount.h`.
+    #[cfg(all(
+        Py_GIL_DISABLED,
+        not(any(Py_LIMITED_API, py_sys_config = "Py_REF_DEBUG", GraalPy, PyPy))
+    ))]
+    {
+        let local = (*op).ob_ref_local.load(Relaxed);
+        if local == _Py_IMMORTAL_REFCNT_LOCAL {
+            return;
+        }
+        if crate::object::_Py_IsOwnedByCurrentThread(op) {
+            let new_local = local.wrapping_sub(1);
+            (*op).ob_ref_local.store(new_local, Relaxed);
+            if new_local == 0 {
+                _Py_MergeZeroLocalRefcount(op);
+            }
+        } else {
+            _Py_DecRefShared(op);
         }
     }
 

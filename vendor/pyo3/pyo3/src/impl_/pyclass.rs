@@ -221,6 +221,9 @@ pub trait PyClassImpl: Sized + 'static {
     /// Whether this class installs an allocation cache.
     const HAS_FREELIST: bool = false;
 
+    /// Whether this class defines a custom `__traverse__` implementation.
+    const HAS_TRAVERSE: bool = true;
+
     /// #[pyclass(mapping)]
     const IS_MAPPING: bool = false;
 
@@ -291,6 +294,25 @@ pub trait PyClassImpl: Sized + 'static {
     fn lazy_type_object() -> &'static LazyTypeObject<Self>;
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError>;
+
+    /// Pop a cached allocation from this class's freelist, if any.
+    #[inline]
+    fn pop_freelist(_py: Python<'_>) -> Option<NonNull<ffi::PyObject>> {
+        None
+    }
+
+    /// Try to push a destroyed, untracked allocation into this class's freelist.
+    /// Returns `Some(ptr)` if the cache was full or disabled.
+    ///
+    /// # Safety
+    /// `ptr` must be an exclusively owned, destroyed, untracked allocation of exact type `Self`.
+    #[inline]
+    unsafe fn try_push_freelist(
+        _py: Python<'_>,
+        ptr: NonNull<ffi::PyObject>,
+    ) -> Option<NonNull<ffi::PyObject>> {
+        Some(ptr)
+    }
 }
 
 mod generic_pyclass {
@@ -1167,12 +1189,56 @@ impl<T> PyClassThreadChecker<T> for ThreadCheckerImpl {
     reason = "`PyObjectInit` is an internal trait implementation"
 )]
 pub trait PyClassBaseType: Sized {
+    /// Whether this base type is `PyAny` (`builtins.object`) with static layout.
+    const IS_PYANY: bool = false;
     type LayoutAsBase: PyClassObjectBaseLayout<Self>;
     type BaseNativeType;
     type Initializer: PyObjectInit<Self>;
     type PyClassMutability: PyClassMutability;
     /// The type of object layout to use for ancestors or descendants of this type.
     type Layout<T: PyClassImpl>;
+}
+
+/// Fast deallocation tail for `PyAny`-based `#[pyclass]` instances on CPython.
+///
+/// # Safety
+/// - `slf` must be a valid, untracked, exclusively owned instance of `T` (or a subclass)
+///   whose `PyClassObjectContents` have already been destroyed.
+/// - The calling thread must be attached to the interpreter.
+/// - `slf` must not be accessed after this call.
+#[cfg(not(any(PyPy, GraalPy, RustPython)))]
+#[inline]
+pub(crate) unsafe fn free_pyany_instance<T: PyClassImpl>(py: Python<'_>, slf: *mut ffi::PyObject) {
+    let actual_type_ptr = unsafe { ffi::Py_TYPE(slf) };
+    debug_assert!(unsafe { ffi::PyType_HasFeature(actual_type_ptr, ffi::Py_TPFLAGS_HEAPTYPE) } != 0);
+
+    if !T::IS_BASETYPE {
+        // Non-basetype `PyAny` class: `actual_type_ptr` is guaranteed to be `T`'s exact type.
+        if T::HAS_FREELIST {
+            if let Some(obj) = unsafe { T::try_push_freelist(py, NonNull::new_unchecked(slf)) } {
+                unsafe { ffi::PyObject_GC_Del(obj.as_ptr().cast()) };
+            }
+        } else {
+            unsafe { ffi::PyObject_GC_Del(slf.cast()) };
+        }
+    } else if T::HAS_FREELIST
+        && T::lazy_type_object()
+            .get_raw_if_init(py)
+            .is_some_and(|ty| ptr::eq(actual_type_ptr, ty))
+    {
+        if let Some(obj) = unsafe { T::try_push_freelist(py, NonNull::new_unchecked(slf)) } {
+            unsafe { ffi::PyObject_GC_Del(obj.as_ptr().cast()) };
+        }
+    } else {
+        let tp_free = unsafe {
+            crate::internal::get_slot::get_slot(actual_type_ptr, crate::internal::get_slot::TP_FREE)
+        }
+        .expect("PyBaseObject_Type should have tp_free");
+        unsafe { tp_free(slf.cast()) };
+    }
+
+    // Heap types hold a reference from each live instance; release it AFTER freeing `slf`.
+    unsafe { ffi::Py_DECREF(actual_type_ptr.cast()) };
 }
 
 /// Implementation of tp_dealloc for `#[pyclass]` types
@@ -1188,6 +1254,24 @@ pub(crate) unsafe extern "C" fn tp_dealloc<T: PyClass>(obj: *mut ffi::PyObject) 
     }
     // SAFETY: `tp_dealloc` is required to untrack GC objects before invalidating any fields
     unsafe { ffi::PyObject_GC_UnTrack(obj.cast()) };
+
+    // Fast path for `PyAny`-based classes whose Rust state, dict, weakref, and
+    // thread checker require no drop logic and therefore cannot panic.
+    #[cfg(not(any(PyPy, GraalPy, RustPython)))]
+    if const {
+        <T::BaseType as PyClassBaseType>::IS_PYANY
+            && !core::mem::needs_drop::<T>()
+            && core::mem::size_of::<T::Dict>() == 0
+            && core::mem::size_of::<T::WeakRef>() == 0
+            && core::mem::size_of::<T::ThreadChecker>() == 0
+    } {
+        // SAFETY: CPython guarantees the thread is attached during `tp_dealloc`, and
+        // `T` has no drop/dict/weakref/thread-checker teardown to run.
+        let py = unsafe { Python::assume_attached() };
+        unsafe { free_pyany_instance::<T>(py, obj) };
+        return;
+    }
+
     // SAFETY: `tp_dealloc` is called with valid `obj` by CPython, with an attached thread state
     unsafe { crate::impl_::trampoline::dealloc(obj, <T as PyClassImpl>::Layout::tp_dealloc) }
 }
@@ -1253,6 +1337,157 @@ impl core::ops::Add<usize> for PyObjectOffset {
     }
 }
 
+mod py_member_type {
+    pub trait Sealed {}
+}
+
+/// Sealed trait for Rust field types that CPython's `PyMemberDef` can read directly
+/// from a frozen, `Send + Sync` `#[pyclass]` layout without a Rust trampoline.
+pub trait PyMemberType: py_member_type::Sealed {
+    /// CPython `PyMemberDef::type_code` when this Rust type matches the exact C size,
+    /// alignment, and signedness on the current target.
+    const TYPE_CODE: Option<c_int>;
+}
+
+const fn match_c_layout<RustT, CT>() -> bool {
+    core::mem::size_of::<RustT>() == core::mem::size_of::<CT>()
+        && core::mem::align_of::<RustT>() == core::mem::align_of::<CT>()
+}
+
+impl<U: PyTypeCheck> py_member_type::Sealed for Py<U> {}
+impl<U: PyTypeCheck> PyMemberType for Py<U> {
+    const TYPE_CODE: Option<c_int> = Some(ffi::Py_T_OBJECT_EX);
+}
+
+impl py_member_type::Sealed for bool {}
+impl PyMemberType for bool {
+    const TYPE_CODE: Option<c_int> = Some(ffi::Py_T_BOOL);
+}
+
+impl py_member_type::Sealed for f32 {}
+impl PyMemberType for f32 {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<f32, core::ffi::c_float>() {
+        Some(ffi::Py_T_FLOAT)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for f64 {}
+impl PyMemberType for f64 {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<f64, core::ffi::c_double>() {
+        Some(ffi::Py_T_DOUBLE)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for i8 {}
+impl PyMemberType for i8 {
+    // CPython's `Py_T_BYTE` reads `*(char *)addr`, which is unsigned on some platforms
+    // (e.g. aarch64 Linux); only use it when `c_char` is signed.
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<i8, core::ffi::c_char>()
+        && (core::ffi::c_char::MIN as i16) < 0
+    {
+        Some(ffi::Py_T_BYTE)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for u8 {}
+impl PyMemberType for u8 {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<u8, core::ffi::c_uchar>() {
+        Some(ffi::Py_T_UBYTE)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for i16 {}
+impl PyMemberType for i16 {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<i16, core::ffi::c_short>() {
+        Some(ffi::Py_T_SHORT)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for u16 {}
+impl PyMemberType for u16 {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<u16, core::ffi::c_ushort>() {
+        Some(ffi::Py_T_USHORT)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for i32 {}
+impl PyMemberType for i32 {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<i32, core::ffi::c_int>() {
+        Some(ffi::Py_T_INT)
+    } else if match_c_layout::<i32, core::ffi::c_long>() {
+        Some(ffi::Py_T_LONG)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for u32 {}
+impl PyMemberType for u32 {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<u32, core::ffi::c_uint>() {
+        Some(ffi::Py_T_UINT)
+    } else if match_c_layout::<u32, core::ffi::c_ulong>() {
+        Some(ffi::Py_T_ULONG)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for i64 {}
+impl PyMemberType for i64 {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<i64, core::ffi::c_long>() {
+        Some(ffi::Py_T_LONG)
+    } else if match_c_layout::<i64, core::ffi::c_longlong>() {
+        Some(ffi::Py_T_LONGLONG)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for u64 {}
+impl PyMemberType for u64 {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<u64, core::ffi::c_ulong>() {
+        Some(ffi::Py_T_ULONG)
+    } else if match_c_layout::<u64, core::ffi::c_ulonglong>() {
+        Some(ffi::Py_T_ULONGLONG)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for isize {}
+impl PyMemberType for isize {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<isize, ffi::Py_ssize_t>() {
+        Some(ffi::Py_T_PYSSIZET)
+    } else {
+        None
+    };
+}
+
+impl py_member_type::Sealed for usize {}
+impl PyMemberType for usize {
+    const TYPE_CODE: Option<c_int> = if match_c_layout::<usize, core::ffi::c_ulong>() {
+        Some(ffi::Py_T_ULONG)
+    } else if match_c_layout::<usize, core::ffi::c_ulonglong>() {
+        Some(ffi::Py_T_ULONGLONG)
+    } else if match_c_layout::<usize, core::ffi::c_uint>() {
+        Some(ffi::Py_T_UINT)
+    } else {
+        None
+    };
+}
+
 /// Type which uses specialization on impl blocks to determine how to read a field from a Rust pyclass
 /// as part of a `#[pyo3(get)]` annotation.
 pub struct PyClassGetterGenerator<
@@ -1263,7 +1498,7 @@ pub struct PyClassGetterGenerator<
     const OFFSET: usize,
     // additional metadata about the field which is used to switch between different implementations
     // at compile time
-    const IS_PY_T: bool,
+    const IS_PY_MEMBER: bool,
     const IMPLEMENTS_INTOPYOBJECT_REF: bool,
 >(PhantomData<(ClassT, FieldT)>);
 
@@ -1271,9 +1506,9 @@ impl<
     ClassT: PyClass,
     FieldT,
     const OFFSET: usize,
-    const IS_PY_T: bool,
+    const IS_PY_MEMBER: bool,
     const IMPLEMENTS_INTOPYOBJECT_REF: bool,
-> PyClassGetterGenerator<ClassT, FieldT, OFFSET, IS_PY_T, IMPLEMENTS_INTOPYOBJECT_REF>
+> PyClassGetterGenerator<ClassT, FieldT, OFFSET, IS_PY_MEMBER, IMPLEMENTS_INTOPYOBJECT_REF>
 {
     /// Safety: constructing this type requires that there exists a value of type FieldT
     /// at the calculated offset within the type ClassT.
@@ -1282,47 +1517,52 @@ impl<
     }
 }
 
-impl<ClassT: PyClass, U: PyTypeCheck, const OFFSET: usize, const IMPLEMENTS_INTOPYOBJECT_REF: bool>
-    PyClassGetterGenerator<ClassT, Py<U>, OFFSET, true, IMPLEMENTS_INTOPYOBJECT_REF>
+impl<
+    ClassT: PyClass,
+    FieldT: PyMemberType,
+    const OFFSET: usize,
+    const IMPLEMENTS_INTOPYOBJECT_REF: bool,
+> PyClassGetterGenerator<ClassT, FieldT, OFFSET, true, IMPLEMENTS_INTOPYOBJECT_REF>
+where
+    for<'a, 'py> &'a FieldT: IntoPyObject<'py>,
 {
-    /// `Py<T>` fields have a potential optimization to use Python's "struct members" to read
-    /// the field directly from the struct, rather than using a getter function.
-    ///
-    /// This is the most efficient operation the Python interpreter could possibly do to
-    /// read a field, but it's only possible for us to allow this for frozen classes.
+    /// `Py<T>` and primitive scalar fields can use Python's `PyMemberDef` struct members
+    /// to read directly from the struct without a Rust trampoline when the class is frozen
+    /// and thread-safe (`Send + Sync`, i.e. not `unsendable`).
     pub const fn generate(
         &self,
         name: &'static CStr,
         doc: Option<&'static CStr>,
     ) -> PyMethodDefType {
         use crate::pyclass::boolean_struct::private::Boolean;
-        if ClassT::Frozen::VALUE {
-            let (offset, flags) = match <ClassT as PyClassImpl>::Layout::CONTENTS_OFFSET {
-                PyObjectOffset::Absolute(offset) => (offset, ffi::Py_READONLY),
-                #[cfg(Py_3_12)]
-                PyObjectOffset::Relative(offset) => {
-                    (offset, ffi::Py_READONLY | ffi::Py_RELATIVE_OFFSET)
-                }
-            };
+        if ClassT::Frozen::VALUE && core::mem::size_of::<ClassT::ThreadChecker>() == 0 {
+            if let Some(type_code) = FieldT::TYPE_CODE {
+                let (offset, flags) = match <ClassT as PyClassImpl>::Layout::CONTENTS_OFFSET {
+                    PyObjectOffset::Absolute(offset) => (offset, ffi::Py_READONLY),
+                    #[cfg(Py_3_12)]
+                    PyObjectOffset::Relative(offset) => {
+                        (offset, ffi::Py_READONLY | ffi::Py_RELATIVE_OFFSET)
+                    }
+                };
 
-            PyMethodDefType::StructMember(ffi::PyMemberDef {
-                name: name.as_ptr(),
-                type_code: ffi::Py_T_OBJECT_EX,
-                offset: offset + OFFSET as ffi::Py_ssize_t,
-                flags,
-                doc: if let Some(doc) = doc {
-                    doc.as_ptr()
-                } else {
-                    ptr::null()
-                },
-            })
-        } else {
-            PyMethodDefType::Getter(PyGetterDef {
-                name,
-                meth: pyo3_get_value_into_pyobject_ref::<ClassT, Py<U>, OFFSET>,
-                doc,
-            })
+                return PyMethodDefType::StructMember(ffi::PyMemberDef {
+                    name: name.as_ptr(),
+                    type_code,
+                    offset: offset + OFFSET as ffi::Py_ssize_t,
+                    flags,
+                    doc: if let Some(doc) = doc {
+                        doc.as_ptr()
+                    } else {
+                        ptr::null()
+                    },
+                });
+            }
         }
+        PyMethodDefType::Getter(PyGetterDef {
+            name,
+            meth: pyo3_get_value_into_pyobject_ref::<ClassT, FieldT, OFFSET>,
+            doc,
+        })
     }
 }
 
@@ -1393,12 +1633,12 @@ unsafe fn ensure_no_mutable_alias<'a, ClassT: PyClass>(
 /// Gets a field value from a pyclass and produces a python value using `IntoPyObject` for `&FieldT`
 ///
 /// # Safety
-/// - `obj` must be a valid pointer to an instance of `ClassT`
+/// - `slf` must be a valid non-null pointer to an instance of `ClassT`
 /// - there must be a value of type `FieldT` at the calculated offset within `ClassT`
-unsafe fn pyo3_get_value_into_pyobject_ref<ClassT, FieldT, const OFFSET: usize>(
-    py: Python<'_>,
-    obj: NonNull<ffi::PyObject>,
-) -> PyResult<*mut ffi::PyObject>
+unsafe extern "C" fn pyo3_get_value_into_pyobject_ref<ClassT, FieldT, const OFFSET: usize>(
+    slf: *mut ffi::PyObject,
+    _closure: *mut c_void,
+) -> *mut ffi::PyObject
 where
     ClassT: PyClass,
     for<'a, 'py> &'a FieldT: IntoPyObject<'py>,
@@ -1421,25 +1661,30 @@ where
         value.into_py_any(py).map(Py::into_ptr)
     }
 
-    // SAFETY: `obj` is a valid pointer to `ClassT`
-    let _holder = unsafe { ensure_no_mutable_alias::<ClassT>(py, &obj)? };
-    let class_ptr = obj.cast::<<ClassT as PyClassImpl>::Layout>();
-    let class_obj = unsafe { class_ptr.as_ref() };
+    unsafe {
+        crate::impl_::trampoline::trampoline(|py| {
+            let obj = NonNull::new_unchecked(slf);
+            // SAFETY: `obj` is a valid pointer to `ClassT`
+            let _holder = ensure_no_mutable_alias::<ClassT>(py, &obj)?;
+            let class_ptr = obj.cast::<<ClassT as PyClassImpl>::Layout>();
+            let class_obj = class_ptr.as_ref();
 
-    // SAFETY: _holder prevents mutable aliasing, caller upholds other safety invariants
-    unsafe { inner::<FieldT>(py, NonNull::from(class_obj.contents()).cast(), OFFSET) }
+            // SAFETY: _holder prevents mutable aliasing, caller upholds other safety invariants
+            inner::<FieldT>(py, NonNull::from(class_obj.contents()).cast(), OFFSET)
+        })
+    }
 }
 
 /// Gets a field value from a pyclass and produces a python value using `IntoPyObject` for `FieldT`,
 /// after cloning the value.
 ///
 /// # Safety
-/// - `obj` must be a valid pointer to an instance of `ClassT`
+/// - `slf` must be a valid non-null pointer to an instance of `ClassT`
 /// - there must be a value of type `FieldT` at the calculated offset within `ClassT`
-unsafe fn pyo3_get_value_into_pyobject<ClassT, FieldT, const OFFSET: usize>(
-    py: Python<'_>,
-    obj: NonNull<ffi::PyObject>,
-) -> PyResult<*mut ffi::PyObject>
+unsafe extern "C" fn pyo3_get_value_into_pyobject<ClassT, FieldT, const OFFSET: usize>(
+    slf: *mut ffi::PyObject,
+    _closure: *mut c_void,
+) -> *mut ffi::PyObject
 where
     ClassT: PyClass,
     for<'py> FieldT: IntoPyObject<'py> + Clone,
@@ -1462,13 +1707,18 @@ where
         value.clone().into_py_any(py).map(Py::into_ptr)
     }
 
-    // SAFETY: `obj` is a valid pointer to `ClassT`
-    let _holder = unsafe { ensure_no_mutable_alias::<ClassT>(py, &obj)? };
-    let class_ptr = obj.cast::<<ClassT as PyClassImpl>::Layout>();
-    let class_obj = unsafe { class_ptr.as_ref() };
+    unsafe {
+        crate::impl_::trampoline::trampoline(|py| {
+            let obj = NonNull::new_unchecked(slf);
+            // SAFETY: `obj` is a valid pointer to `ClassT`
+            let _holder = ensure_no_mutable_alias::<ClassT>(py, &obj)?;
+            let class_ptr = obj.cast::<<ClassT as PyClassImpl>::Layout>();
+            let class_obj = class_ptr.as_ref();
 
-    // SAFETY: _holder prevents mutable aliasing, caller upholds other safety invariants
-    unsafe { inner::<FieldT>(py, NonNull::from(class_obj.contents()).cast(), OFFSET) }
+            // SAFETY: _holder prevents mutable aliasing, caller upholds other safety invariants
+            inner::<FieldT>(py, NonNull::from(class_obj.contents()).cast(), OFFSET)
+        })
+    }
 }
 
 pub struct ConvertField<const IMPLEMENTS_INTOPYOBJECT_REF: bool>;
@@ -1496,7 +1746,6 @@ impl ConvertField<false> {
 #[cfg(test)]
 #[cfg(feature = "macros")]
 mod tests {
-    use crate::impl_::pymethods::Getter;
     #[cfg(not(all(Py_LIMITED_API, Py_GIL_DISABLED)))]
     use crate::pycell::impl_::PyClassObjectContents;
 
@@ -1600,7 +1849,7 @@ mod tests {
 
         assert!(core::ptr::fn_addr_eq(
             def.meth,
-            pyo3_get_value_into_pyobject_ref::<MyClass, i32, FIELD_OFFSET> as Getter
+            pyo3_get_value_into_pyobject_ref::<MyClass, i32, FIELD_OFFSET> as ffi::getter
         ));
 
         // generate for a field via `IntoPyObject` + `Clone`
@@ -1616,8 +1865,57 @@ mod tests {
 
         assert!(core::ptr::fn_addr_eq(
             def.meth,
-            pyo3_get_value_into_pyobject::<MyClass, String, FIELD_OFFSET> as Getter
+            pyo3_get_value_into_pyobject::<MyClass, String, FIELD_OFFSET> as ffi::getter
         ));
+    }
+
+    #[test]
+    fn test_field_getter_generator_primitive_frozen() {
+        #[crate::pyclass(crate = "crate", frozen)]
+        struct FrozenPrimitives {
+            #[pyo3(get)]
+            x: f64,
+            #[pyo3(get)]
+            flag: bool,
+            #[pyo3(get)]
+            count: usize,
+        }
+
+        let mut methods = Vec::new();
+        for items in FrozenPrimitives::items_iter() {
+            methods.extend_from_slice(items.methods);
+        }
+        assert_eq!(methods.len(), 3);
+        for (method, expected_name, expected_code) in [
+            (&methods[0], c"x", f64::TYPE_CODE.unwrap()),
+            (&methods[1], c"flag", bool::TYPE_CODE.unwrap()),
+            (&methods[2], c"count", usize::TYPE_CODE.unwrap()),
+        ] {
+            match method {
+                PyMethodDefType::StructMember(member) => {
+                    assert_eq!(unsafe { CStr::from_ptr(member.name) }, expected_name);
+                    assert_eq!(member.type_code, expected_code);
+                    assert_eq!(member.flags & ffi::Py_READONLY, ffi::Py_READONLY);
+                }
+                _ => panic!("Expected a StructMember for {expected_name:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_field_getter_generator_frozen_unsendable_uses_getter() {
+        #[crate::pyclass(crate = "crate", frozen, unsendable)]
+        struct FrozenUnsendable {
+            #[pyo3(get)]
+            x: f64,
+        }
+
+        let mut methods = Vec::new();
+        for items in FrozenUnsendable::items_iter() {
+            methods.extend_from_slice(items.methods);
+        }
+        assert_eq!(methods.len(), 1);
+        assert!(matches!(methods[0], PyMethodDefType::Getter(_)));
     }
 
     #[test]
@@ -1676,7 +1974,7 @@ mod tests {
 
         assert!(core::ptr::fn_addr_eq(
             def.meth,
-            pyo3_get_value_into_pyobject_ref::<MyClass, Py<PyAny>, FIELD_OFFSET> as Getter
+            pyo3_get_value_into_pyobject_ref::<MyClass, Py<PyAny>, FIELD_OFFSET> as ffi::getter
         ));
     }
 }

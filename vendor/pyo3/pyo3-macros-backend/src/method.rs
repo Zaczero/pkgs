@@ -14,7 +14,7 @@ use crate::pyfunction::{PyFunctionWarning, WarningFactory};
 use crate::utils::{Ctx, StaticIdent};
 use crate::{
     attributes::{FromPyWithAttribute, TextSignatureAttribute, TextSignatureAttributeValue},
-    params::{Holders, impl_arg_params},
+    params::{ArgPassing, Holders, impl_arg_params, impl_regular_arg_param},
     pyfunction::{
         FunctionSignature, PyFunctionArgPyO3Attributes, PyFunctionOptions, SignatureAttribute,
     },
@@ -552,9 +552,11 @@ impl SelfType {
 /// Determines which CPython calling convention a given FnSpec uses.
 #[derive(Clone, Debug, Copy)]
 pub enum CallingConvention {
-    Noargs,   // METH_NOARGS
-    Varargs,  // METH_VARARGS | METH_KEYWORDS
-    Fastcall, // METH_FASTCALL | METH_KEYWORDS
+    Noargs,       // METH_NOARGS
+    OneArg,       // METH_O
+    FastcallNoKw, // METH_FASTCALL
+    Varargs,      // METH_VARARGS | METH_KEYWORDS
+    Fastcall,     // METH_FASTCALL | METH_KEYWORDS
 }
 
 impl CallingConvention {
@@ -563,9 +565,23 @@ impl CallingConvention {
     /// Different other slots (tp_call, tp_new) can have other requirements
     /// and are set manually (see `parse_fn_type` below).
     pub fn from_signature(signature: &FunctionSignature<'_>) -> Self {
-        if signature.python_signature.has_no_args() {
+        let py_sig = &signature.python_signature;
+        if py_sig.has_no_args() {
             Self::Noargs
-        } else if signature.python_signature.kwargs.is_none() {
+        } else if py_sig.positional_parameters.len() == 1
+            && py_sig.positional_only_parameters == 1
+            && py_sig.required_positional_parameters() == 1
+            && py_sig.varargs.is_none()
+            && py_sig.keyword_only_parameters.is_empty()
+            && py_sig.kwargs.is_none()
+        {
+            Self::OneArg
+        } else if py_sig.positional_only_parameters == py_sig.positional_parameters.len()
+            && py_sig.keyword_only_parameters.is_empty()
+            && py_sig.kwargs.is_none()
+        {
+            Self::FastcallNoKw
+        } else if py_sig.kwargs.is_none() {
             Self::Fastcall
         } else {
             Self::Varargs
@@ -1039,8 +1055,100 @@ impl<'a> FnSpec<'a> {
                     }
                 }
             }
+            CallingConvention::OneArg => {
+                let from_py_with = self
+                    .signature
+                    .arguments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, arg)| {
+                        let from_py_with = &arg.from_py_with()?.value;
+                        let from_py_with_holder = quote::format_ident!("from_py_with_{}", i);
+                        Some(quote_spanned! { from_py_with.span() =>
+                            let #from_py_with_holder = #from_py_with;
+                        })
+                    })
+                    .collect::<TokenStream>();
+                let is_async = self.asyncness.is_some();
+                let args = self
+                    .signature
+                    .arguments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| match arg {
+                        FnArg::Regular(reg) => {
+                            let from_py_with_ident = quote::format_ident!("from_py_with_{}", i);
+                            let arg_value = if is_async {
+                                quote!(output[0])
+                            } else {
+                                quote!(_arg)
+                            };
+                            impl_regular_arg_param(
+                                reg,
+                                from_py_with_ident,
+                                arg_value,
+                                &mut holders,
+                                ctx,
+                            )
+                        }
+                        FnArg::Py(arg) => {
+                            let span = Span::call_site().located_at(arg.ty.span());
+                            quote_spanned!(span => py)
+                        }
+                        FnArg::CancelHandle(arg) => {
+                            let span = Span::call_site().located_at(arg.ty.span());
+                            quote_spanned!(span => __cancel_handle)
+                        }
+                        _ => unreachable!("`CallingConvention::OneArg` should contain only one regular argument plus optional `Python`/`CancelHandle`"),
+                    })
+                    .collect();
+                let arg_bind = if is_async {
+                    quote! {
+                        let output = [::core::option::Option::Some(unsafe {
+                            #pyo3_path::impl_::extract_argument::cast_function_argument(py, _arg)
+                        })];
+                    }
+                } else {
+                    quote! {
+                        let _arg = ::core::option::Option::Some(unsafe {
+                            #pyo3_path::impl_::extract_argument::cast_function_argument(py, _arg)
+                        });
+                    }
+                };
+                let call = rust_call(args, holders);
+                quote! {
+                    unsafe fn #ident<'py>(
+                        py: #pyo3_path::Python<'py>,
+                        _slf: *mut #pyo3_path::ffi::PyObject,
+                        _arg: *mut #pyo3_path::ffi::PyObject,
+                    ) -> #pyo3_path::PyResult<*mut #pyo3_path::ffi::PyObject> {
+                        let function = #rust_name; // Shadow the function name to avoid #3017
+                        #arg_bind
+                        #from_py_with
+                        #warnings
+                        #call
+                    }
+                }
+            }
+            CallingConvention::FastcallNoKw => {
+                let (arg_convert, args) =
+                    impl_arg_params(self, cls, ArgPassing::FastcallNoKw, &mut holders, ctx);
+                let call = rust_call(args, holders);
+
+                quote! {
+                    #pyo3_path::impl_::pymethods::maybe_define_fastcall_function!(
+                        #ident, py, _slf, _args, _nargs, _kwargs, {
+                            let function = #rust_name; // Shadow the function name to avoid #3017
+                            #arg_convert
+                            #warnings
+                            #call
+                        }
+                    );
+                }
+            }
             CallingConvention::Fastcall => {
-                let (arg_convert, args) = impl_arg_params(self, cls, true, &mut holders, ctx);
+                let (arg_convert, args) =
+                    impl_arg_params(self, cls, ArgPassing::Fastcall, &mut holders, ctx);
                 let call = rust_call(args, holders);
 
                 quote! {
@@ -1055,7 +1163,8 @@ impl<'a> FnSpec<'a> {
                 }
             }
             CallingConvention::Varargs => {
-                let (arg_convert, args) = impl_arg_params(self, cls, false, &mut holders, ctx);
+                let (arg_convert, args) =
+                    impl_arg_params(self, cls, ArgPassing::TupleDict, &mut holders, ctx);
                 let call = rust_call(args, holders);
 
                 quote! {
@@ -1090,6 +1199,8 @@ impl<'a> FnSpec<'a> {
         // `impl_::trampoline` - the short aliases keep the generated code small.
         let (constructor, trampoline) = match convention {
             CallingConvention::Noargs => ("noargs", "noargs"),
+            CallingConvention::OneArg => ("one_arg", "one_arg"),
+            CallingConvention::FastcallNoKw => ("maybe_fastcall_cfunction", "fastcall_nokw"),
             CallingConvention::Fastcall => {
                 ("maybe_fastcall_cfunction_with_keywords", "fastcall_kw")
             }

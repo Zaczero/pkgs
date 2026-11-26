@@ -945,16 +945,22 @@ fn implement_py_formatting(
                 .map(|member| quote! {self.#member})
                 .collect::<Vec<TokenStream>>();
             let fmt_impl: ImplItemFn = syn::parse_quote! {
-                fn __pyo3__generated____str__(&self) -> #pyo3_path::impl_::alloc::string::String {
-                    #pyo3_path::impl_::alloc::format!(#fmt, #(#args, )*)
+                fn __pyo3__generated____str__<'py>(
+                    &self,
+                    py: #pyo3_path::Python<'py>,
+                ) -> #pyo3_path::PyResult<#pyo3_path::Bound<'py, #pyo3_path::types::PyString>> {
+                    #pyo3_path::py_format!(py, #fmt, #(#args, )*)
                 }
             };
             fmt_impl
         },
         None => {
             let fmt_impl: syn::ImplItemFn = syn::parse_quote! {
-                fn __pyo3__generated____str__(&self) -> #pyo3_path::impl_::alloc::string::String {
-                    #pyo3_path::impl_::alloc::format!("{}", &self)
+                fn __pyo3__generated____str__<'py>(
+                    &self,
+                    py: #pyo3_path::Python<'py>,
+                ) -> #pyo3_path::PyResult<#pyo3_path::Bound<'py, #pyo3_path::types::PyString>> {
+                    #pyo3_path::py_format!(py, "{}", &self)
                 }
             };
             fmt_impl
@@ -1154,6 +1160,9 @@ fn impl_simple_enum(
                     };
                     #[allow(unreachable_code)] // May happen if all variants are disabled by cfg attributes
                     {
+                        if let ::core::option::Option::Some(obj) = SINGLETON[idx].get(py) {
+                            return ::core::result::Result::Ok(::core::clone::Clone::clone(obj.bind(py)));
+                        }
                         // Ensure that the type object is initialized before we attempt to initialize any of the singleton instances,
                         // to avoid deadlocking.
                         <Self as #pyo3_path::impl_::pyclass::PyClassImpl>::lazy_type_object().get_or_try_init(py)?;
@@ -2832,6 +2841,33 @@ impl<'a> PyClassImplsBuilder<'a> {
                     #pyo3_path::impl_::freelist::CACHE_ENABLED && const { #capacity } != 0;
             }
         });
+        let freelist_hooks = self.attr.options.freelist.as_ref().map(|_| {
+            quote! {
+                #[inline]
+                fn pop_freelist(
+                    py: #pyo3_path::Python<'_>,
+                ) -> ::core::option::Option<::core::ptr::NonNull<#pyo3_path::ffi::PyObject>> {
+                    #pyo3_path::impl_::freelist::FreeListStorage::pop(
+                        <Self as #pyo3_path::impl_::pyclass::PyClassWithFreeList>::get_free_list(),
+                        py,
+                    )
+                }
+
+                #[inline]
+                unsafe fn try_push_freelist(
+                    py: #pyo3_path::Python<'_>,
+                    ptr: ::core::ptr::NonNull<#pyo3_path::ffi::PyObject>,
+                ) -> ::core::option::Option<::core::ptr::NonNull<#pyo3_path::ffi::PyObject>> {
+                    unsafe {
+                        #pyo3_path::impl_::freelist::FreeListStorage::try_insert(
+                            <Self as #pyo3_path::impl_::pyclass::PyClassWithFreeList>::get_free_list(),
+                            py,
+                            ptr,
+                        )
+                    }
+                }
+            }
+        });
         let is_mapping = is_mapping.then(|| quote! { const IS_MAPPING: bool = true; });
         let is_sequence = is_sequence.then(|| quote! { const IS_SEQUENCE: bool = true; });
         let is_immutable_type =
@@ -2897,11 +2933,10 @@ impl<'a> PyClassImplsBuilder<'a> {
             .default_methods
             .iter()
             .map(|meth| &meth.associated_method)
-            .chain(
-                self.default_slots
-                    .iter()
-                    .map(|meth| &meth.associated_method),
-            )
+            .chain(self.default_slots.iter().flat_map(|meth| {
+                core::iter::once(&meth.associated_method)
+                    .chain(meth.extra_associated_method.iter())
+            }))
             .collect::<Vec<_>>();
         // Skip emitting the associated-methods impl block entirely when it would be empty.
         let default_methods_impl = (!default_methods.is_empty()).then(|| {
@@ -2922,20 +2957,22 @@ impl<'a> PyClassImplsBuilder<'a> {
         let default_slot_defs = self
             .default_slots
             .iter()
-            .map(|slot| &slot.slot_def)
+            .flat_map(|slot| {
+                core::iter::once(&slot.slot_def).chain(slot.extra_slot_def.iter())
+            })
             .collect::<Vec<_>>();
         let freelist_slots = self.freelist_slots(ctx);
         let intrinsic_slots = if let Some(freelist) = &self.attr.options.freelist {
             let capacity = &freelist.value;
             quote! {
                 if !#pyo3_path::impl_::freelist::CACHE_ENABLED || const { #capacity } == 0 {
-                    &[#(#default_slot_defs),*]
+                    &[#(#default_slot_defs,)*]
                 } else {
-                    &[#(#default_slot_defs),* #(#freelist_slots),*]
+                    &[#(#default_slot_defs,)* #(#freelist_slots,)*]
                 }
             }
         } else {
-            quote! { &[#(#default_slot_defs),*] }
+            quote! { &[#(#default_slot_defs,)*] }
         };
 
         // When there are no intrinsic items, point at a shared empty `PyClassItems` to keep the
@@ -3076,6 +3113,11 @@ impl<'a> PyClassImplsBuilder<'a> {
                 #is_basetype
                 #is_subclass_const
                 #has_freelist
+                const HAS_TRAVERSE: bool = {
+                    #[allow(unused_imports, reason = "`Probe` trait used on negative case only")]
+                    use #pyo3_path::impl_::pyclass::Probe as _;
+                    #pyo3_path::impl_::pyclass::ImplementsTraverse::<Self>::VALUE
+                };
                 #is_mapping
                 #is_sequence
                 #is_immutable_type
@@ -3119,6 +3161,8 @@ impl<'a> PyClassImplsBuilder<'a> {
                     use #pyo3_path::impl_::pyclass::{PyClassTraverse, PyClassImplCollector};
                     PyClassImplCollector::<Self>::new().__traverse__(self, visit)
                 }
+
+                #freelist_hooks
             }
 
             #default_methods_impl

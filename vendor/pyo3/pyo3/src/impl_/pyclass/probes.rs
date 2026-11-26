@@ -36,6 +36,12 @@ impl<T> IsPyT<Py<T>> {
     pub const VALUE: bool = true;
 }
 
+probe!(IsPyMember);
+
+impl<T: super::PyMemberType> IsPyMember<T> {
+    pub const VALUE: bool = true;
+}
+
 probe!(IsIntoPyObjectRef);
 
 impl<'a, 'py, T: 'a> IsIntoPyObjectRef<T>

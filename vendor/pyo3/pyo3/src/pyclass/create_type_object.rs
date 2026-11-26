@@ -1,8 +1,6 @@
 // TODO https://github.com/PyO3/pyo3/issues/5487
 #![allow(clippy::undocumented_unsafe_blocks)]
 
-use crate::exceptions::PyAttributeError;
-use crate::impl_::pymethods::{Deleter, PyDeleterDef};
 use crate::internal::get_slot::{TP_CLEAR, get_slot};
 use crate::platform::collections::HashMap;
 use crate::platform::prelude::*;
@@ -13,12 +11,12 @@ use crate::{
     ffi_ptr_ext::FfiPtrExt,
     impl_::{
         pyclass::{
-            PyClassImpl, PyClassItemsIter, PyObjectOffset, assign_sequence_item_from_mapping,
-            get_sequence_item_from_mapping, tp_dealloc,
+            PyClassBaseType, PyClassImpl, PyClassItemsIter, PyObjectOffset,
+            assign_sequence_item_from_mapping, get_sequence_item_from_mapping, tp_dealloc,
         },
         pymethods::{
-            Getter, PyGetterDef, PyMethodDefType, PySetterDef, Setter, synthesized_clear,
-            tp_traverse,
+            Deleter, PyDeleterDef, PyGetterDef, PyMethodDefType, PySetterDef, Setter,
+            synthesized_clear, tp_traverse, tp_traverse_type_and_dict, tp_traverse_type_only,
         },
         trampoline::trampoline,
     },
@@ -41,7 +39,7 @@ pub(crate) struct PyClassTypeObject {
         dead_code,
         reason = "this is just storage that must live as long as the type object"
     )]
-    getset_defs: Vec<GetSetDefType>,
+    getset_defs: Vec<Box<SetterDeleterCombination>>,
 }
 
 pub(crate) fn create_type_object<T>(py: Python<'_>) -> PyResult<PyClassTypeObject>
@@ -84,6 +82,8 @@ where
                 is_sequence,
                 is_immutable_type,
                 has_new: false,
+                has_init: false,
+                tp_vectorcall: None,
                 has_getitem: false,
                 has_setitem: false,
                 has_clear: false,
@@ -98,12 +98,23 @@ where
         }
     }
 
+    let tp_traverse_fn: ffi::traverseproc =
+        if <T::BaseType as PyClassBaseType>::IS_PYANY && !T::HAS_TRAVERSE {
+            if core::mem::size_of::<T::Dict>() == 0 {
+                tp_traverse_type_only
+            } else {
+                tp_traverse_type_and_dict::<T>
+            }
+        } else {
+            tp_traverse::<T>
+        };
+
     unsafe {
         inner(
             py,
             T::BaseType::type_object_raw(py),
             tp_dealloc::<T>,
-            tp_traverse::<T>,
+            tp_traverse_fn,
             synthesized_clear::<T>,
             T::IS_MAPPING,
             T::IS_SEQUENCE,
@@ -142,6 +153,8 @@ struct PyTypeBuilder {
     is_sequence: bool,
     is_immutable_type: bool,
     has_new: bool,
+    has_init: bool,
+    tp_vectorcall: Option<ffi::vectorcallfunc>,
     has_getitem: bool,
     has_setitem: bool,
     has_clear: bool,
@@ -153,8 +166,16 @@ impl PyTypeBuilder {
     /// # Safety
     /// The given pointer must be valid for the given slot
     unsafe fn push_slot(&mut self, slot: c_int, pfunc: *mut c_void) {
+        if slot == crate::impl_::pymethods::PY_TP_VECTORCALL_SLOT {
+            if !pfunc.is_null() {
+                // SAFETY: `PY_TP_VECTORCALL_SLOT` always carries a `ffi::vectorcallfunc` pointer.
+                self.tp_vectorcall = Some(unsafe { core::mem::transmute(pfunc) });
+            }
+            return;
+        }
         match slot {
             ffi::Py_tp_new => self.has_new = true,
+            ffi::Py_tp_init => self.has_init = true,
             ffi::Py_mp_subscript => self.has_getitem = true,
             ffi::Py_mp_ass_subscript => self.has_setitem = true,
             ffi::Py_tp_clear => self.has_clear = true,
@@ -194,13 +215,18 @@ impl PyTypeBuilder {
                 .or_default()
                 .add_deleter(deleter),
             PyMethodDefType::Method(def) => self.method_defs.push(def.into_raw()),
-            // These class attributes are added after the type gets created by LazyStaticType
-            PyMethodDefType::ClassAttribute(_) => {}
+            // These class attributes are added after the type gets created by LazyStaticType.
+            // If a classattr shadows `__init__` or `__new__`, suppress `tp_vectorcall`.
+            PyMethodDefType::ClassAttribute(attr) => {
+                if attr.name == c"__init__" || attr.name == c"__new__" {
+                    self.has_init = true;
+                }
+            }
             PyMethodDefType::StructMember(def) => self.member_defs.push(*def),
         }
     }
 
-    fn finalize_methods_and_properties(&mut self) -> Vec<GetSetDefType> {
+    fn finalize_methods_and_properties(&mut self) -> Vec<Box<SetterDeleterCombination>> {
         let method_defs: Vec<pyo3_ffi::PyMethodDef> = core::mem::take(&mut self.method_defs);
         // Safety: Py_tp_methods expects a raw vec of PyMethodDef
         unsafe { self.push_raw_vec_slot(ffi::Py_tp_methods, method_defs) };
@@ -209,7 +235,7 @@ impl PyTypeBuilder {
         // Safety: Py_tp_members expects a raw vec of PyMemberDef
         unsafe { self.push_raw_vec_slot(ffi::Py_tp_members, member_defs) };
 
-        let mut getset_destructors = Vec::with_capacity(self.getset_builders.len());
+        let mut getset_destructors = Vec::new();
 
         #[allow(unused_mut, reason = "not modified on PyPy")]
         let mut property_defs: Vec<_> = self
@@ -217,7 +243,9 @@ impl PyTypeBuilder {
             .iter()
             .map(|(name, builder)| {
                 let (def, destructor) = builder.as_get_set_def(name);
-                getset_destructors.push(destructor);
+                if let Some(destructor) = destructor {
+                    getset_destructors.push(destructor);
+                }
                 def
             })
             .collect();
@@ -461,24 +489,70 @@ impl PyTypeBuilder {
         let class_name = py_class_qualified_name(module_name, name)?;
         let flags = ffi::Py_TPFLAGS_DEFAULT | self.class_flags;
 
+        // Install `tp_vectorcall` ONLY for `immutable_type` classes with `#[new]`, no custom
+        // `tp_init`, and a base whose `tp_init` is `object_init` (or NULL). Because CPython's
+        // `update_one_slot` does not clear `tp_vectorcall` when `__new__`/`__init__` are
+        // mutated on a mutable type, immutability is a soundness requirement here.
+        #[cfg(any(
+            Py_3_15,
+            all(
+                Py_3_10,
+                not(Py_LIMITED_API),
+                not(any(PyPy, GraalPy, RustPython))
+            )
+        ))]
+        let vectorcall_to_install =
+            if self.is_immutable_type && self.has_new && !self.has_init {
+                let base_init = unsafe { get_slot(self.tp_base, crate::internal::get_slot::TP_INIT) };
+                let object_init = unsafe {
+                    get_slot(
+                        &raw mut ffi::PyBaseObject_Type,
+                        crate::internal::get_slot::TP_INIT,
+                    )
+                };
+                let base_has_default_init = match (base_init, object_init) {
+                    (None, _) => true,
+                    (Some(a), Some(b)) => core::ptr::fn_addr_eq(a, b),
+                    (Some(_), None) => false,
+                };
+                if base_has_default_init {
+                    self.tp_vectorcall
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         #[cfg(Py_3_15)]
         let type_object = {
-            let mut slots = [
-                ffi::PySlot_DATA(ffi::Py_tp_name, class_name.as_ptr() as *mut c_void),
-                ffi::PySlot_UINT64(ffi::Py_tp_flags, flags.into()),
-                ffi::PySlot_DATA(ffi::Py_tp_slots, self.slots.as_mut_ptr().cast::<c_void>()),
-                match basicsize {
-                    1.. => ffi::PySlot_SIZE(ffi::Py_tp_basicsize, basicsize),
-                    // zero size; don't set the slot at all, the VM will use the parent size
-                    //
-                    // This can *ONLY* be hit on the variable-sized case with a rust ZST,
-                    // as a fully-sized case will always have size at least equal to `PyObject`
-                    0 => ffi::PySlot_END(),
-                    ..0 => ffi::PySlot_SIZE(ffi::Py_tp_extra_basicsize, -basicsize),
-                },
-                // NB: insert additional slots BEFORE `basicsize` slot as it might be null
-                ffi::PySlot_END(),
-            ];
+            let mut slots = [ffi::PySlot_END(); 6];
+            let mut idx = 0;
+            slots[idx] = ffi::PySlot_DATA(ffi::Py_tp_name, class_name.as_ptr() as *mut c_void);
+            idx += 1;
+            slots[idx] = ffi::PySlot_UINT64(ffi::Py_tp_flags, flags.into());
+            idx += 1;
+            slots[idx] =
+                ffi::PySlot_DATA(ffi::Py_tp_slots, self.slots.as_mut_ptr().cast::<c_void>());
+            idx += 1;
+            if let Some(vectorcall) = vectorcall_to_install {
+                // SAFETY: `vectorcall` is a valid `ffi::vectorcallfunc` for `Py_tp_vectorcall`.
+                slots[idx] = unsafe { ffi::PySlot_FUNC(ffi::Py_tp_vectorcall, vectorcall as *mut c_void) };
+                idx += 1;
+            }
+            match basicsize {
+                1.. => {
+                    slots[idx] = ffi::PySlot_SIZE(ffi::Py_tp_basicsize, basicsize);
+                }
+                // zero size; don't set the slot at all, the VM will use the parent size
+                //
+                // This can *ONLY* be hit on the variable-sized case with a rust ZST,
+                // as a fully-sized case will always have size at least equal to `PyObject`
+                0 => {}
+                ..0 => {
+                    slots[idx] = ffi::PySlot_SIZE(ffi::Py_tp_extra_basicsize, -basicsize);
+                }
+            }
 
             // SAFETY: We've correctly setup the slots array at this point.
             // The FFI call is known to return a new type object or null on error.
@@ -501,11 +575,26 @@ impl PyTypeBuilder {
 
             // SAFETY: We've correctly setup the PyType_Spec at this point.
             // The FFI call is known to return a new type object or null on error.
-            unsafe {
+            let ty = unsafe {
                 ffi::PyType_FromSpec(&mut spec)
                     .assume_owned_or_err(py)?
                     .cast_into_unchecked::<PyType>()
+            };
+
+            #[cfg(all(
+                Py_3_10,
+                not(Py_LIMITED_API),
+                not(any(PyPy, GraalPy, RustPython))
+            ))]
+            if let Some(vectorcall) = vectorcall_to_install {
+                // SAFETY: `ty` is a freshly created, not-yet-published immutable heap type
+                // whose `PyType_Type` metaclass sets `tp_vectorcall_offset = offsetof(PyTypeObject, tp_vectorcall)`.
+                unsafe {
+                    (*ty.as_ptr().cast::<ffi::PyTypeObject>()).tp_vectorcall = Some(vectorcall);
+                }
             }
+
+            ty
         };
 
         #[cfg(not(Py_3_11))]
@@ -583,9 +672,9 @@ unsafe extern "C" fn no_constructor_defined(
 #[derive(Default)]
 struct GetSetDefBuilder {
     doc: Option<&'static CStr>,
-    getter: Option<Getter>,
-    setter: Option<Setter>,
-    deleter: Option<Deleter>,
+    getter: Option<ffi::getter>,
+    setter: Option<(ffi::setter, Setter)>,
+    deleter: Option<(ffi::setter, Deleter)>,
 }
 
 impl GetSetDefBuilder {
@@ -604,7 +693,7 @@ impl GetSetDefBuilder {
             self.doc = setter.doc;
         }
         // TODO: return an error if setter already defined?
-        self.setter = Some(setter.meth)
+        self.setter = Some((setter.ffi_setter, setter.meth))
     }
 
     fn add_deleter(&mut self, deleter: &PyDeleterDef) {
@@ -613,136 +702,68 @@ impl GetSetDefBuilder {
             self.doc = deleter.doc;
         }
         // TODO: return an error if deleter already defined?
-        self.deleter = Some(deleter.meth)
+        self.deleter = Some((deleter.ffi_deleter, deleter.meth))
     }
 
-    fn as_get_set_def(&self, name: &'static CStr) -> (ffi::PyGetSetDef, GetSetDefType) {
-        let getset_type = match (self.getter, self.setter, self.deleter) {
-            (None, None, None) => {
-                unreachable!("GetSetDefBuilder expected to always have either getter or setter")
+    fn as_get_set_def(
+        &self,
+        name: &'static CStr,
+    ) -> (ffi::PyGetSetDef, Option<Box<SetterDeleterCombination>>) {
+        let get = self.getter;
+        let (set, closure, combo): (
+            Option<ffi::setter>,
+            *mut c_void,
+            Option<Box<SetterDeleterCombination>>,
+        ) = match (self.setter, self.deleter) {
+            (None, None) => {
+                debug_assert!(
+                    get.is_some(),
+                    "GetSetDefBuilder expected to always have getter, setter, or deleter"
+                );
+                (None, ptr::null_mut(), None)
             }
-            (Some(getter), None, None) => GetSetDefType::Getter(getter),
-            (None, Some(setter), None) => GetSetDefType::Setter(setter),
-            (getter, setter, deleter) => {
-                GetSetDefType::Combination(Box::new(GetSetDeleteCombination {
-                    getter,
-                    setter,
-                    deleter,
-                }))
+            (Some((ffi_setter, _)), None) => (Some(ffi_setter), ptr::null_mut(), None),
+            (None, Some((ffi_deleter, _))) => (Some(ffi_deleter), ptr::null_mut(), None),
+            (Some((_, setter)), Some((_, deleter))) => {
+                unsafe extern "C" fn setter_or_deleter(
+                    slf: *mut ffi::PyObject,
+                    value: *mut ffi::PyObject,
+                    closure: *mut c_void,
+                ) -> c_int {
+                    let slf = unsafe { NonNull::new_unchecked(slf) };
+                    let combo: &SetterDeleterCombination = unsafe { &*closure.cast() };
+                    unsafe {
+                        trampoline(|py| {
+                            if let Some(value) = NonNull::new(value) {
+                                (combo.setter)(py, slf, value)
+                            } else {
+                                (combo.deleter)(py, slf)
+                            }
+                        })
+                    }
+                }
+
+                let boxed = Box::new(SetterDeleterCombination { setter, deleter });
+                let closure = NonNull::<SetterDeleterCombination>::from(boxed.as_ref())
+                    .cast()
+                    .as_ptr();
+                (Some(setter_or_deleter), closure, Some(boxed))
             }
         };
 
-        let getset_def = getset_type.create_py_get_set_def(name, self.doc);
-        (getset_def, getset_type)
-    }
-}
-
-/// Possible forms of property - either a getter, setter, or both
-enum GetSetDefType {
-    Getter(Getter),
-    Setter(Setter),
-    // The box is here so that the `GetSetDeleteCombination` has a stable
-    // memory address even if the `GetSetDeleteCombination` enum is moved
-    Combination(Box<GetSetDeleteCombination>),
-}
-
-pub(crate) struct GetSetDeleteCombination {
-    getter: Option<Getter>,
-    setter: Option<Setter>,
-    deleter: Option<Deleter>,
-}
-
-impl GetSetDefType {
-    /// Fills a PyGetSetDef structure
-    /// It is only valid for as long as this GetSetDefType remains alive,
-    /// as well as name and doc members
-    pub(crate) fn create_py_get_set_def(
-        &self,
-        name: &CStr,
-        doc: Option<&CStr>,
-    ) -> ffi::PyGetSetDef {
-        let (get, set, closure): (Option<ffi::getter>, Option<ffi::setter>, *mut c_void) =
-            match self {
-                &Self::Getter(closure) => {
-                    unsafe extern "C" fn getter(
-                        slf: *mut ffi::PyObject,
-                        closure: *mut c_void,
-                    ) -> *mut ffi::PyObject {
-                        let slf = unsafe { NonNull::new_unchecked(slf) };
-                        // Safety: PyO3 sets the closure when constructing the ffi getter so this cast should always be valid
-                        let getter: Getter = unsafe { core::mem::transmute(closure) };
-                        unsafe { trampoline(|py| getter(py, slf)) }
-                    }
-                    (Some(getter), None, closure as Getter as _)
-                }
-                &Self::Setter(closure) => {
-                    unsafe extern "C" fn setter(
-                        slf: *mut ffi::PyObject,
-                        value: *mut ffi::PyObject,
-                        closure: *mut c_void,
-                    ) -> c_int {
-                        let slf = unsafe { NonNull::new_unchecked(slf) };
-                        // Safety: PyO3 sets the closure when constructing the ffi setter so this cast should always be valid
-                        let setter: Setter = unsafe { core::mem::transmute(closure) };
-                        unsafe {
-                            trampoline(|py| {
-                                if let Some(value) = NonNull::new(value) {
-                                    setter(py, slf, value)
-                                } else {
-                                    Err(PyAttributeError::new_err("property has no deleter"))
-                                }
-                            })
-                        }
-                    }
-                    (None, Some(setter), closure as Setter as _)
-                }
-                Self::Combination(closure) => {
-                    unsafe extern "C" fn getset_getter(
-                        slf: *mut ffi::PyObject,
-                        closure: *mut c_void,
-                    ) -> *mut ffi::PyObject {
-                        let slf = unsafe { NonNull::new_unchecked(slf) };
-                        let getset: &GetSetDeleteCombination = unsafe { &*closure.cast() };
-                        // we only call this method if getter is set
-                        unsafe { trampoline(|py| getset.getter.unwrap_unchecked()(py, slf)) }
-                    }
-
-                    unsafe extern "C" fn getset_setter(
-                        slf: *mut ffi::PyObject,
-                        value: *mut ffi::PyObject,
-                        closure: *mut c_void,
-                    ) -> c_int {
-                        let slf = unsafe { NonNull::new_unchecked(slf) };
-                        let getset: &GetSetDeleteCombination = unsafe { &*closure.cast() };
-                        unsafe {
-                            trampoline(|py| {
-                                if let Some(value) = NonNull::new(value) {
-                                    getset.setter.ok_or_else(|| {
-                                        PyAttributeError::new_err("property has no setter")
-                                    })?(py, slf, value)
-                                } else {
-                                    getset.deleter.ok_or_else(|| {
-                                        PyAttributeError::new_err("property has no deleter")
-                                    })?(py, slf)
-                                }
-                            })
-                        }
-                    }
-                    (
-                        closure.getter.is_some().then_some(getset_getter),
-                        Some(getset_setter),
-                        NonNull::<GetSetDeleteCombination>::from(closure.as_ref())
-                            .cast()
-                            .as_ptr(),
-                    )
-                }
-            };
-        ffi::PyGetSetDef {
+        let def = ffi::PyGetSetDef {
             name: name.as_ptr(),
-            doc: doc.map_or(ptr::null(), CStr::as_ptr),
+            doc: self.doc.map_or(ptr::null(), CStr::as_ptr),
             get,
             set,
             closure,
-        }
+        };
+        (def, combo)
     }
+}
+
+/// Heap-allocated closure used only when a single property defines both `#[setter]` and `#[deleter]`.
+pub(crate) struct SetterDeleterCombination {
+    setter: Setter,
+    deleter: Deleter,
 }

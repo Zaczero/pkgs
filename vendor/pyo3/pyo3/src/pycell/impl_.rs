@@ -551,6 +551,11 @@ where
         // Safety: Python only calls tp_dealloc when no references to the object remain.
         let class_object = unsafe { &mut *(slf.cast::<T::Layout>()) };
         unsafe { class_object.contents_mut().dealloc(py, slf) };
+        #[cfg(not(any(PyPy, GraalPy, RustPython)))]
+        if <T::BaseType as PyClassBaseType>::IS_PYANY {
+            unsafe { crate::impl_::pyclass::free_pyany_instance::<T>(py, slf) };
+            return;
+        }
         unsafe { <T::BaseType as PyClassBaseType>::LayoutAsBase::tp_dealloc(py, slf) }
     }
 }
@@ -694,6 +699,11 @@ where
         // Safety: Python only calls tp_dealloc when no references to the object remain.
         let class_object = unsafe { &mut *(slf.cast::<T::Layout>()) };
         unsafe { class_object.contents_mut().dealloc(py, slf) };
+        #[cfg(not(any(PyPy, GraalPy, RustPython)))]
+        if <T::BaseType as PyClassBaseType>::IS_PYANY {
+            unsafe { crate::impl_::pyclass::free_pyany_instance::<T>(py, slf) };
+            return;
+        }
         unsafe { <T::BaseType as PyClassBaseType>::LayoutAsBase::tp_dealloc(py, slf) }
     }
 }

@@ -7,9 +7,13 @@
 
 #[cfg(wip_feature_std)]
 use core::any::Any;
-use core::{ffi::c_int, panic::UnwindSafe};
+use core::{
+    ffi::{c_int, c_void},
+    panic::UnwindSafe,
+    ptr::NonNull,
+};
 
-use crate::internal::state::AttachGuard;
+use crate::internal::state::AssumedAttachGuard;
 #[cfg(wip_feature_std)]
 use crate::panic::PanicException;
 #[allow(
@@ -133,6 +137,129 @@ pub mod noargs {
     pub type Func = unsafe fn(Python<'_>, *mut ffi::PyObject) -> PyResult<*mut ffi::PyObject>;
 }
 
+/// Direct `ffi::getter` trampoline that avoids closure indirection for `#[getter]`.
+///
+/// # Safety
+///
+/// - `slf` must be a valid non-null `PyObject` pointer.
+/// - Interpreter must be attached.
+pub unsafe extern "C" fn getter<Meth: MethodDef<getter::Func>>(
+    slf: *mut ffi::PyObject,
+    _closure: *mut c_void,
+) -> *mut ffi::PyObject {
+    // SAFETY: caller upholds requirements
+    unsafe { getter::inner(slf, Meth::METH) }
+}
+
+pub mod getter {
+    use super::*;
+
+    /// # Safety
+    ///
+    /// - `slf` must be a valid non-null `PyObject` pointer.
+    /// - Interpreter must be attached.
+    #[inline]
+    pub(crate) unsafe fn inner(slf: *mut ffi::PyObject, f: Func) -> *mut ffi::PyObject {
+        // SAFETY: caller upholds requirements
+        unsafe { trampoline(|py| f(py, NonNull::new_unchecked(slf))) }
+    }
+
+    pub type Func =
+        for<'py> unsafe fn(Python<'py>, NonNull<ffi::PyObject>) -> PyResult<*mut ffi::PyObject>;
+}
+
+/// Direct `ffi::setter` trampoline for a setter without a paired deleter.
+///
+/// # Safety
+///
+/// - `slf` must be a valid non-null `PyObject` pointer.
+/// - `value` must be a valid `PyObject` pointer or NULL (delete request).
+/// - Interpreter must be attached.
+pub unsafe extern "C" fn setter<Meth: MethodDef<setter::Func>>(
+    slf: *mut ffi::PyObject,
+    value: *mut ffi::PyObject,
+    _closure: *mut c_void,
+) -> c_int {
+    // SAFETY: caller upholds requirements
+    unsafe { setter::inner(slf, value, Meth::METH) }
+}
+
+pub mod setter {
+    use super::*;
+
+    /// # Safety
+    ///
+    /// - `slf` must be a valid non-null `PyObject` pointer.
+    /// - `value` must be a valid `PyObject` pointer or NULL.
+    /// - Interpreter must be attached.
+    #[inline]
+    pub(crate) unsafe fn inner(slf: *mut ffi::PyObject, value: *mut ffi::PyObject, f: Func) -> c_int {
+        // SAFETY: caller upholds requirements
+        unsafe {
+            trampoline(|py| {
+                let slf = NonNull::new_unchecked(slf);
+                if let Some(value) = NonNull::new(value) {
+                    f(py, slf, value)
+                } else {
+                    Err(crate::exceptions::PyAttributeError::new_err(
+                        "property has no deleter",
+                    ))
+                }
+            })
+        }
+    }
+
+    pub type Func = for<'py> unsafe fn(
+        Python<'py>,
+        NonNull<ffi::PyObject>,
+        NonNull<ffi::PyObject>,
+    ) -> PyResult<c_int>;
+}
+
+/// Direct `ffi::setter` trampoline for a deleter without a paired setter.
+///
+/// # Safety
+///
+/// - `slf` must be a valid non-null `PyObject` pointer.
+/// - `value` must be a valid `PyObject` pointer (rejected) or NULL (delete request).
+/// - Interpreter must be attached.
+pub unsafe extern "C" fn deleter<Meth: MethodDef<deleter::Func>>(
+    slf: *mut ffi::PyObject,
+    value: *mut ffi::PyObject,
+    _closure: *mut c_void,
+) -> c_int {
+    // SAFETY: caller upholds requirements
+    unsafe { deleter::inner(slf, value, Meth::METH) }
+}
+
+pub mod deleter {
+    use super::*;
+
+    /// # Safety
+    ///
+    /// - `slf` must be a valid non-null `PyObject` pointer.
+    /// - `value` must be a valid `PyObject` pointer or NULL.
+    /// - Interpreter must be attached.
+    #[inline]
+    pub(crate) unsafe fn inner(slf: *mut ffi::PyObject, value: *mut ffi::PyObject, f: Func) -> c_int {
+        // SAFETY: caller upholds requirements
+        unsafe {
+            trampoline(|py| {
+                let slf = NonNull::new_unchecked(slf);
+                if value.is_null() {
+                    f(py, slf)
+                } else {
+                    Err(crate::exceptions::PyAttributeError::new_err(
+                        "property has no setter",
+                    ))
+                }
+            })
+        }
+    }
+
+    pub type Func = for<'py> unsafe fn(Python<'py>, NonNull<ffi::PyObject>) -> PyResult<c_int>;
+}
+
 macro_rules! trampolines {
     ($(pub fn $name:ident($($arg_names:ident: $arg_types:ty),* $(,)?) -> $ret:ty);* ;) => {
         $(trampoline!(pub fn $name($($arg_names: $arg_types),*) -> $ret;));*;
@@ -148,12 +275,35 @@ trampolines!(
         kwnames: *mut ffi::PyObject,
     ) -> *mut ffi::PyObject;
 
+    pub fn fastcall_cfunction(
+        slf: *mut ffi::PyObject,
+        args: *mut *mut ffi::PyObject,
+        nargs: ffi::Py_ssize_t,
+    ) -> *mut ffi::PyObject;
+
     pub fn cfunction_with_keywords(
         slf: *mut ffi::PyObject,
         args: *mut ffi::PyObject,
         kwargs: *mut ffi::PyObject,
     ) -> *mut ffi::PyObject;
 );
+
+#[cfg(any(
+    Py_3_15,
+    all(
+        Py_3_10,
+        not(Py_LIMITED_API),
+        not(any(PyPy, GraalPy, RustPython))
+    )
+))]
+trampoline! {
+    pub fn vectorcall(
+        callable: *mut ffi::PyObject,
+        args: *const *mut ffi::PyObject,
+        nargsf: libc::size_t,
+        kwnames: *mut ffi::PyObject,
+    ) -> *mut ffi::PyObject;
+}
 
 /// "fastcall" method calls only available on abi3 in Python 3.10 and up, otherwise fall back to the older call convention.
 #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
@@ -162,8 +312,16 @@ pub use self::fastcall_cfunction_with_keywords as maybe_fastcall_cfunction_with_
 #[cfg(not(any(Py_3_10, not(Py_LIMITED_API))))]
 pub use self::cfunction_with_keywords as maybe_fastcall_cfunction_with_keywords;
 
+#[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
+pub use self::fastcall_cfunction as maybe_fastcall_cfunction;
+
+#[cfg(not(any(Py_3_10, not(Py_LIMITED_API))))]
+pub use self::cfunction_with_keywords as maybe_fastcall_cfunction;
+
 /// Short aliases for the trampolines above, used by the macros to keep the generated code small.
+pub use self::binaryfunc as one_arg;
 pub use self::cfunction_with_keywords as cfunc_kw;
+pub use self::maybe_fastcall_cfunction as fastcall_nokw;
 pub use self::maybe_fastcall_cfunction_with_keywords as fastcall_kw;
 
 // Trampolines used by slot methods
@@ -307,7 +465,7 @@ where
     let trap = PanicTrap::new("uncaught panic at ffi boundary");
 
     // SAFETY: This function requires the thread to already be attached.
-    let guard = unsafe { AttachGuard::assume() };
+    let guard = unsafe { AssumedAttachGuard::new() };
     let py = guard.python();
     let out = cfg_select! {
         wip_feature_std => panic_result_into_callback_output(
@@ -371,7 +529,7 @@ where
     let trap = PanicTrap::new("uncaught panic at ffi boundary");
 
     // SAFETY: Thread is known to be attached.
-    let guard = unsafe { AttachGuard::assume() };
+    let guard = unsafe { AssumedAttachGuard::new() };
     let py = guard.python();
 
     let result = cfg_select! {

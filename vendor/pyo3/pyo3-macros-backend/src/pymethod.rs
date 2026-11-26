@@ -7,7 +7,7 @@ use crate::introspection::unique_element_id;
 use crate::method::{
     CallingConvention, ClassMethodReceiver, ExtractErrorMode, PyArg, SelfConversionPolicy,
 };
-use crate::params::{Holders, impl_arg_params, impl_regular_arg_param};
+use crate::params::{ArgPassing, Holders, impl_arg_params, impl_regular_arg_param};
 use crate::pyfunction::WarningFactory;
 use crate::utils::PythonDoc;
 use crate::utils::{Ctx, StaticIdent};
@@ -47,6 +47,10 @@ pub struct MethodAndSlotDef {
     pub associated_method: TokenStream,
     /// The slot def which will be used to register this pymethod
     pub slot_def: TokenStream,
+    /// Optional companion associated method (e.g. `tp_vectorcall` alongside `tp_new`)
+    pub extra_associated_method: Option<TokenStream>,
+    /// Optional companion slot def paired with `extra_associated_method`
+    pub extra_slot_def: Option<TokenStream>,
 }
 
 #[cfg(feature = "experimental-inspect")]
@@ -470,6 +474,8 @@ fn impl_call_slot(cls: &syn::Type, spec: &FnSpec<'_>, ctx: &Ctx) -> Result<Metho
     Ok(MethodAndSlotDef {
         associated_method,
         slot_def,
+        extra_associated_method: None,
+        extra_slot_def: None,
     })
 }
 
@@ -582,6 +588,8 @@ fn impl_clear_slot(cls: &syn::Type, spec: &FnSpec<'_>, ctx: &Ctx) -> syn::Result
     Ok(MethodAndSlotDef {
         associated_method,
         slot_def,
+        extra_associated_method: None,
+        extra_slot_def: None,
     })
 }
 
@@ -827,6 +835,7 @@ pub fn impl_py_setter_def(
         #pyo3_path::impl_::pymethods::PyMethodDefType::Setter(
             #pyo3_path::impl_::pymethods::PySetterDef::new(
                 #python_name,
+                #pyo3_path::impl_::trampoline::get_trampoline_function!(setter, #cls::#wrapper_ident),
                 #cls::#wrapper_ident,
                 #doc
             )
@@ -920,7 +929,7 @@ pub fn impl_py_getter_def(
                         #cls,
                         #ty,
                         { ::core::mem::offset_of!(#cls, #field) },
-                        { #pyo3_path::impl_::pyclass::IsPyT::<#ty>::VALUE },
+                        { #pyo3_path::impl_::pyclass::IsPyMember::<#ty>::VALUE },
                         { #pyo3_path::impl_::pyclass::IsIntoPyObjectRef::<#ty>::VALUE },
                     > = unsafe { #pyo3_path::impl_::pyclass::PyClassGetterGenerator::new() };
                     #generator
@@ -964,7 +973,7 @@ pub fn impl_py_getter_def(
                 #pyo3_path::impl_::pymethods::PyMethodDefType::Getter(
                     #pyo3_path::impl_::pymethods::PyGetterDef::new(
                         #python_name,
-                        #cls::#wrapper_ident,
+                        #pyo3_path::impl_::trampoline::get_trampoline_function!(getter, #cls::#wrapper_ident),
                         #doc
                     )
                 )
@@ -1009,6 +1018,7 @@ pub fn impl_py_deleter_def(
         #pyo3_path::impl_::pymethods::PyMethodDefType::Deleter(
             #pyo3_path::impl_::pymethods::PyDeleterDef::new(
                 #python_name,
+                #pyo3_path::impl_::trampoline::get_trampoline_function!(deleter, #cls::#wrapper_ident),
                 #cls::#wrapper_ident,
                 #doc
             )
@@ -1546,7 +1556,7 @@ impl SlotDef {
                 py: #pyo3_path::Python<'_>,
                 #(#arg_idents: #arg_types),*
             ) -> #pyo3_path::PyResult<#ret_ty> {
-                let function = #cls::#name; // Shadow the method name to avoid #3017
+                let function = #cls::#name; // Shadow the function name to avoid #3017
                 #holders
                 #body
             }
@@ -1557,9 +1567,70 @@ impl SlotDef {
                 pfunc: #pyo3_path::impl_::trampoline::get_trampoline_function!(#func_ty, #cls::#wrapper_ident) as #pyo3_path::ffi::#func_ty as _
             }
         };
+
+        // For `#[new]`, also generate a `tp_vectorcall` entry point that CPython can invoke
+        // directly without allocating a temporary `PyTuple`/`PyDict` on `immutable_type` classes
+        // without custom `tp_init`.
+        let (extra_associated_method, extra_slot_def) =
+            if matches!(calling_convention, SlotCallingConvention::TpNew) {
+                let vc_wrapper_ident = format_ident!("__pymethod_{}_vectorcall__", method_name);
+                let mut vc_holders = Holders::new();
+                let vc_self_arg = spec.tp.self_arg(
+                    Some(cls),
+                    *extract_error_mode,
+                    // SAFETY: `tp_vectorcall` receives the type object itself as `_slf`.
+                    unsafe { SelfConversionPolicy::trusted() },
+                    ClassMethodReceiver::Class,
+                    &mut vc_holders,
+                    ctx,
+                );
+                let (vc_arg_convert, vc_args) =
+                    impl_arg_params(spec, Some(cls), ArgPassing::Fastcall, &mut vc_holders, ctx);
+                let vc_args = vc_self_arg.into_iter().chain(vc_args);
+                let vc_call = quote_spanned! { ctx.output_span => #cls::#name(#(#vc_args),*) };
+                let vc_warnings = spec.warnings.build_py_warning(ctx);
+                let vc_holders = vc_holders.init_holders(ctx);
+                let py = syn::Ident::new("py", Span::call_site());
+                let initializer = syn::Ident::new("initializer", Span::call_site());
+                let value = syn::Ident::new("value", Span::call_site());
+                let slf = syn::Ident::new("_slf", Span::call_site());
+                let vc_conversion = quote_spanned! { ctx.output_span =>
+                    #pyo3_path::impl_::pymethods::tp_new_impl::<_, #cls>(#py, #initializer, #slf.cast::<#pyo3_path::ffi::PyTypeObject>())
+                };
+                let vc_resolver = quote_spanned! { ctx.output_span =>
+                    #pyo3_path::impl_::pymethods::tp_new_resolver::<#cls, _>(&#value).resolve(#value)
+                };
+                let extra_associated_method = quote! {
+                    #pyo3_path::impl_::pymethods::maybe_define_vectorcall_new!(
+                        #vc_wrapper_ident, py, _slf, _args, _nargsf, _kwargs, {
+                            let function = #cls::#name; // Shadow the method name to avoid #3017
+                            let _nargs = unsafe { #pyo3_path::ffi::PyVectorcall_NARGS(_nargsf) };
+                            #vc_holders
+                            #vc_warnings
+                            #vc_arg_convert
+                            let result = #vc_call;
+                            let #value = #pyo3_path::impl_::wrap::OkWrapper::new(&result).ok_wrap(result)?;
+                            let #initializer = #vc_resolver;
+                            unsafe { #vc_conversion }
+                        }
+                    );
+                };
+                let extra_slot_def = quote! {
+                    #pyo3_path::impl_::pymethods::maybe_vectorcall_new_slot!(
+                        #cls,
+                        #vc_wrapper_ident
+                    )
+                };
+                (Some(extra_associated_method), Some(extra_slot_def))
+            } else {
+                (None, None)
+            };
+
         Ok(MethodAndSlotDef {
             associated_method,
             slot_def,
+            extra_associated_method,
+            extra_slot_def,
         })
     }
 }
@@ -1608,7 +1679,8 @@ fn generate_method_body(
                 quote! { *mut #pyo3_path::ffi::PyObject },
                 quote! { *mut #pyo3_path::ffi::PyObject },
             ];
-            let (arg_convert, args) = impl_arg_params(spec, Some(cls), false, holders, ctx);
+            let (arg_convert, args) =
+                impl_arg_params(spec, Some(cls), ArgPassing::TupleDict, holders, ctx);
             let args = self_arg.into_iter().chain(args);
             let call = quote_spanned! {*output_span=> #cls::#rust_name(#(#args),*) };
             // tp_new receives `*mut PyTypeObject` as the first argument, but the
@@ -1670,7 +1742,8 @@ fn generate_method_body(
                 quote! { *mut #pyo3_path::ffi::PyObject },
                 quote! { *mut #pyo3_path::ffi::PyObject },
             ];
-            let (arg_convert, args) = impl_arg_params(spec, Some(cls), false, holders, ctx);
+            let (arg_convert, args) =
+                impl_arg_params(spec, Some(cls), ArgPassing::TupleDict, holders, ctx);
             let args = self_arg.into_iter().chain(args);
             let call = quote! {{
                 let r = #cls::#rust_name(#(#args),*);

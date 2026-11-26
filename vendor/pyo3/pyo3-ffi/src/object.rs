@@ -191,11 +191,154 @@ extern_libpython! {
     pub fn Py_Is(x: *mut PyObject, y: *mut PyObject) -> c_int;
 }
 
-// skipped _Py_GetThreadLocal_Addr
+#[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
+extern_libpython! {
+    pub fn _Py_GetThreadLocal_Addr() -> libc::uintptr_t;
+}
 
-// skipped _Py_ThreadID
+/// Returns the CPython free-threaded thread identifier for the current thread,
+/// matching CPython's inline `_Py_ThreadId()` in `Include/cpython/object.h`.
+#[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
+#[inline(always)]
+pub(crate) unsafe fn _Py_ThreadId() -> libc::uintptr_t {
+    #[cfg(all(
+        not(miri),
+        target_arch = "x86_64",
+        not(target_os = "macos"),
+        not(windows)
+    ))]
+    {
+        let tid: usize;
+        core::arch::asm!(
+            "mov {}, qword ptr fs:[0]",
+            out(reg) tid,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+        tid
+    }
 
-// skipped _Py_IsOwnedByCurrentThread
+    #[cfg(all(not(miri), target_arch = "x86_64", target_os = "macos"))]
+    {
+        let tid: usize;
+        core::arch::asm!(
+            "mov {}, qword ptr gs:[0]",
+            out(reg) tid,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+        tid
+    }
+
+    #[cfg(all(not(miri), target_arch = "x86_64", windows))]
+    {
+        let tid: usize;
+        core::arch::asm!(
+            "mov {}, qword ptr gs:[48]",
+            out(reg) tid,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+        tid
+    }
+
+    #[cfg(all(not(miri), target_arch = "x86", windows))]
+    {
+        let tid: usize;
+        core::arch::asm!(
+            "mov {}, dword ptr fs:[24]",
+            out(reg) tid,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+        tid
+    }
+
+    #[cfg(all(not(miri), target_arch = "x86", not(windows)))]
+    {
+        let tid: usize;
+        core::arch::asm!(
+            "mov {}, dword ptr gs:[0]",
+            out(reg) tid,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+        tid
+    }
+
+    #[cfg(all(not(miri), target_arch = "aarch64", target_os = "macos"))]
+    {
+        let tp: u64;
+        core::arch::asm!(
+            "mrs {}, tpidrro_el0",
+            out(reg) tp,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        tp as libc::uintptr_t
+    }
+
+    #[cfg(all(not(miri), target_arch = "aarch64", windows))]
+    {
+        let tid: usize;
+        core::arch::asm!(
+            "mov {}, x18",
+            out(reg) tid,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        tid
+    }
+
+    #[cfg(all(
+        not(miri),
+        target_arch = "aarch64",
+        not(target_os = "macos"),
+        not(windows)
+    ))]
+    {
+        let tid: usize;
+        core::arch::asm!(
+            "mrs {}, tpidr_el0",
+            out(reg) tid,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        tid
+    }
+
+    #[cfg(all(not(miri), any(target_arch = "riscv32", target_arch = "riscv64")))]
+    {
+        let tid: usize;
+        core::arch::asm!(
+            "mv {}, tp",
+            out(reg) tid,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        tid
+    }
+
+    #[cfg(not(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64"
+        )
+    )))]
+    {
+        _Py_GetThreadLocal_Addr()
+    }
+}
+
+/// Returns whether `ob` is currently owned by this thread under free-threaded biased refcounting.
+#[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
+#[inline(always)]
+pub(crate) unsafe fn _Py_IsOwnedByCurrentThread(ob: *mut PyObject) -> bool {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    const {
+        assert!(mem::size_of::<libc::uintptr_t>() == mem::size_of::<AtomicUsize>());
+        assert!(mem::align_of::<libc::uintptr_t>() == mem::align_of::<AtomicUsize>());
+    }
+    // Atomic relaxed load avoids Rust data-race UB when the owning thread clears
+    // `ob_tid` during `_Py_MergeZeroLocalRefcount` while another thread reads it.
+    let ob_tid = (*(&raw const (*ob).ob_tid).cast::<AtomicUsize>()).load(Relaxed);
+    ob_tid == _Py_ThreadId()
+}
 
 #[cfg(GraalPy)]
 extern_libpython! {

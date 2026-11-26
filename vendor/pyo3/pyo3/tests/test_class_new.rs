@@ -329,3 +329,105 @@ fn test_new_class_method() {
         pyo3::py_run!(py, cls, "assert cls().cls is cls");
     });
 }
+
+#[cfg(any(Py_3_14, all(Py_3_10, not(Py_LIMITED_API))))]
+#[pyclass(frozen, immutable_type, subclass)]
+struct ImmutableVectorcallPoint {
+    #[pyo3(get)]
+    x: f64,
+    #[pyo3(get)]
+    y: f64,
+}
+
+#[cfg(any(Py_3_14, all(Py_3_10, not(Py_LIMITED_API))))]
+#[pymethods]
+impl ImmutableVectorcallPoint {
+    #[new]
+    #[pyo3(signature = (x, y = 0.0))]
+    fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+#[cfg(any(Py_3_14, all(Py_3_10, not(Py_LIMITED_API))))]
+#[pyclass(immutable_type)]
+struct ImmutableWithInit {
+    #[pyo3(get)]
+    val: i32,
+}
+
+#[cfg(any(Py_3_14, all(Py_3_10, not(Py_LIMITED_API))))]
+#[pymethods]
+impl ImmutableWithInit {
+    #[new]
+    fn new(val: i32) -> Self {
+        Self { val }
+    }
+
+    fn __init__(&mut self, val: i32) {
+        self.val = val * 10;
+    }
+}
+
+#[cfg(any(Py_3_14, all(Py_3_10, not(Py_LIMITED_API))))]
+#[test]
+fn test_immutable_type_vectorcall_constructor() {
+    Python::attach(|py| {
+        let pt_cls = py.get_type::<ImmutableVectorcallPoint>();
+        let init_cls = py.get_type::<ImmutableWithInit>();
+        let mut_cls = py.get_type::<EmptyClassWithNew>();
+
+        #[cfg(all(
+            Py_3_10,
+            not(Py_LIMITED_API),
+            not(any(PyPy, GraalPy, RustPython))
+        ))]
+        unsafe {
+            // Immutable type without custom __init__ installs tp_vectorcall.
+            assert!((*pt_cls.as_type_ptr()).tp_vectorcall.is_some());
+            // Immutable type with custom __init__ must NOT bypass tp_init.
+            assert!((*init_cls.as_type_ptr()).tp_vectorcall.is_none());
+            // Mutable type must NOT install tp_vectorcall because __init__/__new__ can be mutated.
+            assert!((*mut_cls.as_type_ptr()).tp_vectorcall.is_none());
+        }
+
+        pyo3::py_run!(
+            py,
+            pt_cls init_cls,
+            r#"
+p1 = pt_cls(1.5, 2.5)
+assert p1.x == 1.5 and p1.y == 2.5
+p2 = pt_cls(3.0)
+assert p2.x == 3.0 and p2.y == 0.0
+p3 = pt_cls(y=4.0, x=2.0)
+assert p3.x == 2.0 and p3.y == 4.0
+p4 = pt_cls.__new__(pt_cls, 7.0, 8.0)
+assert p4.x == 7.0 and p4.y == 8.0
+
+try:
+    pt_cls()
+    assert False, "expected TypeError"
+except TypeError:
+    pass
+
+try:
+    pt_cls(1.0, 2.0, 3.0)
+    assert False, "expected TypeError"
+except TypeError:
+    pass
+
+# Python subclass defining __init__ must still execute __init__.
+class SubPoint(pt_cls):
+    def __init__(self, x, y=0.0):
+        self.tag = (x, y)
+
+sp = SubPoint(5.0, 6.0)
+assert sp.x == 5.0 and sp.y == 6.0 and sp.tag == (5.0, 6.0)
+
+# Immutable type with __init__ runs both __new__ and __init__.
+obj = init_cls(4)
+assert obj.val == 40
+"#
+        );
+    });
+}

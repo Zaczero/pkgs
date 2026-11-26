@@ -74,6 +74,7 @@ pyobject_native_type_sized!(PyAny, ffi::PyObject);
 // object size for inheritance rather than PyStaticClassObject
 #[cfg(not(all(Py_LIMITED_API, Py_GIL_DISABLED)))]
 impl crate::impl_::pyclass::PyClassBaseType for PyAny {
+    const IS_PYANY: bool = true;
     type LayoutAsBase = PyClassObjectBase<ffi::PyObject>;
     type BaseNativeType = PyAny;
     type Initializer = crate::impl_::pyclass_init::PyNativeTypeInitializer<Self>;
@@ -1262,7 +1263,7 @@ impl<'py> PyAnyMethods<'py> for Bound<'py, PyAny> {
 
     #[inline]
     fn is_exact_instance(&self, ty: &Bound<'py, PyAny>) -> bool {
-        self.get_type().is(ty)
+        core::ptr::eq(self.get_type_ptr().cast(), ty.as_ptr())
     }
 
     #[inline]

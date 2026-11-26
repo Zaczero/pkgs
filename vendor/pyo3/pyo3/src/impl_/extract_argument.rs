@@ -593,10 +593,10 @@ impl FunctionDescription {
         //  - we both have the GIL and can borrow these input references for the `'py` lifetime.
         let args: *const Option<PyArg<'py>> = args.cast();
         let positional_args_provided = nargs as usize;
-        let remaining_positional_args = if args.is_null() {
-            debug_assert_eq!(positional_args_provided, 0);
+        let remaining_positional_args = if positional_args_provided == 0 {
             &[]
         } else {
+            debug_assert!(!args.is_null());
             // Can consume at most the number of positional parameters in the function definition,
             // the rest are varargs.
             let positional_args_to_consume =
@@ -615,10 +615,9 @@ impl FunctionDescription {
 
         // Safety: kwnames is known to be a pointer to a tuple, or null
         //  - we both have the GIL and can borrow this input reference for the `'py` lifetime.
-        let kwnames: Option<Borrowed<'_, '_, PyTuple>> = unsafe {
-            Borrowed::from_ptr_or_opt(py, kwnames).map(|kwnames| kwnames.cast_unchecked())
-        };
-        if let Some(kwnames) = kwnames {
+        if let Some(kwnames) =
+            unsafe { Borrowed::from_ptr_or_opt(py, kwnames).map(|k| k.cast_unchecked::<PyTuple>()) }
+        {
             let kwargs = unsafe {
                 ::core::slice::from_raw_parts(
                     // Safety: PyArg has the same memory layout as `*mut ffi::PyObject`
@@ -632,15 +631,71 @@ impl FunctionDescription {
                 &mut varkeywords,
                 num_positional_parameters,
                 output,
-            )?
+            )?;
+
+            // Once all inputs have been processed, check that all required arguments have been provided.
+            self.ensure_no_missing_required_positional_arguments(output, positional_args_provided)?;
+            if !self.keyword_only_parameters.is_empty() {
+                self.ensure_no_missing_required_keyword_arguments(output)?;
+            }
+        } else {
+            // Fast path when no keyword arguments were supplied: `output[positional_args_provided..]`
+            // is known to be `None`, so no scan loop is needed for missing positional arguments.
+            if positional_args_provided < self.required_positional_parameters {
+                return Err(self.missing_required_positional_arguments(output));
+            }
+            if !self.keyword_only_parameters.is_empty() {
+                self.ensure_no_missing_required_keyword_arguments(output)?;
+            }
         }
 
-        // Once all inputs have been processed, check that all required arguments have been provided.
-
-        self.ensure_no_missing_required_positional_arguments(output, positional_args_provided)?;
-        self.ensure_no_missing_required_keyword_arguments(output)?;
-
         Ok((varargs, varkeywords))
+    }
+
+    /// Positional-only `METH_FASTCALL` extraction (no keyword arguments accepted).
+    ///
+    /// # Safety
+    /// - `args` must be a pointer to a C-style array of `nargs` valid `ffi::PyObject` pointers, or NULL when `nargs == 0`.
+    #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
+    pub unsafe fn extract_arguments_fastcall_positional<'py, V>(
+        &self,
+        py: Python<'py>,
+        args: *const *mut ffi::PyObject,
+        nargs: ffi::Py_ssize_t,
+        output: &mut [Option<PyArg<'py>>],
+    ) -> PyResult<V::Varargs>
+    where
+        V: VarargsHandler<'py>,
+    {
+        let num_positional_parameters = self.positional_parameter_names.len();
+
+        debug_assert!(nargs >= 0);
+        debug_assert_eq!(self.positional_only_parameters, num_positional_parameters);
+        debug_assert!(self.keyword_only_parameters.is_empty());
+        debug_assert_eq!(output.len(), num_positional_parameters);
+
+        let args: *const Option<PyArg<'py>> = args.cast();
+        let positional_args_provided = nargs as usize;
+        let remaining_positional_args = if positional_args_provided == 0 {
+            &[]
+        } else {
+            debug_assert!(!args.is_null());
+            let positional_args_to_consume =
+                num_positional_parameters.min(positional_args_provided);
+            let (positional_parameters, remaining) = unsafe {
+                core::slice::from_raw_parts(args, positional_args_provided)
+                    .split_at(positional_args_to_consume)
+            };
+            output[..positional_args_to_consume].copy_from_slice(positional_parameters);
+            remaining
+        };
+        let varargs = V::handle_varargs_fastcall(py, remaining_positional_args, self)?;
+
+        if positional_args_provided < self.required_positional_parameters {
+            return Err(self.missing_required_positional_arguments(output));
+        }
+
+        Ok(varargs)
     }
 
     /// Extracts the `args` and `kwargs` provided into `output`, according to this function
@@ -715,7 +770,6 @@ impl FunctionDescription {
         Ok((varargs, varkeywords))
     }
 
-    #[inline]
     fn handle_kwargs<'py, K, I>(
         &self,
         kwargs: I,

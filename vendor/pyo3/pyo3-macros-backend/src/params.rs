@@ -53,10 +53,17 @@ pub fn is_forwarded_args(signature: &FunctionSignature<'_>) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArgPassing {
+    TupleDict,
+    Fastcall,
+    FastcallNoKw,
+}
+
 pub fn impl_arg_params(
     spec: &FnSpec<'_>,
     self_: Option<&syn::Type>,
-    fastcall: bool,
+    passing: ArgPassing,
     holders: &mut Holders,
     ctx: &Ctx,
 ) -> (TokenStream, Vec<TokenStream>) {
@@ -77,7 +84,7 @@ pub fn impl_arg_params(
         })
         .collect::<TokenStream>();
 
-    if !fastcall && is_forwarded_args(&spec.signature) {
+    if passing == ArgPassing::TupleDict && is_forwarded_args(&spec.signature) {
         // In the varargs convention, we can just pass though if the signature
         // is (*args, **kwds).
         let arg_convert = spec
@@ -144,27 +151,43 @@ pub fn impl_arg_params(
     };
     let python_name = &spec.python_name;
 
-    let extract_expression = if fastcall {
-        quote! {
-            #pyo3_path::impl_::pymethods::maybe_extract_arguments_fastcall!(
-                DESCRIPTION,
-                py,
-                _args,
-                _nargs,
-                _kwargs,
-                #args_array,
-                #args_handler,
-                #kwargs_handler
-            )?
+    let extract_expression = match passing {
+        ArgPassing::Fastcall => {
+            quote! {
+                #pyo3_path::impl_::pymethods::maybe_extract_arguments_fastcall!(
+                    DESCRIPTION,
+                    py,
+                    _args,
+                    _nargs,
+                    _kwargs,
+                    #args_array,
+                    #args_handler,
+                    #kwargs_handler
+                )?
+            }
         }
-    } else {
-        quote! {
-            DESCRIPTION.extract_arguments_tuple_dict::<#args_handler, #kwargs_handler>(
-                py,
-                _args,
-                _kwargs,
-                &mut #args_array
-            )?
+        ArgPassing::FastcallNoKw => {
+            quote! {
+                #pyo3_path::impl_::pymethods::maybe_extract_arguments_fastcall_positional!(
+                    DESCRIPTION,
+                    py,
+                    _args,
+                    _nargs,
+                    _kwargs,
+                    #args_array,
+                    #args_handler
+                )?
+            }
+        }
+        ArgPassing::TupleDict => {
+            quote! {
+                DESCRIPTION.extract_arguments_tuple_dict::<#args_handler, #kwargs_handler>(
+                    py,
+                    _args,
+                    _kwargs,
+                    &mut #args_array
+                )?
+            }
         }
     };
 

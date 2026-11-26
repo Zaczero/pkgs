@@ -164,10 +164,19 @@ pub fn impl_methods(
                         GeneratedPyMethod::Proto(MethodAndSlotDef {
                             associated_method,
                             slot_def,
+                            extra_associated_method,
+                            extra_slot_def,
                         }) => {
                             let attrs = get_cfg_attributes(&meth.attrs);
                             proto_impls.push(quote!(#(#attrs)* #slot_def));
                             associated_methods.push(quote!(#(#attrs)* #associated_method));
+                            if let Some(extra_slot_def) = extra_slot_def {
+                                proto_impls.push(quote!(#(#attrs)* #extra_slot_def));
+                            }
+                            if let Some(extra_associated_method) = extra_associated_method {
+                                associated_methods
+                                    .push(quote!(#(#attrs)* #extra_associated_method));
+                            }
                         }
                         GeneratedPyMethod::Tokens(tokens) => {
                             extra_fragments.push(tokens);
