@@ -56,7 +56,7 @@ impl H2WebSocketTransport {
         len: usize,
     ) -> Result<Option<ResponseBytePermit>, H2CornError> {
         self.connection
-            .response_byte_budget()
+            .response_byte_budget_ref()
             .acquire(len)
             .await
             .map_err(|_| H2CornError::from(H2Error::StreamChannelClosed))
@@ -185,7 +185,7 @@ impl AcceptedWebSocketTransport for H2WebSocketTransport {
                 Ok(TransportRead::Progress)
             },
             Some(StreamInput::BufferedData { body, credit }) => {
-                codec.push_segment(body.freeze());
+                codec.push_mutable_segment(body);
                 if let Some(credit) = credit {
                     self.pending_input_credits.push(credit);
                 }

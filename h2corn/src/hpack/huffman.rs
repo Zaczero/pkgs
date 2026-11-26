@@ -136,6 +136,8 @@ pub(crate) fn encode(src: &[u8], dst: &mut BytesMut) {
 
 pub(crate) fn encode_with_len(src: &[u8], encoded_len: usize, dst: &mut BytesMut) {
     dst.reserve(encoded_len);
+    let mut spare = dst.spare_capacity_mut().iter_mut();
+    let spare_len = spare.len();
 
     let mut bits: u64 = 0;
     let mut bits_left = 40_usize;
@@ -150,7 +152,10 @@ pub(crate) fn encode_with_len(src: &[u8], encoded_len: usize, dst: &mut BytesMut
         bits |= code << bits_left;
 
         while bits_left <= 32 {
-            dst.extend_from_slice(&[(bits >> 32) as u8]);
+            spare
+                .next()
+                .expect("reserved Huffman output bound")
+                .write((bits >> 32) as u8);
             bits <<= 8;
             bits_left = bits_left
                 .checked_add(8)
@@ -162,7 +167,19 @@ pub(crate) fn encode_with_len(src: &[u8], encoded_len: usize, dst: &mut BytesMut
         bits |= (1_u64 << bits_left)
             .checked_sub(1)
             .expect("nonempty Huffman padding mask");
-        dst.extend_from_slice(&[(bits >> 32) as u8]);
+        spare
+            .next()
+            .expect("reserved Huffman output bound")
+            .write((bits >> 32) as u8);
+    }
+
+    let written = spare_len
+        .checked_sub(spare.len())
+        .expect("spare cursor only advances");
+    debug_assert_eq!(written, encoded_len);
+    // SAFETY: `written` bytes were written into `dst`'s reserved spare capacity.
+    unsafe {
+        dst.advance_mut(written);
     }
 }
 

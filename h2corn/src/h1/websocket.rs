@@ -21,10 +21,12 @@ use crate::websocket::session::{
 use crate::websocket::{WEBSOCKET_KEY_LEN, WebSocketCodec, WebSocketKey, websocket_accept};
 
 const INITIAL_FRAME_BUF_CAPACITY: usize = 256;
-/// Replacement capacity for the WebSocket read buffer. The buffer is handed to
-/// the codec whole on every read so the payload can be unmasked in place, so a
-/// fresh one is allocated each time rather than carved from a shared tail.
+/// Target capacity of the rolling WebSocket read slab.
 const READ_BUF_CAPACITY: usize = 4096;
+/// Refill threshold before reading into the rolling slab. Leaving headroom
+/// allows multiple frames to carve disjoint mutable slices from one slab and
+/// rewinds back to offset 0 without allocating once earlier frames drop.
+const READ_BUF_MIN_SPARE: usize = 1024;
 const HANDSHAKE_BUF_CAPACITY: usize = 512;
 
 type HandshakeBuf = SmallVec<[u8; HANDSHAKE_BUF_CAPACITY]>;
@@ -98,7 +100,7 @@ where
 {
     fn websocket_codec(&mut self, max_message_size: Option<NonZeroUsize>) -> WebSocketCodec {
         let mut codec = WebSocketCodec::with_options(max_message_size);
-        codec.push_segment(mem::take(&mut self.buffer).freeze());
+        codec.push_mutable_segment(mem::take(&mut self.buffer));
         codec
     }
 
@@ -131,6 +133,9 @@ where
         &mut self,
         codec: &mut WebSocketCodec,
     ) -> Result<TransportRead, H2CornError> {
+        if self.buffer.capacity() < READ_BUF_MIN_SPARE {
+            self.buffer.reserve(READ_BUF_CAPACITY);
+        }
         let read = self.reader.read_buf(&mut self.buffer).await?;
         if read == 0 {
             return Ok(TransportRead::PeerGone);
@@ -156,16 +161,13 @@ where
     }
 }
 
-/// Hand the accumulated read buffer to the codec, retaining no handle to it.
+/// Hand the accumulated read bytes to the codec as a disjoint mutable segment.
 ///
-/// The codec unmasks a payload in place only when it solely owns the segment.
-/// `BytesMut::split()` reads like a handover but promotes the allocation to
-/// shared and leaves the caller holding the second handle, which silently
-/// disables that for the whole session and costs an allocation plus a full
-/// payload copy per message. Replacing the buffer outright is what keeps the
-/// guarantee, so the ownership transfer lives here rather than inline.
+/// Keeping the segment as `BytesMut` via `split()` lets the codec unmask both
+/// single frames and coalesced multi-frame reads in place without copying,
+/// while retaining the remaining slab capacity for subsequent reads.
 fn hand_read_buffer_to_codec(buffer: &mut BytesMut, codec: &mut WebSocketCodec) {
-    codec.push_segment(mem::replace(buffer, BytesMut::with_capacity(READ_BUF_CAPACITY)).freeze());
+    codec.push_mutable_segment(buffer.split());
 }
 
 pub(super) async fn handle_request<R, W>(
@@ -310,26 +312,21 @@ mod tests {
         }
     }
 
-    /// The read loop must hand the codec a buffer it keeps no handle to.
-    ///
-    /// `BytesMut::split()` looks like a handover but promotes the allocation to
-    /// shared and leaves the session holding the second handle for the rest of
-    /// the connection, so `is_unique()` was permanently false and the codec's
-    /// in-place unmask never fired. The test that guarded that optimisation
-    /// built its own vector-backed `Bytes`, which is unique whatever the
-    /// transport does, so it passed throughout. Reintroducing `split()` here
-    /// turns this red: splitting a vector-backed buffer promotes it too.
+    /// The read loop hands the codec a mutable segment that unmasks in place
+    /// while preserving the rolling slab's remaining capacity for later reads.
     #[test]
-    fn the_read_loop_hands_the_codec_a_solely_owned_buffer() {
-        let mut buffer = bytes::BytesMut::from(&[0x82, 0x81, 1, 2, 3, 4, 5][..]);
+    fn the_read_loop_hands_the_codec_an_in_place_unmaskable_buffer() {
+        let mut buffer = bytes::BytesMut::with_capacity(super::READ_BUF_CAPACITY);
+        buffer.extend_from_slice(&[0x82, 0x81, 1, 2, 3, 4, 5]);
         let mut codec = crate::websocket::WebSocketCodec::default();
 
         super::hand_read_buffer_to_codec(&mut buffer, &mut codec);
 
+        assert!(buffer.capacity() >= super::READ_BUF_MIN_SPARE);
         assert_eq!(
-            codec.front_segment_is_unique(),
+            codec.front_segment_unmasks_in_place(),
             Some(true),
-            "the session still holds a handle to the buffer it handed over"
+            "handed segment must remain unmaskable in place"
         );
     }
 

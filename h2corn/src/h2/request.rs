@@ -161,7 +161,7 @@ struct RequestHeadBuilder {
     method: Option<Method>,
     scheme: Option<BytesStr>,
     authority: Option<BytesStr>,
-    path: Option<BytesStr>,
+    path: Option<Bytes>,
     protocol: Option<Protocol>,
     regular_headers: Vec<(RequestHeaderName, RequestHeaderValue)>,
     section: HeaderSection,
@@ -272,9 +272,8 @@ impl RequestHeadBuilder {
                         H2Error::InvalidRequestScheme,
                     ));
                 }
-                let value = BytesStr::try_from(value).map_err(|_| {
-                    RequestHeadError::stream_protocol(H2Error::InvalidRequestScheme)
-                })?;
+                // SAFETY: `request_scheme_is_valid` restricts schemes to ASCII.
+                let value = unsafe { BytesStr::from_validated_ascii(value) };
                 push_request_pseudo(&mut self.scheme, self.section, value)
                     .map_err(RequestHeadError::stream_protocol)
             },
@@ -284,27 +283,21 @@ impl RequestHeadBuilder {
                         H2Error::InvalidRequestAuthority,
                     ));
                 }
-                let value = BytesStr::try_from(value).map_err(|_| {
-                    RequestHeadError::stream_protocol(H2Error::InvalidRequestAuthority)
-                })?;
+                // SAFETY: `request_authority_is_valid` restricts authorities to ASCII.
+                let value = unsafe { BytesStr::from_validated_ascii(value) };
                 push_request_pseudo(&mut self.authority, self.section, value)
                     .map_err(RequestHeadError::stream_protocol)
             },
-            b"path" => {
-                let value = BytesStr::try_from(value)
-                    .map_err(|_| RequestHeadError::stream_protocol(H2Error::InvalidRequestPath))?;
-                push_request_pseudo(&mut self.path, self.section, value)
-                    .map_err(RequestHeadError::stream_protocol)
-            },
+            b"path" => push_request_pseudo(&mut self.path, self.section, value)
+                .map_err(RequestHeadError::stream_protocol),
             b"protocol" => {
                 if !protocol_token_is_valid(value.as_ref()) {
                     return Err(RequestHeadError::stream_protocol(
                         H2Error::InvalidRequestPseudoField,
                     ));
                 }
-                let value = Protocol::try_from(value).map_err(|_| {
-                    RequestHeadError::stream_protocol(H2Error::InvalidRequestPseudoField)
-                })?;
+                // SAFETY: `protocol_token_is_valid` restricts tokens to ASCII.
+                let value = unsafe { Protocol::from_validated_ascii(value) };
                 push_request_pseudo(&mut self.protocol, self.section, value)
                     .map_err(RequestHeadError::stream_protocol)
             },
@@ -439,12 +432,12 @@ impl RequestHeadBuilder {
                 let scheme = self.scheme.take().ok_or(H2Error::MissingRequestScheme)?;
                 let path = self.path.take().ok_or(H2Error::MissingRequestPath)?;
                 let scheme = self.resolve_scheme(scheme);
-                if !request_scheme_is_valid(scheme.as_ref()) {
-                    return Err(H2Error::InvalidRequestScheme);
-                }
+                debug_assert!(request_scheme_is_valid(scheme.as_ref()));
                 if !request_path_is_valid(&method, path.as_ref()) {
                     return Err(H2Error::InvalidRequestPath);
                 }
+                // SAFETY: `request_path_is_valid` restricts request paths to ASCII.
+                let path = unsafe { BytesStr::from_validated_ascii(path) };
                 RequestTarget::normal(scheme, path)
             },
             (false, Some(_)) => return Err(H2Error::ProtocolOnNonConnect),
@@ -469,15 +462,13 @@ impl RequestHeadBuilder {
                     .authority
                     .take()
                     .ok_or(H2Error::MissingConnectAuthority)?;
-                if !request_scheme_is_valid(scheme.as_ref()) {
-                    return Err(H2Error::InvalidRequestScheme);
-                }
-                if !request_authority_is_valid(authority.as_ref()) {
-                    return Err(H2Error::InvalidRequestAuthority);
-                }
+                debug_assert!(request_scheme_is_valid(scheme.as_ref()));
+                debug_assert!(request_authority_is_valid(authority.as_ref()));
                 if !request_path_is_valid(&method, path.as_ref()) {
                     return Err(H2Error::InvalidRequestPath);
                 }
+                // SAFETY: `request_path_is_valid` restricts request paths to ASCII.
+                let path = unsafe { BytesStr::from_validated_ascii(path) };
                 RequestTarget::extended_connect(
                     RequestAuthority::new(authority),
                     protocol,

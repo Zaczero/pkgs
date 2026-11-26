@@ -131,10 +131,12 @@ impl ResponseBytePermit {
         match &mut self.credit {
             RetainedCredit::WrittenBytes { remaining } => {
                 let released = u32::try_from(len).unwrap_or(u32::MAX).min(*remaining);
-                *remaining = remaining
-                    .checked_sub(released)
-                    .expect("released credit was bounded by retained charge");
-                self.permits.add_permits(released as usize);
+                if released != 0 {
+                    *remaining = remaining
+                        .checked_sub(released)
+                        .expect("released credit was bounded by retained charge");
+                    self.permits.add_permits(released as usize);
+                }
             },
             RetainedCredit::WholeBody { .. } => {},
         }
@@ -147,7 +149,9 @@ impl Drop for ResponseBytePermit {
             RetainedCredit::WrittenBytes { remaining } => remaining,
             RetainedCredit::WholeBody { charge } => charge,
         };
-        self.permits.add_permits(credit as usize);
+        if credit != 0 {
+            self.permits.add_permits(credit as usize);
+        }
     }
 }
 

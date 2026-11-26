@@ -798,13 +798,15 @@ impl RequestHeaders {
     }
 }
 
-impl H1RequestHeaders {
-    pub(crate) fn new(head: Bytes) -> Self {
-        Self {
-            head,
-            auxiliary: Vec::new(),
-            fields: SmallVec::new(),
-        }
+#[derive(Debug, Default)]
+pub(crate) struct H1RequestHeadersBuilder {
+    auxiliary: Vec<u8>,
+    fields: SmallVec<[H1RequestHeader; H1_HEADER_INLINE_CAPACITY]>,
+}
+
+impl H1RequestHeadersBuilder {
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -813,49 +815,101 @@ impl H1RequestHeaders {
 
     pub(crate) fn push(
         &mut self,
+        head: &[u8],
         name: &[u8],
         value: &[u8],
     ) -> Result<Option<KnownRequestHeaderName>, ()> {
-        if !header_value_is_valid(value) {
-            return Err(());
+        push_h1_request_header(head, &mut self.auxiliary, &mut self.fields, name, value)
+    }
+
+    pub(crate) fn finish(self, head: Bytes) -> H1RequestHeaders {
+        H1RequestHeaders {
+            head,
+            auxiliary: self.auxiliary,
+            fields: self.fields,
         }
-        // Generated names are grammar-proven at compile time, so an exact
-        // match needs neither the generic token scan nor normalisation.
-        let known_name = KnownRequestHeaderName::from_bytes(name);
-        let needs_lowercase = if known_name.is_some() {
-            false
+    }
+}
+
+fn push_h1_request_header(
+    head: &[u8],
+    auxiliary: &mut Vec<u8>,
+    fields: &mut SmallVec<[H1RequestHeader; H1_HEADER_INLINE_CAPACITY]>,
+    name: &[u8],
+    value: &[u8],
+) -> Result<Option<KnownRequestHeaderName>, ()> {
+    if !header_value_is_valid(value) {
+        return Err(());
+    }
+    // Generated names are grammar-proven at compile time, so an exact
+    // match needs neither the generic token scan nor normalisation.
+    let known_name = KnownRequestHeaderName::from_bytes(name);
+    let needs_lowercase = if known_name.is_some() {
+        false
+    } else {
+        request_header_name_needs_lowercase(name).ok_or(())?
+    };
+    let known_name = known_name.or_else(|| {
+        if needs_lowercase {
+            KnownRequestHeaderName::from_bytes_ignore_ascii_case(name)
         } else {
-            request_header_name_needs_lowercase(name).ok_or(())?
-        };
-        let known_name = known_name.or_else(|| {
-            if needs_lowercase {
-                KnownRequestHeaderName::from_bytes_ignore_ascii_case(name)
-            } else {
-                None
-            }
-        });
-        let (name_start, name_end, name_auxiliary) = if known_name.is_some() {
-            (0, 0, false)
-        } else if needs_lowercase {
-            let start = u32::try_from(self.auxiliary.len()).map_err(|_| ())?;
-            self.auxiliary
-                .extend(name.iter().map(u8::to_ascii_lowercase));
-            let end = u32::try_from(self.auxiliary.len()).map_err(|_| ())?;
-            (start, end, true)
-        } else {
-            let (start, end) = slice_range(&self.head, name).ok_or(())?;
-            (start, end, false)
-        };
-        let (value_start, value_end) = slice_range(&self.head, value).ok_or(())?;
-        self.fields.push(H1RequestHeader {
-            name_start,
-            name_end,
-            value_start,
-            value_end,
-            known_name,
-            name_auxiliary,
-        });
-        Ok(known_name)
+            None
+        }
+    });
+    let (name_start, name_end, name_auxiliary) = if known_name.is_some() {
+        (0, 0, false)
+    } else if needs_lowercase {
+        let start = u32::try_from(auxiliary.len()).map_err(|_| ())?;
+        auxiliary.extend(name.iter().map(u8::to_ascii_lowercase));
+        let end = u32::try_from(auxiliary.len()).map_err(|_| ())?;
+        (start, end, true)
+    } else {
+        let (start, end) = slice_range(head, name).ok_or(())?;
+        (start, end, false)
+    };
+    let (value_start, value_end) = slice_range(head, value).ok_or(())?;
+    fields.push(H1RequestHeader {
+        name_start,
+        name_end,
+        value_start,
+        value_end,
+        known_name,
+        name_auxiliary,
+    });
+    Ok(known_name)
+}
+
+impl H1RequestHeaders {
+    #[cfg(test)]
+    pub(crate) fn new(head: Bytes) -> Self {
+        Self {
+            head,
+            auxiliary: Vec::new(),
+            fields: SmallVec::new(),
+        }
+    }
+
+    pub(crate) const fn head(&self) -> &Bytes {
+        &self.head
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+    ) -> Result<Option<KnownRequestHeaderName>, ()> {
+        push_h1_request_header(
+            self.head.as_ref(),
+            &mut self.auxiliary,
+            &mut self.fields,
+            name,
+            value,
+        )
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<RequestHeaderRef<'_>> {
@@ -1145,6 +1199,14 @@ impl RequestHead {
 pub(crate) struct Protocol(BytesStr);
 
 impl Protocol {
+    /// # Safety
+    ///
+    /// `bytes` must contain only ASCII bytes.
+    pub(crate) unsafe fn from_validated_ascii(bytes: Bytes) -> Self {
+        // SAFETY: caller guarantees `bytes` contains only ASCII bytes.
+        Self(unsafe { BytesStr::from_validated_ascii(bytes) })
+    }
+
     /// Returns a str representation of the header.
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
@@ -1177,7 +1239,7 @@ impl AsRef<str> for Protocol {
     }
 }
 
-fn slice_range(owner: &Bytes, slice: &[u8]) -> Option<(u32, u32)> {
+fn slice_range(owner: &[u8], slice: &[u8]) -> Option<(u32, u32)> {
     let owner_start = owner.as_ptr().addr();
     let slice_start = slice.as_ptr().addr();
     let start = slice_start.checked_sub(owner_start)?;

@@ -117,7 +117,7 @@ fn encode_status_header(encoder: &Encoder, out: &mut BytesMut, status: HttpStatu
 
 fn encode_header_fields(encoder: &mut Encoder, out: &mut BytesMut, headers: &[ResponseField]) {
     for (name, value) in headers {
-        encoder.encode_field_bytes(name.as_bytes(), value.as_bytes(), out);
+        encoder.encode_response_field(name, value.as_bytes(), out);
     }
 }
 

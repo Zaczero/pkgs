@@ -19,9 +19,10 @@ use crate::config::ServerConfig;
 use crate::error::H2CornError;
 use crate::h2::deadline::DeadlineQueue;
 use crate::h2::writer::header_encode::HeaderEncodeState;
-use crate::h2::writer::ingress::{QueuedStreamCommands, WriterIngress};
+use crate::h2::writer::ingress::{DrainedIngressWrites, WriterIngress};
 use crate::h2::writer::stream_state::{
-    BodyItem, ReadyStreamQueue, StreamBodyState, StreamWriteState, StreamWriteStates, writer_stream,
+    BodyItem, PendingBody, ReadyStreamQueue, StreamBodyState, StreamWriteState, StreamWriteStates,
+    writer_stream,
 };
 use crate::h2::writer::wire::{
     ActiveOutput, BYTE_QUANTUM, DataCursor, DataFrame, FRAME_QUANTUM, HeaderCursor, poll_control,
@@ -55,7 +56,7 @@ pub(crate) struct WriterState<W> {
     streams: StreamWriteStates,
     ready_streams: ReadyStreamQueue,
     file_read_wake: Option<Arc<FileReadWake>>,
-    drained_app_writes: Vec<(StreamId, QueuedStreamCommands)>,
+    drained_app_writes: DrainedIngressWrites,
     commands: VecDeque<WriterCommand>,
     active: Option<ActiveOutput>,
     frame_buf: BytesMut,
@@ -123,6 +124,9 @@ impl H2WriterHandle {
     }
     pub(crate) fn response_byte_budget(&self) -> ResponseByteBudget {
         self.response_budget.clone()
+    }
+    pub(crate) const fn response_byte_budget_ref(&self) -> &ResponseByteBudget {
+        &self.response_budget
     }
     pub(crate) fn config(&self) -> &ServerConfig {
         &self.config
@@ -206,14 +210,16 @@ impl H2WriterHandle {
 
 impl<W: WriteTarget> WriterState<W> {
     fn new(writer: W, config: Arc<ServerConfig>) -> Self {
+        let ingress = WriterIngress::new();
+        let drained_app_writes = DrainedIngressWrites::new(Arc::clone(&ingress));
         Self {
-            ingress: WriterIngress::new(),
+            ingress,
             writer: BufWriter::with_capacity(H2_WRITER_BUFFER_CAPACITY, writer),
             config,
             streams: StreamWriteStates::new(),
             ready_streams: ReadyStreamQueue::new(),
             file_read_wake: None,
-            drained_app_writes: Vec::new(),
+            drained_app_writes,
             commands: VecDeque::new(),
             active: None,
             frame_buf: BytesMut::with_capacity(FRAME_BUFFER_CAPACITY),
@@ -497,7 +503,7 @@ impl<W: WriteTarget> WriterState<W> {
     }
 
     fn retire_response(&mut self, stream_id: StreamId, kind: ResponseClose) {
-        self.drained_app_writes.retain(|(id, _)| *id != stream_id);
+        self.drained_app_writes.remove_stream(stream_id);
         let owned = self.ingress.gate(stream_id).is_some()
             || self.streams.contains_key(stream_id)
             || self.unflushed_closes.contains(&stream_id);
@@ -520,7 +526,7 @@ impl<W: WriteTarget> WriterState<W> {
         if self.active.is_some() || self.flushing || !self.commands.is_empty() {
             return Ok(false);
         }
-        let mut drained = mem::take(&mut self.drained_app_writes);
+        let mut drained = self.drained_app_writes.take_entries();
         if drained.is_empty() {
             self.ingress.drain_into(&mut drained);
             drained.reverse();
@@ -554,33 +560,50 @@ impl<W: WriteTarget> WriterState<W> {
                         .response_stream_id()
                         .is_none_or(|id| self.streams.contains_key(id))
                     {
-                        self.apply_command(command)?;
+                        if let Err(err) = self.apply_command(command) {
+                            if batch.commands.is_empty()
+                                && let Some(done) =
+                                    drained.last_mut().and_then(|entry| entry.1.pop_front())
+                            {
+                                self.ingress.release_permits(done.permit_count as usize);
+                            }
+                            if drained.last().is_some_and(|entry| entry.1.is_empty()) {
+                                drained.pop();
+                            }
+                            self.drained_app_writes.set_entries(drained);
+                            return Err(err);
+                        }
                         progressed = true;
                     }
                     if self.active.is_some() || self.flushing {
-                        if batch.commands.is_empty() {
-                            drained
+                        if batch.commands.is_empty()
+                            && let Some(done) = drained
                                 .last_mut()
                                 .expect("drained stream exists")
                                 .1
-                                .pop_front();
+                                .pop_front()
+                        {
+                            self.ingress.release_permits(done.permit_count as usize);
                         }
                         if drained.last().is_some_and(|entry| entry.1.is_empty()) {
                             drained.pop();
                         }
-                        self.drained_app_writes = drained;
+                        self.drained_app_writes.set_entries(drained);
                         return Ok(progressed);
                     }
                 }
-                drained
+                if let Some(done) = drained
                     .last_mut()
                     .expect("drained stream exists")
                     .1
-                    .pop_front();
+                    .pop_front()
+                {
+                    self.ingress.release_permits(done.permit_count as usize);
+                }
             }
             drained.pop();
         }
-        self.drained_app_writes = drained;
+        self.drained_app_writes.set_entries(drained);
         Ok(progressed)
     }
 
@@ -667,14 +690,14 @@ impl<W: WriteTarget> WriterState<W> {
             } else {
                 false
             };
-            let mut cursor = DataCursor::new(stream_id, queue, sendfile);
+            let mut cursor = DataCursor::new(stream_id, PendingBody::new(), sendfile);
             let maximum = self
                 .peer_max_frame_size
                 .min_usize(H2_OUTBOUND_DATA_FRAME_SIZE_TARGET);
             let mut budget = usize::try_from(limit.max(0))
                 .expect("nonnegative send window")
                 .min(BYTE_QUANTUM.max(maximum.as_usize()));
-            'sources: for (source, item) in cursor.body.iter().enumerate() {
+            'sources: for (source, item) in queue.iter().enumerate() {
                 let (remaining, end_stream) = match item {
                     BodyItem::Chunk(chunk) => (chunk.remaining_len(), chunk.end_stream),
                     BodyItem::File(file) if source == 0 => (
@@ -700,9 +723,7 @@ impl<W: WriteTarget> WriterState<W> {
                         .checked_add(len.as_usize())
                         .expect("prepared DATA fragment fits source");
                     let terminal = end_stream && end == remaining;
-                    cursor
-                        .frames
-                        .push(DataFrame::new(stream_id, source, offset, len, terminal));
+                    cursor.push_frame(DataFrame::new(stream_id, source, offset, len, terminal));
                     cursor.end_stream = terminal;
                     budget = budget
                         .checked_sub(len.as_usize())
@@ -719,7 +740,7 @@ impl<W: WriteTarget> WriterState<W> {
                     break;
                 }
             }
-            self.active = Some(ActiveOutput::Data(cursor));
+            self.active = Some(ActiveOutput::Data(cursor.with_body(queue)));
             self.output_started.get_or_insert_with(Instant::now);
             return Ok(BodyPreparation::Ready);
         }

@@ -71,6 +71,7 @@ pub(super) struct DataCursor {
     pub(super) stream_id: StreamId,
     pub(super) body: PendingBody,
     pub(super) frames: SmallVec<[DataFrame; 9]>,
+    wire_len: usize,
     written: usize,
     pub(super) end_stream: bool,
     pub(super) retired: bool,
@@ -88,6 +89,7 @@ impl DataCursor {
             stream_id,
             body,
             frames: SmallVec::new(),
+            wire_len: 0,
             written: 0,
             end_stream: false,
             retired: false,
@@ -101,8 +103,21 @@ impl DataCursor {
         }
     }
 
-    fn wire_len(&self) -> usize {
-        self.frame_ranges().last().map_or(0, |(_, range)| range.end)
+    pub(super) fn with_body(mut self, body: PendingBody) -> Self {
+        self.body = body;
+        self
+    }
+
+    pub(super) fn push_frame(&mut self, frame: DataFrame) {
+        self.wire_len = self
+            .wire_len
+            .checked_add(frame.wire_len())
+            .expect("prepared frame batch fits usize");
+        self.frames.push(frame);
+    }
+
+    const fn wire_len(&self) -> usize {
+        self.wire_len
     }
 
     /// Each retained frame paired with its extent in this ordered transport batch.
@@ -132,6 +147,7 @@ impl DataCursor {
         let Some((current, source, frame_start)) = active else {
             self.frames.clear();
             self.body = PendingBody::new();
+            self.wire_len = 0;
             self.written = 0;
             return;
         };
@@ -148,10 +164,9 @@ impl DataCursor {
         self.body.push_back(retained);
         self.frames.drain(..current);
         self.frames.truncate(1);
-        self.frames
-            .first_mut()
-            .expect("active frame retained")
-            .source = 0;
+        let retained_frame = self.frames.first_mut().expect("active frame retained");
+        retained_frame.source = 0;
+        self.wire_len = retained_frame.wire_len();
         self.written = self
             .written
             .checked_sub(frame_start)
@@ -182,6 +197,7 @@ impl DataCursor {
                 return true;
             }
             self.frames.truncate(index);
+            self.wire_len = self.frame_ranges().last().map_or(0, |(_, range)| range.end);
             self.end_stream = self
                 .frames
                 .last()
@@ -195,16 +211,25 @@ impl DataCursor {
             .written
             .checked_add(bytes)
             .expect("transport progress fits prepared batch");
-        let mut flow_bytes = 0_usize;
-        for (frame, range) in self.frame_ranges() {
-            // A prepared frame has not spent peer credit. Commit its full
-            // payload once its first byte enters the ordered transport.
-            if self.written <= range.start && after > range.start {
-                flow_bytes = flow_bytes
-                    .checked_add(frame.len.as_usize())
-                    .expect("flow bytes fit prepared batch");
+        let flow_bytes = if let [frame] = self.frames.as_slice() {
+            if self.written == 0 && after > 0 {
+                frame.len.as_usize()
+            } else {
+                0
             }
-        }
+        } else {
+            let mut flow_bytes = 0_usize;
+            for (frame, range) in self.frame_ranges() {
+                // A prepared frame has not spent peer credit. Commit its full
+                // payload once its first byte enters the ordered transport.
+                if self.written <= range.start && after > range.start {
+                    flow_bytes = flow_bytes
+                        .checked_add(frame.len.as_usize())
+                        .expect("flow bytes fit prepared batch");
+                }
+            }
+            flow_bytes
+        };
         self.written = after;
         WriteProgress {
             bytes,

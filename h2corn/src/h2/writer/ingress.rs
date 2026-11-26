@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, Semaphore};
 
 use crate::error::{ErrorExt as _, H2CornError, H2Error};
 use crate::h2::writer::{WRITER_CHANNEL_CAPACITY, WriterCommandBatch};
@@ -58,15 +58,19 @@ impl ApplicationFailure for StreamGate {
         self.closed.notify_waiters();
         if let Some(ingress) = self.ingress.upgrade() {
             let mut queue = ingress.queue.lock();
+            let mut released = 0_usize;
             let mut discarded = None;
             if let WriterIngressQueue::Open(queue) = &mut *queue
                 && let Some(stream) = queue.streams.get_mut(&self.stream_id)
             {
-                discarded = Some(std::mem::take(&mut stream.commands));
+                let taken = std::mem::take(&mut stream.commands);
+                released = WriterIngress::queued_permits(&taken);
+                discarded = Some(taken);
                 queue.aborts.push_back(self.stream_id);
                 ingress.aborted.store(true, Ordering::Release);
             }
             drop(queue);
+            ingress.release_permits(released);
             drop(discarded);
             ingress.notify.notify_one();
         }
@@ -76,11 +80,66 @@ impl ApplicationFailure for StreamGate {
 #[derive(Debug)]
 pub(super) struct QueuedCommandBatch {
     pub(super) commands: WriterCommandBatch,
-    _permit: OwnedSemaphorePermit,
+    pub(super) permit_count: u32,
 }
 
 pub(super) type QueuedStreamCommands = InlineFifo<QueuedCommandBatch, 1>;
-pub(super) type DrainedIngressWrites = Vec<(StreamId, QueuedStreamCommands)>;
+pub(super) type DrainedEntries = Vec<(StreamId, QueuedStreamCommands)>;
+
+/// Drained app-write batches paired with their owning `WriterIngress` so any
+/// dropped entries (on teardown, stream retirement, or error) automatically
+/// return their semaphore permits.
+pub(super) struct DrainedIngressWrites {
+    ingress: Arc<WriterIngress>,
+    entries: DrainedEntries,
+}
+
+impl DrainedIngressWrites {
+    pub(super) const fn new(ingress: Arc<WriterIngress>) -> Self {
+        Self {
+            ingress,
+            entries: Vec::new(),
+        }
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn take_entries(&mut self) -> DrainedEntries {
+        std::mem::take(&mut self.entries)
+    }
+
+    pub(super) fn set_entries(&mut self, entries: DrainedEntries) {
+        debug_assert!(self.entries.is_empty());
+        self.entries = entries;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.ingress.release_drained(&mut self.entries);
+    }
+
+    pub(super) fn remove_stream(&mut self, stream_id: StreamId) {
+        let mut released = 0_usize;
+        self.entries.retain(|(id, commands)| {
+            if *id == stream_id {
+                released = released
+                    .checked_add(WriterIngress::queued_permits(commands))
+                    .expect("released ingress permits fit usize");
+                false
+            } else {
+                true
+            }
+        });
+        self.ingress.release_permits(released);
+    }
+}
+
+impl Drop for DrainedIngressWrites {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 #[derive(Debug)]
 struct PendingAppWrites {
@@ -102,7 +161,7 @@ enum WriterIngressQueue {
 pub(super) struct WriterIngress {
     queue: Mutex<WriterIngressQueue>,
     pub(super) notify: Notify,
-    permits: Arc<Semaphore>,
+    permits: Semaphore,
     aborted: AtomicBool,
 }
 
@@ -127,7 +186,7 @@ impl OpenWriterIngressQueue {
         Ok(())
     }
 
-    fn drain_ready_into(&mut self, drained: &mut DrainedIngressWrites) {
+    fn drain_ready_into(&mut self, drained: &mut DrainedEntries) {
         drained.clear();
         drained.reserve(self.ready_streams.len());
 
@@ -142,7 +201,11 @@ impl OpenWriterIngressQueue {
         }
     }
 
-    fn restore_drained(&mut self, drained: impl Iterator<Item = (StreamId, QueuedStreamCommands)>) {
+    fn restore_drained(
+        &mut self,
+        drained: impl Iterator<Item = (StreamId, QueuedStreamCommands)>,
+    ) -> usize {
+        let mut released = 0_usize;
         for (stream_id, mut commands) in drained {
             if commands.is_empty() {
                 continue;
@@ -153,6 +216,9 @@ impl OpenWriterIngressQueue {
                 .get_mut(&stream_id)
                 .filter(|stream| stream.gate.is_open())
             else {
+                released = released
+                    .checked_add(WriterIngress::queued_permits(&commands))
+                    .expect("released ingress permits fit usize");
                 continue;
             };
             let newly_enqueued = stream.commands.is_empty();
@@ -164,6 +230,7 @@ impl OpenWriterIngressQueue {
                 self.ready_streams.push_back(stream_id);
             }
         }
+        released
     }
 
     #[cfg(test)]
@@ -171,10 +238,12 @@ impl OpenWriterIngressQueue {
         !self.ready_streams.is_empty()
     }
 
-    fn drop_stream(&mut self, stream_id: StreamId) {
+    fn drop_stream(&mut self, stream_id: StreamId) -> usize {
         if let Some(stream) = self.streams.remove(&stream_id) {
             stream.gate.close();
+            return WriterIngress::queued_permits(&stream.commands);
         }
+        0
     }
 }
 
@@ -187,17 +256,22 @@ impl WriterIngressQueue {
         }
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> usize {
+        let mut released = 0_usize;
         if let Self::Open(queue) = self {
             #[expect(
                 clippy::iter_over_hash_type,
                 reason = "every live response gate closes independently"
             )]
             for stream in queue.streams.values() {
+                released = released
+                    .checked_add(WriterIngress::queued_permits(&stream.commands))
+                    .expect("released ingress permits fit usize");
                 stream.gate.close();
             }
         }
         *self = Self::Closed;
+        released
     }
 }
 
@@ -210,28 +284,49 @@ impl WriterIngress {
                 aborts: VecDeque::new(),
             })),
             notify: Notify::new(),
-            permits: Arc::new(Semaphore::new(WRITER_CHANNEL_CAPACITY)),
+            permits: Semaphore::new(WRITER_CHANNEL_CAPACITY),
             aborted: AtomicBool::new(false),
         })
     }
 
+    pub(super) fn queued_permits(commands: &QueuedStreamCommands) -> usize {
+        commands
+            .iter()
+            .map(|batch| batch.permit_count as usize)
+            .sum()
+    }
+
+    pub(super) fn release_permits(&self, count: usize) {
+        if count != 0 {
+            self.permits.add_permits(count);
+        }
+    }
+
+    pub(super) fn release_drained(&self, drained: &mut DrainedEntries) {
+        let released = drained
+            .drain(..)
+            .map(|(_, commands)| Self::queued_permits(&commands))
+            .sum();
+        self.release_permits(released);
+    }
+
     pub(super) fn register(self: &Arc<Self>, stream_id: StreamId) {
-        let mut queue = self.queue.lock();
-        let WriterIngressQueue::Open(queue) = &mut *queue else {
-            return;
-        };
-        queue
-            .streams
-            .entry(stream_id)
-            .or_insert_with(|| PendingAppWrites {
-                commands: QueuedStreamCommands::new(),
-                gate: Arc::new(StreamGate {
-                    stream_id,
-                    state: AtomicU8::new(OPEN),
-                    closed: Notify::new(),
-                    ingress: Arc::downgrade(self),
-                }),
-            });
+        let mut guard = self.queue.lock();
+        if let WriterIngressQueue::Open(queue) = &mut *guard {
+            queue
+                .streams
+                .entry(stream_id)
+                .or_insert_with(|| PendingAppWrites {
+                    commands: QueuedStreamCommands::new(),
+                    gate: Arc::new(StreamGate {
+                        stream_id,
+                        state: AtomicU8::new(OPEN),
+                        closed: Notify::new(),
+                        ingress: Arc::downgrade(self),
+                    }),
+                });
+        }
+        drop(guard);
     }
 
     pub(super) fn gate(&self, stream_id: StreamId) -> Option<Arc<StreamGate>> {
@@ -256,7 +351,12 @@ impl WriterIngress {
         {
             return false;
         }
-        queue.streams.remove(&stream_id);
+        let released = queue
+            .streams
+            .remove(&stream_id)
+            .map_or(0, |stream| Self::queued_permits(&stream.commands));
+        drop(guard);
+        self.release_permits(released);
         true
     }
 
@@ -286,6 +386,10 @@ impl WriterIngress {
         self.enqueue_batch(stream_id, &mut commands).await
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "permit must stay live until queue admission succeeds so failed sends release it"
+    )]
     pub(super) async fn enqueue_batch(
         &self,
         stream_id: StreamId,
@@ -296,7 +400,7 @@ impl WriterIngress {
         }
 
         let count = u32::try_from(commands.len()).expect("writer command batch length fits in u32");
-        let permit = if let Ok(permit) = Arc::clone(&self.permits).try_acquire_many_owned(count) {
+        let permit = if let Ok(permit) = self.permits.try_acquire_many(count) {
             permit
         } else {
             let gate = self.gate(stream_id).ok_or(H2Error::StreamChannelClosed)?;
@@ -307,25 +411,33 @@ impl WriterIngress {
                 return H2Error::StreamChannelClosed.err();
             }
             tokio::select! {
-                permit = Arc::clone(&self.permits).acquire_many_owned(count) => permit.map_err(|_| H2Error::ConnectionWriterClosed)?,
+                permit = self.permits.acquire_many(count) => permit.map_err(|_| H2Error::ConnectionWriterClosed)?,
                 () = &mut closed => return H2Error::StreamChannelClosed.err(),
             }
         };
 
-        let mut guard = self.queue.lock();
-        let WriterIngressQueue::Open(queue) = &mut *guard else {
-            return H2Error::ConnectionWriterClosed.err();
+        let enqueued = {
+            let mut guard = self.queue.lock();
+            match &mut *guard {
+                WriterIngressQueue::Open(queue) => {
+                    queue.enqueue_batch(stream_id, QueuedCommandBatch {
+                        commands: std::mem::take(commands),
+                        permit_count: count,
+                    })
+                },
+                WriterIngressQueue::Closed => H2Error::ConnectionWriterClosed.err(),
+            }
         };
-        queue.enqueue_batch(stream_id, QueuedCommandBatch {
-            commands: std::mem::take(commands),
-            _permit: permit,
-        })?;
-        drop(guard);
+        if let Err(err) = enqueued {
+            drop(permit);
+            return Err(err);
+        }
+        permit.forget();
         self.notify.notify_one();
         Ok(())
     }
 
-    pub(super) fn drain_into(&self, drained: &mut DrainedIngressWrites) {
+    pub(super) fn drain_into(&self, drained: &mut DrainedEntries) {
         let mut queue = self.queue.lock();
         match &mut *queue {
             WriterIngressQueue::Open(queue) => queue.drain_ready_into(drained),
@@ -343,10 +455,14 @@ impl WriterIngress {
         }
 
         let mut queue = self.queue.lock();
-        if let WriterIngressQueue::Open(queue) = &mut *queue {
-            queue.restore_drained(drained);
-        }
+        let released = match &mut *queue {
+            WriterIngressQueue::Open(queue) => queue.restore_drained(drained),
+            WriterIngressQueue::Closed => drained
+                .map(|(_, commands)| Self::queued_permits(&commands))
+                .sum(),
+        };
         drop(queue);
+        self.release_permits(released);
     }
 
     #[cfg(test)]
@@ -356,16 +472,20 @@ impl WriterIngress {
 
     pub(super) fn drop_stream(&self, stream_id: StreamId) {
         let mut queue = self.queue.lock();
-        if let WriterIngressQueue::Open(queue) = &mut *queue {
-            queue.drop_stream(stream_id);
-        }
+        let released = if let WriterIngressQueue::Open(queue) = &mut *queue {
+            queue.drop_stream(stream_id)
+        } else {
+            0
+        };
         drop(queue);
+        self.release_permits(released);
     }
 
     pub(super) fn close(&self) {
         let mut queue = self.queue.lock();
-        queue.close();
+        let released = queue.close();
         drop(queue);
+        self.release_permits(released);
     }
 }
 

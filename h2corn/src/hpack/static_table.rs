@@ -46,6 +46,27 @@ pub(super) const STATIC_TABLE_LEN: usize = 61;
 pub(super) const DYNAMIC_INDEX_OFFSET: usize = STATIC_TABLE_LEN + 1;
 const EMPTY_VALUE: &[u8] = b"";
 
+pub(super) const CONTENT_LENGTH: StaticFieldEntry = StaticFieldEntry::new(28).skip_value_index();
+pub(super) const DATE: StaticFieldEntry = StaticFieldEntry::new(33);
+pub(super) const SERVER: StaticFieldEntry = StaticFieldEntry::new(54);
+
+const _: () = {
+    let Some(cl) = field_index_entry(b"content-length") else {
+        panic!("content-length must exist in static table");
+    };
+    assert!(
+        cl.index == CONTENT_LENGTH.index && cl.skip_value_index == CONTENT_LENGTH.skip_value_index
+    );
+    let Some(date) = field_index_entry(b"date") else {
+        panic!("date must exist in static table");
+    };
+    assert!(date.index == DATE.index && date.skip_value_index == DATE.skip_value_index);
+    let Some(server) = field_index_entry(b"server") else {
+        panic!("server must exist in static table");
+    };
+    assert!(server.index == SERVER.index && server.skip_value_index == SERVER.skip_value_index);
+};
+
 #[derive(Clone, Copy)]
 pub(super) struct StaticFieldEntry {
     pub index: usize,

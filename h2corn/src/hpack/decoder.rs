@@ -266,6 +266,7 @@ fn get_indexed_name(table: &DynamicBuffer, index: usize) -> Result<Bytes, Decode
 fn decode_int<const PREFIX_SIZE: u8, B: Buf>(buf: &mut B) -> Result<usize, DecoderError> {
     const VARINT_MASK: u8 = 0b0111_1111;
     const VARINT_FLAG: u8 = 0b1000_0000;
+    const SHIFTS: [u32; 4] = [0, 7, 14, 21];
 
     const {
         assert!(
@@ -273,20 +274,43 @@ fn decode_int<const PREFIX_SIZE: u8, B: Buf>(buf: &mut B) -> Result<usize, Decod
             "HPACK prefix width is one through eight bits"
         );
     };
-    if !buf.has_remaining() {
+
+    let chunk = buf.chunk();
+    let Some(&first) = chunk.first() else {
         return Err(DecoderError::NeedMore(NeedMore::IntegerUnderflow));
-    }
+    };
 
     let mask = u8::MAX
         >> u8::BITS
             .checked_sub(u32::from(PREFIX_SIZE))
             .expect("admitted prefix width");
-    let mut value = usize::from(buf.get_u8() & mask);
+    let mut value = usize::from(first & mask);
     if value < usize::from(mask) {
+        buf.advance(1);
         return Ok(value);
     }
 
-    for shift in [0, 7, 14, 21] {
+    // Fast path: the entire varint sits in the front contiguous chunk (always
+    // true for `Bytes`, which is the production header-block carrier).
+    let mut consumed = 1_usize;
+    let mut next_shift = 0_usize;
+    while let (Some(&shift), Some(&byte)) = (SHIFTS.get(next_shift), chunk.get(consumed)) {
+        consumed = consumed
+            .checked_add(1)
+            .expect("varint length fits chunk bounds");
+        let addition = usize::from(byte & VARINT_MASK) << shift;
+        value = value
+            .checked_add(addition)
+            .ok_or(DecoderError::IntegerOverflow)?;
+        if byte & VARINT_FLAG == 0 {
+            buf.advance(consumed);
+            return Ok(value);
+        }
+        next_shift = next_shift.checked_add(1).expect("shift index fits SHIFTS");
+    }
+
+    buf.advance(consumed);
+    for &shift in SHIFTS.get(next_shift..).unwrap_or(&[]) {
         if !buf.has_remaining() {
             return Err(DecoderError::NeedMore(NeedMore::IntegerUnderflow));
         }

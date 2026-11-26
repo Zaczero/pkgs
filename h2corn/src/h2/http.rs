@@ -72,7 +72,7 @@ impl HttpResponseTransport for H2HttpTransport<'_> {
         };
         let credit = self
             .connection
-            .response_byte_budget()
+            .response_byte_budget_ref()
             .acquire(charge)
             .await
             .map_err(|_| H2CornError::from(H2Error::StreamChannelClosed))?;
@@ -524,10 +524,6 @@ mod tests {
     use crate::http::types::{FinalResponseStatus, ResponseHeaders, status_code};
     use crate::runtime::test_fixtures;
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the transport only borrows the connection; its sender pair escapes the transport scope"
-    )]
     #[tokio::test]
     async fn producer_failure_reaches_queued_output_after_send_buffer_teardown() {
         let target = GatedWriter::new(usize::MAX, true);

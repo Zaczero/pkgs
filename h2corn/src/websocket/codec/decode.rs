@@ -54,16 +54,20 @@ impl WebSocketCodec {
         }
     }
 
-    /// Whether the oldest buffered segment is solely owned, which is what
-    /// lets the payload be unmasked in place instead of copied. Transports
-    /// must hand over a buffer they keep no handle to.
+    /// Whether the oldest buffered segment can be unmasked in place instead of
+    /// copied. Mutable segments carved via `BytesMut::split()` always qualify,
+    /// as do uniquely owned `Bytes` segments.
     #[cfg(test)]
-    pub(crate) fn front_segment_is_unique(&self) -> Option<bool> {
-        self.segmented.front_is_unique()
+    pub(crate) fn front_segment_unmasks_in_place(&self) -> Option<bool> {
+        self.segmented.front_unmasks_in_place()
     }
 
     pub(crate) fn push_segment(&mut self, segment: Bytes) {
         self.segmented.push(segment);
+    }
+
+    pub(crate) fn push_mutable_segment(&mut self, segment: BytesMut) {
+        self.segmented.push_mutable(segment);
     }
 
     pub(crate) fn decode_next_with_inflater<M: PerMessageDeflateMode>(
@@ -508,6 +512,33 @@ mod tests {
             payload_ptr,
             "payload allocation was copied"
         );
+    }
+
+    #[test]
+    fn coalesced_mutable_frames_from_rolling_slab_decode_without_copying() {
+        let mut slab = bytes::BytesMut::with_capacity(4096);
+        let first_frame = encode_masked_client_frame(opcode::BINARY, b"first", true);
+        let second_frame = encode_masked_client_frame(opcode::BINARY, b"second", true);
+        let first_offset = 6;
+        let second_offset = first_frame.len() + 6;
+        slab.extend_from_slice(&first_frame);
+        slab.extend_from_slice(&second_frame);
+        let first_ptr = slab[first_offset..].as_ptr();
+        let second_ptr = slab[second_offset..].as_ptr();
+
+        let mut codec = WebSocketCodec::default();
+        codec.push_mutable_segment(slab.split());
+
+        let Some(DecodedFrame::Binary(first)) = decode(&mut codec).unwrap() else {
+            panic!("expected first decoded binary frame");
+        };
+        let Some(DecodedFrame::Binary(second)) = decode(&mut codec).unwrap() else {
+            panic!("expected second decoded binary frame");
+        };
+        assert_eq!(first.as_ref(), b"first");
+        assert_eq!(first.as_ptr(), first_ptr, "first frame was copied");
+        assert_eq!(second.as_ref(), b"second");
+        assert_eq!(second.as_ptr(), second_ptr, "second frame was copied");
     }
 
     #[test]

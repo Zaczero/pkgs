@@ -1,9 +1,10 @@
-use bytes::BytesMut;
+use bytes::{BufMut as _, BytesMut};
 
 use crate::h2_frame::DEFAULT_HEADER_TABLE_SIZE;
 use crate::hpack::dynamic_table::DynamicBuffer;
 use crate::hpack::static_table::{self, StaticFieldEntry};
 use crate::hpack::{HpackField, huffman};
+use crate::http::types::{ResponseHeaderKind, ResponseHeaderName};
 
 #[derive(Debug)]
 pub(crate) struct Encoder {
@@ -100,9 +101,37 @@ impl Encoder {
         );
     }
 
+    pub(crate) fn encode_response_field(
+        &mut self,
+        name: &ResponseHeaderName,
+        value: &[u8],
+        dst: &mut BytesMut,
+    ) {
+        let static_name = match name.kind() {
+            ResponseHeaderKind::ContentLength => Some(static_table::CONTENT_LENGTH),
+            ResponseHeaderKind::Date => Some(static_table::DATE),
+            ResponseHeaderKind::Server => Some(static_table::SERVER),
+            ResponseHeaderKind::Connection
+            | ResponseHeaderKind::Other
+            | ResponseHeaderKind::TransferEncoding => {
+                static_table::field_index_entry(name.as_bytes())
+            },
+        };
+        self.encode_field_with_static(name.as_bytes(), value, static_name, dst);
+    }
+
     pub(crate) fn encode_field_bytes(&mut self, name: &[u8], value: &[u8], dst: &mut BytesMut) {
         let static_name = static_table::field_index_entry(name);
+        self.encode_field_with_static(name, value, static_name, dst);
+    }
 
+    fn encode_field_with_static(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+        static_name: Option<StaticFieldEntry>,
+        dst: &mut BytesMut,
+    ) {
         if let Some(entry) = static_name {
             if entry.exact_value == value {
                 self.encode_indexed(entry.index, dst);
@@ -242,19 +271,33 @@ fn encode_int(value: usize, prefix: u8, mask: u8, dst: &mut BytesMut) {
         .checked_sub(1)
         .expect("positive prefix width");
     if value < max_prefix {
-        dst.extend_from_slice(&[(value as u8) | mask]);
+        dst.put_u8((value as u8) | mask);
         return;
     }
 
-    dst.extend_from_slice(&[(max_prefix as u8) | mask]);
+    // 64-bit `usize` needs at most 1 prefix byte + 10 7-bit continuation bytes.
+    let mut buf = [0_u8; 11];
+    buf[0] = (max_prefix as u8) | mask;
+    let mut len = 1_usize;
     let mut remaining = value
         .checked_sub(max_prefix)
         .expect("extended integer exceeds prefix");
     while remaining >= 128 {
-        dst.extend_from_slice(&[((remaining & 0x7F) as u8) | 0x80]);
+        if let Some(slot) = buf.get_mut(len) {
+            *slot = ((remaining & 0x7F) as u8) | 0x80;
+        }
+        len = len
+            .checked_add(1)
+            .expect("encoded HPACK integer fits stack buffer");
         remaining >>= 7;
     }
-    dst.extend_from_slice(&[remaining as u8]);
+    if let Some(slot) = buf.get_mut(len) {
+        *slot = remaining as u8;
+    }
+    len = len
+        .checked_add(1)
+        .expect("encoded HPACK integer fits stack buffer");
+    dst.extend_from_slice(buf.get(..len).expect("encoded HPACK integer fits buffer"));
 }
 
 #[cfg(test)]

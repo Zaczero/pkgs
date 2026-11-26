@@ -22,10 +22,6 @@ const INITIAL_STREAM_WINDOW_SIZE: u32 = 1 << 20;
 const INITIAL_CONNECTION_WINDOW_SIZE: u32 = 2 << 20;
 const FAIR_WRITE_QUANTUM: usize = BYTE_QUANTUM;
 
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the writer and stream owners are moved back into the caller at the end"
-)]
 async fn flush_pending_data(
     writer: &mut BufWriter<RecordingWriter>,
     streams: &mut StreamWriteStates,

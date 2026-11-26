@@ -3,6 +3,7 @@
 mod chunk;
 
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::Range;
 use std::str;
 use std::sync::LazyLock;
 
@@ -34,9 +35,9 @@ use crate::http::header_value::header_value_is_valid;
 use crate::http::planner::reject_before_launch;
 use crate::http::policy::RequestPolicies;
 use crate::http::types::{
-    BytesStr, ConnectAuthority, H1RequestHeaders, HeaderIndex, HttpStatusCode, HttpVersion,
-    KnownRequestHeaderName, RequestHead, RequestHeaders, RequestTarget as DomainRequestTarget,
-    parse_request_method, status_code,
+    BytesStr, ConnectAuthority, H1RequestHeaders, H1RequestHeadersBuilder, HeaderIndex,
+    HttpStatusCode, HttpVersion, KnownRequestHeaderName, RequestHead, RequestHeaders,
+    RequestTarget as DomainRequestTarget, parse_request_method, status_code,
 };
 use crate::runtime::StreamInput;
 
@@ -92,7 +93,7 @@ struct UpgradeHeaderFlags {
 }
 
 struct HeaderParseState {
-    headers: H1RequestHeaders,
+    headers: H1RequestHeadersBuilder,
     host_header_index: Option<HeaderIndex>,
     connection: ConnectionHeaderTokens,
     upgrade: UpgradeHeaderFlags,
@@ -208,9 +209,9 @@ struct RequestLineParts<'a> {
 }
 
 impl HeaderParseState {
-    fn new(head: Bytes, collect_proxy_headers: bool) -> Self {
+    fn new(collect_proxy_headers: bool) -> Self {
         Self {
-            headers: H1RequestHeaders::new(head),
+            headers: H1RequestHeadersBuilder::new(),
             host_header_index: None,
             connection: ConnectionHeaderTokens::default(),
             upgrade: UpgradeHeaderFlags::default(),
@@ -241,7 +242,7 @@ impl HeaderParseState {
         too_many_header_fields || limit_request_field_size.is_some_and(|limit| line.len() > limit)
     }
 
-    fn push_header(&mut self, line: &[u8]) -> Result<(), H2CornError> {
+    fn push_header(&mut self, head: &[u8], line: &[u8]) -> Result<(), H2CornError> {
         let Some((name, [b':', raw_value @ ..])) =
             memchr(b':', line).and_then(|at| line.split_at_checked(at))
         else {
@@ -249,7 +250,7 @@ impl HeaderParseState {
         };
         let value = trim_ows(raw_value);
         let index = self.headers.len();
-        let known_name = self.headers.push(name, value).map_err(|()| {
+        let known_name = self.headers.push(head, name, value).map_err(|()| {
             if request_header_name_needs_lowercase(name).is_none() {
                 Http1Error::InvalidHeaderName
             } else {
@@ -502,12 +503,12 @@ fn parse_request_line_or_reject(
 
 fn parse_headers_or_reject(
     lines: &mut HeadLineCursor<'_>,
-    head: &Bytes,
+    head: &[u8],
     limit_request_fields: Option<usize>,
     limit_request_field_size: Option<usize>,
     collect_proxy_headers: bool,
 ) -> HeadParseOutcome<HeaderParseState> {
-    let mut header_state = HeaderParseState::new(head.clone(), collect_proxy_headers);
+    let mut header_state = HeaderParseState::new(collect_proxy_headers);
     loop {
         let line = match lines.next_line() {
             HeadParseOutcome::Parsed(Some(line)) => line,
@@ -520,7 +521,7 @@ fn parse_headers_or_reject(
         if header_state.header_too_large(line, limit_request_fields, limit_request_field_size) {
             return HeadParseOutcome::Reject(status_code::REQUEST_HEADER_FIELDS_TOO_LARGE);
         }
-        if let Err(err) = header_state.push_header(line) {
+        if let Err(err) = header_state.push_header(head, line) {
             return HeadParseOutcome::Reject(match err.into_kind() {
                 // RFC 9112 6.1: the message was framed, we just do not
                 // implement the coding. Every other rejection here is a
@@ -546,42 +547,57 @@ fn parse_headers_or_reject(
 }
 
 fn parsed_request_from_head(
-    head: &Bytes,
-    line: RequestLineParts<'_>,
+    head: Bytes,
+    method: Method,
+    target_range: Range<usize>,
     header_state: HeaderParseState,
     scheme: &'static str,
     request_policies: &RequestPolicies,
-) -> Result<HeadParseOutcome<ParsedHead>, H2CornError> {
+) -> HeadParseOutcome<ParsedHead> {
     let scheme = BytesStr::from_static(scheme);
+    let HeaderParseState {
+        headers,
+        host_header_index,
+        connection,
+        upgrade,
+        chunked,
+        http2_settings,
+        header_meta,
+        expect_continue,
+        ..
+    } = header_state;
     // Every way a target can fail to parse is the client's, and the framing is
     // intact by the time we get here, so each one is answerable with a status
     // rather than a dropped connection.
-    let Some(host_header_index) = header_state.host_header_index else {
-        return Ok(HeadParseOutcome::Reject(status_code::BAD_REQUEST));
+    let Some(host_header_index) = host_header_index else {
+        return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
     };
-    let Ok(request_target) = parse_request_target(
-        &line.method,
-        line.target,
-        &header_state.headers,
-        host_header_index,
-    ) else {
-        return Ok(HeadParseOutcome::Reject(status_code::BAD_REQUEST));
+    let headers = headers.finish(head);
+    let target_bytes = headers
+        .head()
+        .get(target_range)
+        .expect("request target belongs to head");
+    let Ok(request_target) =
+        parse_request_target(&method, target_bytes, &headers, host_header_index)
+    else {
+        return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
     };
     let target = match request_target {
         // The authority is the whole target: `CONNECT` asks for a tunnel to it,
         // which the shared planner answers with 501 for both protocols.
         ParsedRequestTarget::Authority(authority) => {
-            let authority = BytesStr::try_from(head.slice_ref(authority))
-                .map_err(|_| Http1Error::RequestTargetNotUtf8.into_error())?;
+            // SAFETY: `request_authority_is_valid` restricts authorities to ASCII.
+            let authority =
+                unsafe { BytesStr::from_validated_ascii(headers.head().slice_ref(authority)) };
             let Ok(authority) = ConnectAuthority::try_from(authority) else {
-                return Ok(HeadParseOutcome::Reject(status_code::BAD_REQUEST));
+                return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
             };
             DomainRequestTarget::connect(authority)
         },
         ParsedRequestTarget::Origin(path) => DomainRequestTarget::normal(
             scheme,
-            BytesStr::try_from(head.slice_ref(path))
-                .map_err(|_| Http1Error::RequestTargetNotUtf8.into_error())?,
+            // SAFETY: `request_path_is_valid` restricts origin-form paths to ASCII.
+            unsafe { BytesStr::from_validated_ascii(headers.head().slice_ref(path)) },
         ),
         ParsedRequestTarget::Absolute(uri) => DomainRequestTarget::normal(
             scheme,
@@ -594,16 +610,6 @@ fn parsed_request_from_head(
             DomainRequestTarget::normal(scheme, BytesStr::from_static("*"))
         },
     };
-    let HeaderParseState {
-        headers,
-        connection,
-        upgrade,
-        chunked,
-        http2_settings,
-        header_meta,
-        expect_continue,
-        ..
-    } = header_state;
     // One source of truth: `Content-Length: 0` means no body, and that is a
     // derivation rather than a second assignment kept in step by hand.
     let body_kind = if chunked {
@@ -616,14 +622,14 @@ fn parsed_request_from_head(
     };
     let request = RequestHead {
         http_version: HttpVersion::Http1_1,
-        method: line.method,
+        method,
         target,
         headers: RequestHeaders::from_h1(headers),
         header_meta,
     };
     let route = if upgrade.websocket && connection.upgrade() {
         if body_kind != RequestBodyKind::None {
-            return Ok(HeadParseOutcome::Reject(status_code::BAD_REQUEST));
+            return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
         }
         let bad_request = RequestRoute::Upgrade(UpgradeRequest::WebSocketBadRequest);
         match request.header_meta.websocket() {
@@ -668,10 +674,10 @@ fn parsed_request_from_head(
     };
     let policy = match policy {
         Ok(policy) => policy,
-        Err(status) => return Ok(HeadParseOutcome::Reject(status)),
+        Err(status) => return HeadParseOutcome::Reject(status),
     };
 
-    Ok(HeadParseOutcome::Parsed(ParsedHead {
+    HeadParseOutcome::Parsed(ParsedHead {
         request: ParsedRequest {
             request,
             route,
@@ -683,7 +689,7 @@ fn parsed_request_from_head(
             policy,
         },
         expect_continue,
-    }))
+    })
 }
 
 pub(super) async fn read_request<R, W>(
@@ -719,62 +725,77 @@ where
     else {
         return Ok(None);
     };
-    let mut lines = HeadLineCursor::new(head.as_ref());
-    let mut next_line = || match lines.next_line() {
-        HeadParseOutcome::Parsed(line) => Ok(line),
-        HeadParseOutcome::Reject(status) => Err(status),
-    };
-    let mut first = match next_line() {
-        Ok(line) => line,
-        Err(status) => {
-            write_empty_response(writer, config, status, true).await?;
-            return Ok(None);
-        },
-    };
-    // RFC 9112 2.2: a server SHOULD ignore at least one empty line received
-    // before the request-line. Clients have historically left a stray CRLF
-    // after a request body, and dropping the connection over it is the least
-    // robust thing available.
-    if first == Some(&b""[..]) {
-        first = match next_line() {
+    let (method, target_range, header_state) = {
+        let mut lines = HeadLineCursor::new(head.as_ref());
+        let mut next_line = || match lines.next_line() {
+            HeadParseOutcome::Parsed(line) => Ok(line),
+            HeadParseOutcome::Reject(status) => Err(status),
+        };
+        let mut first = match next_line() {
             Ok(line) => line,
             Err(status) => {
                 write_empty_response(writer, config, status, true).await?;
                 return Ok(None);
             },
         };
-    }
-    let Some(request_line) = first else {
-        return Http1Error::EmptyRequestHead.err();
-    };
-    let line = match parse_request_line_or_reject(request_line, limit_request_line)? {
-        HeadParseOutcome::Parsed(line) => line,
-        HeadParseOutcome::Reject(status) => {
-            write_empty_response(writer, config, status, true).await?;
-            return Ok(None);
-        },
-    };
-    let header_state = match parse_headers_or_reject(
-        &mut lines,
-        &head,
-        limit_request_fields,
-        limit_request_field_size,
-        collect_proxy_headers,
-    ) {
-        HeadParseOutcome::Parsed(header_state) => header_state,
-        HeadParseOutcome::Reject(status) => {
-            write_empty_response(writer, config, status, true).await?;
-            return Ok(None);
-        },
+        // RFC 9112 2.2: a server SHOULD ignore at least one empty line received
+        // before the request-line. Clients have historically left a stray CRLF
+        // after a request body, and dropping the connection over it is the least
+        // robust thing available.
+        if first == Some(&b""[..]) {
+            first = match next_line() {
+                Ok(line) => line,
+                Err(status) => {
+                    write_empty_response(writer, config, status, true).await?;
+                    return Ok(None);
+                },
+            };
+        }
+        let Some(request_line) = first else {
+            return Http1Error::EmptyRequestHead.err();
+        };
+        let line = match parse_request_line_or_reject(request_line, limit_request_line)? {
+            HeadParseOutcome::Parsed(line) => line,
+            HeadParseOutcome::Reject(status) => {
+                write_empty_response(writer, config, status, true).await?;
+                return Ok(None);
+            },
+        };
+        let target_start = line
+            .target
+            .as_ptr()
+            .addr()
+            .checked_sub(head.as_ptr().addr())
+            .expect("request target belongs to head");
+        let target_range = target_start
+            ..target_start
+                .checked_add(line.target.len())
+                .expect("request target end fits head");
+        let method = line.method;
+        let header_state = match parse_headers_or_reject(
+            &mut lines,
+            head.as_ref(),
+            limit_request_fields,
+            limit_request_field_size,
+            collect_proxy_headers,
+        ) {
+            HeadParseOutcome::Parsed(header_state) => header_state,
+            HeadParseOutcome::Reject(status) => {
+                write_empty_response(writer, config, status, true).await?;
+                return Ok(None);
+            },
+        };
+        (method, target_range, header_state)
     };
 
     let parsed = match parsed_request_from_head(
-        &head,
-        line,
+        head,
+        method,
+        target_range,
         header_state,
         scheme,
         &config.request_policies,
-    )? {
+    ) {
         HeadParseOutcome::Parsed(parsed) => parsed,
         HeadParseOutcome::Reject(status) => {
             write_empty_response(writer, config, status, true).await?;
