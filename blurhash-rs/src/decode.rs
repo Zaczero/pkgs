@@ -1,7 +1,7 @@
 //! BlurHash field admission, component decoding and RGB reconstruction.
 
 use std::hint::unlikely;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU8, NonZeroUsize};
 use std::simd::num::SimdFloat as _;
 
 use crate::color::{
@@ -11,6 +11,7 @@ use crate::errors::BlurhashError;
 use crate::{RgbDimensions, base83, cos, srgb};
 
 const AC_QUANT_LEVELS: usize = 19;
+const MAX_COMPONENTS_U8: u8 = MAX_COMPONENTS as u8;
 const AC_QUANT_LEVELS_U32: u32 = AC_QUANT_LEVELS as u32;
 const AC_QUANT_LEVELS_SQUARED: u32 = AC_QUANT_LEVELS_U32 * AC_QUANT_LEVELS_U32;
 const AC_VALUE_LIMIT: u32 = AC_QUANT_LEVELS_SQUARED * AC_QUANT_LEVELS_U32;
@@ -33,9 +34,9 @@ const AC_DECODE_SCALE: [f32; AC_QUANT_LEVELS] = {
 };
 
 pub(crate) struct DecodeLayout {
-    pub(crate) num_x: NonZeroUsize,
-    pub(crate) num_y: NonZeroUsize,
-    num_components: usize,
+    pub(crate) num_x: NonZeroU8,
+    pub(crate) num_y: NonZeroU8,
+    num_components: u8,
     max_value: f32,
     punch: f64,
 }
@@ -121,24 +122,23 @@ pub(crate) fn decode_layout(bytes: &[u8], punch: f64) -> Result<DecodeLayout, Bl
     let Some(size_flag) = base83::decode_byte(size_byte) else {
         return Err(BlurhashError::BlurhashMalformed { index: 0 });
     };
-    let size_flag = size_flag as usize;
-    let num_y = NonZeroUsize::new(
-        (size_flag / MAX_COMPONENTS)
+    let num_y = NonZeroU8::new(
+        (size_flag / MAX_COMPONENTS_U8)
             .checked_add(1)
-            .expect("base83 size fits usize"),
+            .expect("base83 size fits u8"),
     )
     .expect("component count is positive");
-    let num_x = NonZeroUsize::new(
-        (size_flag % MAX_COMPONENTS)
+    let num_x = NonZeroU8::new(
+        (size_flag % MAX_COMPONENTS_U8)
             .checked_add(1)
-            .expect("base83 size fits usize"),
+            .expect("base83 size fits u8"),
     )
     .expect("component count is positive");
     let num_components = num_x
         .get()
         .checked_mul(num_y.get())
-        .expect("base83 component grid fits usize");
-    let expected_len = num_components
+        .expect("base83 component grid fits u8");
+    let expected_len = usize::from(num_components)
         .checked_mul(2)
         .and_then(|bytes| bytes.checked_add(4))
         .expect("base83 field count fits usize");
@@ -183,10 +183,10 @@ fn decode_component_vectors(
     layout: &DecodeLayout,
 ) -> Result<ComponentVectors, BlurhashError> {
     let mut colors = component_vectors();
-    let Some(dc_bytes) = bytes.get(2..).and_then(|suffix| suffix.first_chunk::<4>()) else {
-        unreachable!("layout validation ensures a four-character DC component")
+    let Some((&[_, _, dc0, dc1, dc2, dc3], ac_bytes)) = bytes.split_first_chunk::<6>() else {
+        unreachable!("layout validation ensures a six-character header")
     };
-    let Some(dc_value) = base83::decode_array(dc_bytes) else {
+    let Some(dc_value) = base83::decode_array(&[dc0, dc1, dc2, dc3]) else {
         return Err(BlurhashError::BlurhashMalformed { index: 2 });
     };
     set_component(
@@ -208,18 +208,19 @@ fn decode_component_vectors(
         srgb::srgb_u8_to_linear((dc_value & 255) as u8),
     );
 
-    let blocks = layout.num_x.get().div_ceil(LANES);
-    for idx in 1..layout.num_components {
+    let (ac_pairs, []) = ac_bytes.as_chunks::<2>() else {
+        unreachable!("layout validation ensures every AC component has two characters")
+    };
+    let num_x = NonZeroUsize::from(layout.num_x);
+    let blocks = num_x.get().div_ceil(LANES);
+    for (ac_index, value_bytes) in ac_pairs.iter().enumerate() {
+        let idx = ac_index
+            .checked_add(1)
+            .expect("component index fits admitted hash");
         let start = idx
             .checked_mul(2)
             .and_then(|bytes| bytes.checked_add(4))
             .expect("component offset fits admitted hash");
-        let Some(value_bytes) = bytes
-            .get(start..)
-            .and_then(|suffix| suffix.first_chunk::<2>())
-        else {
-            unreachable!("layout validation ensures every AC component has two characters")
-        };
         let Some(value) = base83::decode_array(value_bytes) else {
             return Err(BlurhashError::BlurhashMalformed { index: start });
         };
@@ -231,8 +232,8 @@ fn decode_component_vectors(
         let quant_g = ((value / AC_QUANT_LEVELS_U32) % AC_QUANT_LEVELS_U32) as usize;
         let quant_b = (value % AC_QUANT_LEVELS_U32) as usize;
 
-        let i = idx % layout.num_x;
-        let slot = (idx / layout.num_x)
+        let i = idx % num_x;
+        let slot = (idx / num_x)
             .checked_mul(blocks)
             .and_then(|base| base.checked_add(i / LANES))
             .expect("component slot fits admitted grid");
@@ -277,7 +278,7 @@ fn render_pixels<const SCALE_AC: bool>(
     colors: &ComponentVectors,
     dc: [f32; 3],
 ) {
-    let blocks = layout.num_x.get().div_ceil(LANES);
+    let blocks = NonZeroUsize::from(layout.num_x).get().div_ceil(LANES);
     match blocks {
         1 => {
             render_pixels_with_blocks::<1, SCALE_AC>(width, height, out_pixels, layout, colors, dc);
@@ -300,10 +301,12 @@ fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
     colors: &ComponentVectors,
     dc: [f32; 3],
 ) {
-    debug_assert_eq!(layout.num_x.get().div_ceil(LANES), BLOCKS);
+    let num_x = NonZeroUsize::from(layout.num_x).get();
+    let num_y = NonZeroUsize::from(layout.num_y).get();
+    debug_assert_eq!(num_x.div_ceil(LANES), BLOCKS);
 
-    let cos_y = cos::cos_axis_cached(height, layout.num_y.get());
-    let cos_x_simd = cos::cos_axis_simd_cached(width, layout.num_x.get());
+    let cos_y = cos::cos_axis_cached(height, num_y);
+    let cos_x_simd = cos::cos_axis_simd_cached(width, num_x);
     let (cos_x_pixels, []) = cos_x_simd.as_chunks::<BLOCKS>() else {
         unreachable!("cosine cache rows are generated with the selected block count")
     };
@@ -314,7 +317,7 @@ fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
     //
     //   pixel[x,y] = sum_i cos_x[x,i] * (sum_j colors[i,j] * cos_y[y,j])
     for (cos_y_row, out_row) in cos_y
-        .chunks_exact(layout.num_y.get())
+        .chunks_exact(num_y)
         .zip(out_pixels.chunks_exact_mut(width.checked_mul(3).expect("RGB row size was admitted")))
         .take(height)
     {

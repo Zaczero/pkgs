@@ -4,7 +4,7 @@ use std::ascii::Char;
 use std::hint::unlikely;
 
 use crate::color::{ComponentVectors, LANES, MAX_COMPONENTS, V4, component_vectors, row_vectors};
-use crate::errors::BlurhashError;
+use crate::errors::{Axis, BlurhashError};
 use crate::{RgbDimensions, base83, cos, srgb};
 
 /// Native cosine coefficients and their grid layout.
@@ -102,8 +102,8 @@ impl<'a> RgbEncoder<'a> {
                 got: rgb.len(),
             });
         }
-        validate_component_count("x", x_components)?;
-        validate_component_count("y", y_components)?;
+        validate_component_count(Axis::X, x_components)?;
+        validate_component_count(Axis::Y, y_components)?;
         dimensions
             .validate_working_storage(usize::from(x_components), usize::from(y_components))?;
         Ok(Self {
@@ -136,7 +136,7 @@ impl<'a> RgbEncoder<'a> {
     }
 }
 
-fn validate_component_count(axis: &'static str, count: u8) -> Result<(), BlurhashError> {
+fn validate_component_count(axis: Axis, count: u8) -> Result<(), BlurhashError> {
     if unlikely(count == 0 || usize::from(count) > MAX_COMPONENTS) {
         return Err(BlurhashError::InvalidComponentCount { axis, got: count });
     }
@@ -151,36 +151,80 @@ fn encode_rgb_impl(
 ) -> Factors {
     let width = dimensions.width();
     let height = dimensions.height();
-    let x_components = x_components as usize;
-    let y_components = y_components as usize;
-    let mut factors = accumulate_factors(rgb, width, height, x_components, y_components);
+    let x_components = usize::from(x_components);
+    let y_components = usize::from(y_components);
+    let blocks = x_components.div_ceil(LANES);
+    let mut factors = Factors {
+        x_components,
+        y_components,
+        blocks,
+        vectors: component_vectors(),
+    };
+    accumulate_factors(
+        &mut factors.vectors,
+        rgb,
+        width,
+        height,
+        x_components,
+        y_components,
+        blocks,
+    );
     scale_factors(&mut factors, dimensions.pixels());
     factors
 }
 
 fn accumulate_factors(
+    factors: &mut ComponentVectors,
     rgb: &[u8],
     width: usize,
     height: usize,
     x_components: usize,
     y_components: usize,
-) -> Factors {
-    let blocks = x_components.div_ceil(LANES);
+    blocks: usize,
+) {
     match blocks {
-        1 => accumulate_factors_with_blocks::<1>(rgb, width, height, x_components, y_components),
-        2 => accumulate_factors_with_blocks::<2>(rgb, width, height, x_components, y_components),
-        3 => accumulate_factors_with_blocks::<3>(rgb, width, height, x_components, y_components),
+        1 => {
+            accumulate_factors_with_blocks::<1>(
+                factors,
+                rgb,
+                width,
+                height,
+                x_components,
+                y_components,
+            );
+        },
+        2 => {
+            accumulate_factors_with_blocks::<2>(
+                factors,
+                rgb,
+                width,
+                height,
+                x_components,
+                y_components,
+            );
+        },
+        3 => {
+            accumulate_factors_with_blocks::<3>(
+                factors,
+                rgb,
+                width,
+                height,
+                x_components,
+                y_components,
+            );
+        },
         _ => unreachable!("component counts are validated before encoding"),
     }
 }
 
 fn accumulate_factors_with_blocks<const BLOCKS: usize>(
+    factors: &mut ComponentVectors,
     rgb: &[u8],
     width: usize,
     height: usize,
     x_components: usize,
     y_components: usize,
-) -> Factors {
+) {
     debug_assert_eq!(x_components.div_ceil(LANES), BLOCKS);
 
     let cos_y = cos::cos_axis_cached(height, y_components);
@@ -189,7 +233,6 @@ fn accumulate_factors_with_blocks<const BLOCKS: usize>(
         unreachable!("cosine cache rows are generated with the selected block count")
     };
     assert_eq!(cos_x_pixels.len(), width);
-    let mut factors = component_vectors();
 
     // Separable basis:
     //
@@ -245,13 +288,6 @@ fn accumulate_factors_with_blocks<const BLOCKS: usize>(
                 }
             }
         }
-    }
-
-    Factors {
-        x_components,
-        y_components,
-        blocks: BLOCKS,
-        vectors: factors,
     }
 }
 

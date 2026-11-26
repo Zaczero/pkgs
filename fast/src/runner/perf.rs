@@ -1,3 +1,4 @@
+use std::fmt::NumBuffer;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::fd::FromRawFd as _;
@@ -5,6 +6,7 @@ use std::os::fd::FromRawFd as _;
 use perf_event_open_sys::{bindings as perf, perf_event_open};
 use serde::ser::SerializeStruct as _;
 use serde::{Serialize, Serializer};
+use zerocopy::{FromBytes, FromZeros as _, Immutable, IntoBytes, KnownLayout};
 
 #[derive(Debug, Serialize)]
 pub struct Policy {
@@ -26,7 +28,8 @@ pub struct Counter {
 }
 
 /// One complete kernel counter reading, including its scheduling window.
-#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub struct Reading {
     pub raw: u64,
     pub enabled_ns: u64,
@@ -53,16 +56,22 @@ impl Counter {
 impl Serialize for Counter {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let reading = self.reading.as_ref().ok();
+        let mut raw_buf = NumBuffer::new();
+        let mut enabled_buf = NumBuffer::new();
+        let mut running_buf = NumBuffer::new();
         let mut fields = serializer.serialize_struct("Counter", 5)?;
         fields.serialize_field("name", self.name)?;
-        fields.serialize_field("raw", &reading.map(|value| value.raw.to_string()))?;
+        fields.serialize_field(
+            "raw",
+            &reading.map(|value| value.raw.format_into(&mut raw_buf)),
+        )?;
         fields.serialize_field(
             "enabled_ns",
-            &reading.map(|value| value.enabled_ns.to_string()),
+            &reading.map(|value| value.enabled_ns.format_into(&mut enabled_buf)),
         )?;
         fields.serialize_field(
             "running_ns",
-            &reading.map(|value| value.running_ns.to_string()),
+            &reading.map(|value| value.running_ns.format_into(&mut running_buf)),
         )?;
         fields.serialize_field("unavailable", &self.reading.as_ref().err())?;
         fields.end()
@@ -117,16 +126,10 @@ impl Events {
             .into_iter()
             .map(|(name, handle)| {
                 let reading = handle.and_then(|mut file| {
-                    let mut bytes = [0_u8; 24];
-                    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-                    let [raw, enabled_ns, running_ns] = bytes.as_chunks::<8>().0 else {
-                        unreachable!("a complete counter read contains three u64 words")
-                    };
-                    Ok(Reading {
-                        raw: u64::from_ne_bytes(*raw),
-                        enabled_ns: u64::from_ne_bytes(*enabled_ns),
-                        running_ns: u64::from_ne_bytes(*running_ns),
-                    })
+                    let mut reading = Reading::new_zeroed();
+                    file.read_exact(reading.as_mut_bytes())
+                        .map_err(|e| e.to_string())?;
+                    Ok(reading)
                 });
                 Counter { name, reading }
             })
@@ -135,18 +138,15 @@ impl Events {
 }
 
 fn is_zen3_vermeer() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let (vendor, identity) = (std::arch::x86_64::__cpuid(0), std::arch::x86_64::__cpuid(1));
-        let amd =
-            vendor.ebx == 0x6874_7541 && vendor.edx == 0x6974_6E65 && vendor.ecx == 0x444D_4163;
-        let family_19h = identity.eax & 0x0FF0_0F00 == 0x00A0_0F00;
-        let model_21h = identity.eax & 0x000F_00F0 == 0x0002_0010;
-        amd && family_19h && model_21h
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
+    std::cfg_select! {
+        target_arch = "x86_64" => {
+            let (vendor, identity) = (std::arch::x86_64::__cpuid(0), std::arch::x86_64::__cpuid(1));
+            let amd = [vendor.ebx, vendor.edx, vendor.ecx].as_bytes() == b"AuthenticAMD";
+            let family_19h = identity.eax & 0x0FF0_0F00 == 0x00A0_0F00;
+            let model_21h = identity.eax & 0x000F_00F0 == 0x0002_0010;
+            amd && family_19h && model_21h
+        },
+        _ => false,
     }
 }
 

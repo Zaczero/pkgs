@@ -30,8 +30,7 @@ pub(crate) struct Store {
     table: HashTable<Slot>,
     nodes: Box<[Node]>,
     free: Option<Slot>,
-    head: Option<Slot>,
-    tail: Option<Slot>,
+    recency: Option<(Slot, Slot)>,
     len: u32,
     /// Cyclic mutation token for detecting changes across Python callbacks, not a total.
     revision: u64,
@@ -53,8 +52,7 @@ impl Store {
             table: HashTable::with_capacity(cap as usize),
             nodes,
             free: Slot::new(0),
-            head: None,
-            tail: None,
+            recency: None,
             len: 0,
             revision: 0,
         }
@@ -76,7 +74,7 @@ impl Store {
     }
 
     pub(crate) fn indices(&self) -> impl ExactSizeIterator<Item = Slot> + '_ {
-        let mut idx = self.tail;
+        let mut idx = self.lru();
         std::iter::repeat_with(move || {
             let current = idx.expect("one recency slot per live entry");
             idx = self.node(current).prev;
@@ -86,16 +84,17 @@ impl Store {
     }
 
     pub(crate) fn touch(&mut self, idx: Slot) {
-        if self.head == Some(idx) {
+        let (head, _) = self.recency.expect("touched entry lives in recency order");
+        if head == idx {
             return;
         }
         let Node { prev, next, .. } = *self.node(idx);
         self.unlink(prev, next);
-        let head = self.head.expect("a non-head entry has a predecessor");
+        let (head, tail) = self.recency.expect("a non-head entry has a predecessor");
         self.node_mut(idx).prev = None;
         self.node_mut(idx).next = Some(head);
         self.node_mut(head).prev = Some(idx);
-        self.head = Some(idx);
+        self.recency = Some((idx, tail));
     }
 
     pub(crate) fn changed_value(&mut self, idx: Slot) {
@@ -104,16 +103,20 @@ impl Store {
     }
 
     pub(crate) const fn lru(&self) -> Option<Slot> {
-        self.tail
+        match self.recency {
+            Some((_, tail)) => Some(tail),
+            None => None,
+        }
     }
 
     pub(crate) fn is_full(&self) -> bool {
         self.len() == self.nodes.len()
     }
 
+    #[cfg(any(debug_assertions, kani))]
     pub(crate) fn insertion_slot(&self) -> Slot {
         if self.is_full() {
-            self.tail.expect("full store has a tail")
+            self.lru().expect("full store has a tail")
         } else {
             self.free.expect("free slot below capacity")
         }
@@ -122,18 +125,18 @@ impl Store {
     pub(crate) fn insert(&mut self, hash: Py_hash_t) -> Slot {
         let idx = self.free.expect("free slot after admission or eviction");
         self.free = self.node(idx).next;
-        let head = self.head;
+        let head = self.recency.map(|(head, _)| head);
         *self.node_mut(idx) = Node {
             hash,
             prev: None,
             next: head,
         };
-        if let Some(head) = head {
+        self.recency = if let Some((head, tail)) = self.recency {
             self.node_mut(head).prev = Some(idx);
+            Some((idx, tail))
         } else {
-            self.tail = Some(idx);
-        }
-        self.head = Some(idx);
+            Some((idx, idx))
+        };
         self.len = self.len.checked_add(1).expect("live entries fit the slab");
         let nodes = &self.nodes;
         self.table.insert_unique(hash as u64, idx, |&stored| {
@@ -160,15 +163,13 @@ impl Store {
     }
 
     pub(crate) fn clear(&mut self) {
-        if let Some(tail) = self.tail {
+        if let Some((head, tail)) = self.recency.take() {
             // The live chain is already linked head-to-tail. Splice it onto
             // the vacant chain without visiting or rewriting every live node.
             self.node_mut(tail).next = self.free;
-            self.free = self.head;
+            self.free = Some(head);
         }
         self.table.clear();
-        self.head = None;
-        self.tail = None;
         self.len = 0;
         self.revision = self.revision.wrapping_add(1);
     }
@@ -186,13 +187,16 @@ impl Store {
     fn unlink(&mut self, prev: Option<Slot>, next: Option<Slot>) {
         if let Some(prev) = prev {
             self.node_mut(prev).next = next;
-        } else {
-            self.head = next;
         }
         if let Some(next) = next {
             self.node_mut(next).prev = prev;
-        } else {
-            self.tail = prev;
         }
+        self.recency = match (prev, next, self.recency) {
+            (None, None, _) => None,
+            (None, Some(new_head), Some((_, tail))) => Some((new_head, tail)),
+            (Some(new_tail), None, Some((head, _))) => Some((head, new_tail)),
+            (Some(_), Some(_), current) => current,
+            (_, _, None) => unreachable!("unlinked node belongs to a nonempty recency chain"),
+        };
     }
 }

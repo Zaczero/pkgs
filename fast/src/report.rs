@@ -11,7 +11,7 @@ use crate::cli::{Cli, Color};
 use crate::experiment::{Candidate, Invocation, Planning, Result, Role, Text, id};
 use crate::format::{duration, plural, seconds};
 use crate::runner::Outcome;
-use crate::statistics::{Comparison, Decision, partition};
+use crate::statistics::{Comparison, Decision, Verdict, partition};
 
 const HEADING: Style = Style::new()
     .bold()
@@ -226,7 +226,7 @@ fn verdicts(
     }
     for comparison in &result.analysis.comparisons {
         let Some(denominator) = comparison.denominator else {
-            if let Some(interval) = comparison.interval {
+            if let Some(interval) = comparison.verdict.interval() {
                 writeln!(
                     out,
                     "A: mean {} (95% CI {} to {})",
@@ -291,9 +291,9 @@ fn verdict(comparison: &Comparison, runs: usize, margin: Option<f64>) -> (Style,
     let numerator = id(comparison.numerator);
     let denominator = comparison.denominator.map_or_else(String::new, id);
     let ratio = comparison.estimate;
-    match (comparison.decision, comparison.interval) {
-        (Decision::Less | Decision::More, Some(interval)) => {
-            let style = if comparison.decision == Decision::Less {
+    match comparison.verdict {
+        Verdict::Less(interval) | Verdict::More(interval) => {
+            let style = if matches!(comparison.verdict, Verdict::Less(_)) {
                 LESS
             } else {
                 MORE
@@ -333,7 +333,7 @@ fn verdict(comparison: &Comparison, runs: usize, margin: Option<f64>) -> (Style,
             };
             (style, text)
         },
-        (Decision::Equivalent, Some(interval)) => (
+        Verdict::Equivalent(interval) => (
             LESS,
             format!(
                 "{numerator} is within ±{}% of {denominator} (95% CI {} to {})",
@@ -342,7 +342,7 @@ fn verdict(comparison: &Comparison, runs: usize, margin: Option<f64>) -> (Style,
                 change(interval.upper)
             ),
         ),
-        (Decision::Unresolved, Some(interval)) => (
+        Verdict::Unresolved(Some(interval)) => (
             UNRESOLVED,
             if interval.lower > 0.0 {
                 format!(
@@ -357,21 +357,14 @@ fn verdict(comparison: &Comparison, runs: usize, margin: Option<f64>) -> (Style,
                 )
             },
         ),
-        (Decision::Unresolved, None) => (
+        Verdict::Unresolved(None) => (
             UNRESOLVED,
             format!(
                 "{numerator} vs {denominator}: too noisy to bound with {runs} run{}",
                 plural(runs)
             ),
         ),
-        (
-            Decision::Insufficient
-            | Decision::NotApplicable
-            | Decision::Less
-            | Decision::More
-            | Decision::Equivalent,
-            _,
-        ) => (
+        Verdict::Insufficient | Verdict::NotApplicable(_) => (
             UNRESOLVED,
             format!("{numerator} vs {denominator}: no measurable variation, so no interval"),
         ),
@@ -617,7 +610,7 @@ fn overall_conclusion(out: &mut impl io::Write, result: &Result) -> io::Result<(
         .analysis
         .comparisons
         .iter()
-        .filter(|c| c.denominator == Some(0) && c.decision == Decision::Less)
+        .filter(|c| c.denominator == Some(0) && c.verdict.decision() == Decision::Less)
         .map(|c| c.numerator)
         .collect();
     let mut remaining = improvements.as_slice();
@@ -626,7 +619,7 @@ fn overall_conclusion(out: &mut impl io::Write, result: &Result) -> io::Result<(
             if result.analysis.comparisons.iter().any(|c| {
                 c.denominator == Some(left)
                     && c.numerator == right
-                    && c.decision == Decision::Unresolved
+                    && c.verdict.decision() == Decision::Unresolved
             }) {
                 writeln!(
                     out,
@@ -645,8 +638,8 @@ fn overall_conclusion(out: &mut impl io::Write, result: &Result) -> io::Result<(
             .iter()
             .filter(|c| c.numerator == candidate || c.denominator == Some(candidate))
             .all(|c| {
-                (c.numerator == candidate && c.decision == Decision::Less)
-                    || (c.denominator == Some(candidate) && c.decision == Decision::More)
+                (c.numerator == candidate && c.verdict.decision() == Decision::Less)
+                    || (c.denominator == Some(candidate) && c.verdict.decision() == Decision::More)
             })
     });
     if let Some(winner) = winner {
@@ -675,8 +668,12 @@ fn diagnostics(result: &Result) -> io::Result<()> {
                 observation.outcome
             )?;
             let diagnostic = &observation.diagnostics;
-            if !diagnostic.first.is_empty() {
-                writeln!(out, "{}", safe(&String::from_utf8_lossy(&diagnostic.first)))?;
+            if !diagnostic.first().is_empty() {
+                writeln!(
+                    out,
+                    "{}",
+                    safe(&String::from_utf8_lossy(diagnostic.first()))
+                )?;
             }
             if diagnostic.omitted_bytes > 0 {
                 writeln!(
@@ -685,8 +682,10 @@ fn diagnostics(result: &Result) -> io::Result<()> {
                     diagnostic.omitted_bytes
                 )?;
             }
-            if !diagnostic.last.is_empty() {
-                let tail: Vec<_> = diagnostic.last.iter().copied().collect();
+            if let Some(last) = diagnostic.last()
+                && !last.is_empty()
+            {
+                let tail: Vec<_> = last.iter().copied().collect();
                 writeln!(out, "{}", safe(&String::from_utf8_lossy(&tail)))?;
             }
         }
@@ -778,48 +777,44 @@ fn number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{change, verdict};
-    use crate::statistics::{Comparison, Decision, Interval};
+    use crate::statistics::{Comparison, Interval, Verdict};
 
-    fn sentence(estimate: f64, bounds: Option<(f64, f64)>, decision: Decision) -> String {
+    fn sentence(estimate: f64, verdict_value: Verdict) -> String {
         let comparison = Comparison {
             numerator: 1,
             denominator: Some(0),
             estimate,
-            interval: bounds.map(|(lower, upper)| Interval { lower, upper }),
-            decision,
+            verdict: verdict_value,
             correlated: false,
         };
         verdict(&comparison, 3, Some(0.01)).1
     }
 
     #[rstest::rstest]
-    #[case::estimate_3_47(3.47, Some((3.33, 3.62)), Decision::More, "B is 3.47× slower than A (95% CI 3.33–3.62×)")]
-    #[case::estimate_0_5(0.5, Some((0.4, 0.6)), Decision::Less, "B is 2.00× faster than A (95% CI 1.67–2.50×)")]
-    #[case::estimate_0_3(0.3, Some((0.0, 0.5)), Decision::Less, "B is 3.33× faster than A (95% CI at least 2.00×)")]
-    #[case::estimate_1_048(1.048, Some((1.021, 1.074)), Decision::More, "B takes 4.8% more time than A (95% CI 2.1–7.4%)")]
-    #[case::estimate_0_952(0.952, Some((0.93, 0.98)), Decision::Less, "B takes 4.8% less time than A (95% CI 2.0–7.0%)")]
-    #[case::estimate_1_002(1.002, Some((0.995, 1.006)), Decision::Equivalent, "B is within ±1% of A (95% CI 0.5% less to 0.6% more)")]
-    #[case::estimate_1_01(1.01, Some((0.98, 1.05)), Decision::Unresolved, "B vs A: no clear difference (95% CI 2.0% less to 5.0% more)")]
-    #[case::estimate_1_1(1.1, Some((0.0, 2.26)), Decision::Unresolved, "B vs A: no clear difference (95% CI up to 2.26× slower)")]
+    #[case::estimate_3_47(3.47, Verdict::More(Interval { lower: 3.33, upper: 3.62 }), "B is 3.47× slower than A (95% CI 3.33–3.62×)")]
+    #[case::estimate_0_5(0.5, Verdict::Less(Interval { lower: 0.4, upper: 0.6 }), "B is 2.00× faster than A (95% CI 1.67–2.50×)")]
+    #[case::estimate_0_3(0.3, Verdict::Less(Interval { lower: 0.0, upper: 0.5 }), "B is 3.33× faster than A (95% CI at least 2.00×)")]
+    #[case::estimate_1_048(1.048, Verdict::More(Interval { lower: 1.021, upper: 1.074 }), "B takes 4.8% more time than A (95% CI 2.1–7.4%)")]
+    #[case::estimate_0_952(0.952, Verdict::Less(Interval { lower: 0.93, upper: 0.98 }), "B takes 4.8% less time than A (95% CI 2.0–7.0%)")]
+    #[case::estimate_1_002(1.002, Verdict::Equivalent(Interval { lower: 0.995, upper: 1.006 }), "B is within ±1% of A (95% CI 0.5% less to 0.6% more)")]
+    #[case::estimate_1_01(1.01, Verdict::Unresolved(Some(Interval { lower: 0.98, upper: 1.05 })), "B vs A: no clear difference (95% CI 2.0% less to 5.0% more)")]
+    #[case::estimate_1_1(1.1, Verdict::Unresolved(Some(Interval { lower: 0.0, upper: 2.26 })), "B vs A: no clear difference (95% CI up to 2.26× slower)")]
     #[case::estimate_1_1_f9deb717(
         1.1,
-        None,
-        Decision::Unresolved,
+        Verdict::Unresolved(None),
         "B vs A: too noisy to bound with 3 runs"
     )]
     #[case::estimate_2_0(
         2.0,
-        None,
-        Decision::Insufficient,
+        Verdict::Insufficient,
         "B vs A: no measurable variation, so no interval"
     )]
     fn verdicts_state_factors_beyond_one_and_a_half_and_percentages_below(
         #[case] estimate: f64,
-        #[case] bounds: Option<(f64, f64)>,
-        #[case] decision: Decision,
+        #[case] verdict_value: Verdict,
         #[case] expected: &'static str,
     ) {
-        assert_eq!(sentence(estimate, bounds, decision), expected);
+        assert_eq!(sentence(estimate, verdict_value), expected);
     }
 
     #[test]

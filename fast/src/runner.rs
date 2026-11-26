@@ -4,6 +4,7 @@ mod sys;
 
 use std::collections::VecDeque;
 use std::ffi::{CString, OsStr, OsString};
+use std::fmt::NumBuffer;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
@@ -71,40 +72,101 @@ impl Outcome {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default)]
+struct CapturedDiagnostics {
+    first: Vec<u8>,
+    last: VecDeque<u8>,
+}
+
+#[derive(Debug, Default)]
 pub struct Diagnostics {
-    pub first: Vec<u8>,
-    pub last: VecDeque<u8>,
+    captured: Option<Box<CapturedDiagnostics>>,
     /// Discarded diagnostic bytes, clamped at u64::MAX.
     pub omitted_bytes: u64,
     pub pipe_still_open: bool,
 }
 
+impl Serialize for Diagnostics {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+
+        let mut fields = serializer.serialize_struct("Diagnostics", 4)?;
+        if let Some(captured) = &self.captured {
+            fields.serialize_field("first", &captured.first)?;
+            fields.serialize_field("last", &captured.last)?;
+        } else {
+            fields.serialize_field("first", &[0_u8; 0][..])?;
+            fields.serialize_field("last", &[0_u8; 0][..])?;
+        }
+        fields.serialize_field("omitted_bytes", &self.omitted_bytes)?;
+        fields.serialize_field("pipe_still_open", &self.pipe_still_open)?;
+        fields.end()
+    }
+}
+
 impl Diagnostics {
     pub const CAPTURE_BYTES: usize = 32 * 1024;
+    pub const MAX_HEAP_BYTES: usize = size_of::<CapturedDiagnostics>() + 2 * Self::CAPTURE_BYTES;
 
-    pub fn discard(&mut self) {
-        self.first = Vec::new();
-        self.last = VecDeque::new();
+    pub fn first(&self) -> &[u8] {
+        self.captured
+            .as_deref()
+            .map_or(&[], |captured| &captured.first)
     }
 
-    fn push(&mut self, bytes: &[u8]) {
+    pub fn last(&self) -> Option<&VecDeque<u8>> {
+        self.captured.as_deref().map(|captured| &captured.last)
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.captured.as_deref().map_or(0, |captured| {
+            size_of::<CapturedDiagnostics>()
+                .checked_add(captured.first.capacity())
+                .and_then(|bytes| bytes.checked_add(captured.last.capacity()))
+                .expect("diagnostic allocation fits usize")
+        })
+    }
+
+    pub fn discard(&mut self) {
+        self.captured = None;
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
         const CAPACITY: usize = Diagnostics::CAPTURE_BYTES;
+        if bytes.is_empty() {
+            return;
+        }
+        let captured = self.captured.get_or_insert_with(|| {
+            Box::new(CapturedDiagnostics {
+                first: Vec::with_capacity(CAPACITY),
+                last: VecDeque::new(),
+            })
+        });
         let front = CAPACITY
-            .checked_sub(self.first.len())
+            .checked_sub(captured.first.len())
             .expect("diagnostic prefix fits capture budget")
             .min(bytes.len());
         let (first, tail) = bytes.split_at(front);
-        self.first.extend_from_slice(first);
-        let removed = self
+        captured.first.extend_from_slice(first);
+        if tail.is_empty() {
+            return;
+        }
+        if captured.last.capacity() < CAPACITY {
+            captured.last.reserve_exact(
+                CAPACITY
+                    .checked_sub(captured.last.len())
+                    .expect("diagnostic tail fits capture budget"),
+            );
+        }
+        let removed = captured
             .last
             .len()
             .checked_add(tail.len())
             .expect("one bounded read fits diagnostic accounting")
             .saturating_sub(CAPACITY);
-        drop(self.last.drain(..removed));
+        drop(captured.last.drain(..removed));
         self.omitted_bytes = self.omitted_bytes.saturating_add(removed as u64);
-        self.last.extend(tail);
+        captured.last.extend(tail);
     }
 
     fn drain(&mut self, pipe: &mut File) -> io::Result<bool> {
@@ -121,6 +183,15 @@ impl Diagnostics {
         }
         Ok(false)
     }
+}
+
+enum Termination {
+    Running,
+    Escalating {
+        outcome: Outcome,
+        deadline: Option<Instant>,
+    },
+    Killed(Outcome),
 }
 
 pub struct Runner {
@@ -212,11 +283,7 @@ impl Runner {
         sys::nonblocking(&stderr_read)?;
         sys::nonblocking(&exec_read)?;
         sys::nonblocking(&release_write)?;
-        let mut diagnostics = Diagnostics {
-            first: Vec::with_capacity(Diagnostics::CAPTURE_BYTES),
-            last: VecDeque::with_capacity(Diagnostics::CAPTURE_BYTES),
-            ..Diagnostics::default()
-        };
+        let mut diagnostics = Diagnostics::default();
         let mut sampler = activity::Sampler::new(observe);
         let launch = sys::Launch {
             input: input.as_ref().unwrap_or(&self.null).as_raw_fd(),
@@ -240,8 +307,8 @@ impl Runner {
         drop(stderr_write);
         drop(release_read);
         drop(exec_write);
-        let pidfd = sys::pidfd(pid)?;
-        let events = observe.then(|| self.counters.attach(pid));
+        let pidfd = sys::pidfd(pid.get())?;
+        let events = observe.then(|| self.counters.attach(pid.get()));
         let release_ns = start.elapsed().as_nanos() as u64;
         sys::release(&release_write)?;
         // The forked child owns independent copies of the launch storage.
@@ -250,31 +317,39 @@ impl Runner {
         let mut stderr = File::from(stderr_read);
         let mut exec_pipe = File::from(exec_read);
         let mut eof = false;
-        let mut reason = None;
-        let mut escalation = None;
+        let mut termination = Termination::Running;
         let mut next_sample = start
             .checked_add(Duration::from_millis(100))
             .expect("sampling deadline");
         let (status, usage, elapsed) = loop {
             self.collect_signals()?;
             let now = Instant::now();
-            if reason.is_none() {
-                if let Some(signal) = self.interrupted {
-                    reason = Some(Outcome::Interrupted { signal });
-                    child.signal(signal);
-                    sampler.signal(signal);
-                    escalation = now.checked_add(Duration::from_millis(250));
-                } else if timeout.is_some_and(|limit| now.duration_since(start) >= limit) {
-                    reason = Some(Outcome::Timeout);
-                    child.signal(libc::SIGTERM);
-                    sampler.signal(libc::SIGTERM);
-                    escalation = now.checked_add(Duration::from_millis(250));
-                }
-            }
-            if escalation.is_some_and(|deadline| now >= deadline) {
-                child.signal(libc::SIGKILL);
-                sampler.signal(libc::SIGKILL);
-                escalation = None;
+            match termination {
+                Termination::Running => {
+                    if let Some(signal) = self.interrupted {
+                        child.signal(signal);
+                        sampler.signal(signal);
+                        termination = Termination::Escalating {
+                            outcome: Outcome::Interrupted { signal },
+                            deadline: now.checked_add(Duration::from_millis(250)),
+                        };
+                    } else if timeout.is_some_and(|limit| now.duration_since(start) >= limit) {
+                        child.signal(libc::SIGTERM);
+                        sampler.signal(libc::SIGTERM);
+                        termination = Termination::Escalating {
+                            outcome: Outcome::Timeout,
+                            deadline: now.checked_add(Duration::from_millis(250)),
+                        };
+                    }
+                },
+                Termination::Escalating { outcome, deadline }
+                    if deadline.is_some_and(|end| now >= end) =>
+                {
+                    child.signal(libc::SIGKILL);
+                    sampler.signal(libc::SIGKILL);
+                    termination = Termination::Killed(outcome);
+                },
+                Termination::Escalating { .. } | Termination::Killed(_) => {},
             }
             if let Some((status, usage)) = child.try_wait()? {
                 break (status, usage, start.elapsed());
@@ -283,22 +358,32 @@ impl Runner {
                 eof = diagnostics.drain(&mut stderr)?;
             }
             if observe && now >= next_sample {
-                let interval = sampler.sample(pid, start);
+                let interval = sampler.sample(pid.get(), start);
                 next_sample = Instant::now()
                     .checked_add(interval)
                     .expect("bounded observer deadline");
             }
             let mut deadline = observe.then_some(next_sample);
-            if reason.is_none()
-                && let Some(limit) = timeout
-            {
-                let end = start.checked_add(limit).expect("representable timeout");
-                deadline = Some(deadline.map_or(end, |d| d.min(end)));
-            }
-            if let Some(end) = escalation {
-                deadline = Some(deadline.map_or(end, |d| d.min(end)));
+            match termination {
+                Termination::Running => {
+                    if let Some(limit) = timeout {
+                        let end = start.checked_add(limit).expect("representable timeout");
+                        deadline = Some(deadline.map_or(end, |d| d.min(end)));
+                    }
+                },
+                Termination::Escalating {
+                    deadline: Some(end),
+                    ..
+                } => {
+                    deadline = Some(deadline.map_or(end, |d| d.min(end)));
+                },
+                Termination::Escalating { deadline: None, .. } | Termination::Killed(_) => {},
             }
             sys::poll(&pidfd, &self.signals, (!eof).then_some(&stderr), deadline)?;
+        };
+        let reason = match termination {
+            Termination::Running => None,
+            Termination::Escalating { outcome, .. } | Termination::Killed(outcome) => Some(outcome),
         };
         let counters = events.map_or_else(Vec::new, perf::Events::finish);
         let mut launch_rss = [0_u8; 8];
@@ -389,7 +474,8 @@ impl Drop for Runner {
     reason = "Serde serialize_with requires a reference"
 )]
 pub fn decimal<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&value.to_string())
+    let mut buffer = NumBuffer::new();
+    serializer.serialize_str(value.format_into(&mut buffer))
 }
 
 fn executable_paths(program: &OsStr) -> io::Result<Vec<CString>> {

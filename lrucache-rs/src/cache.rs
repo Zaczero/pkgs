@@ -46,6 +46,28 @@ enum Action<'a, 'py> {
     Remove,
 }
 
+enum CommitPlan<'py> {
+    Miss,
+    Read {
+        slot: Slot,
+        pair: Bound<'py, PyTuple>,
+        touch: bool,
+    },
+    Touch(Slot),
+    Replace {
+        slot: Slot,
+        pair: Bound<'py, PyTuple>,
+    },
+    Remove {
+        slot: Slot,
+        pair: Bound<'py, PyTuple>,
+    },
+    Insert {
+        pair: Bound<'py, PyTuple>,
+        return_pair: bool,
+    },
+}
+
 impl LRUCache {
     fn entry<'py>(&self, py: Python<'py>, slot: Slot) -> Entry<'py> {
         Entry {
@@ -106,22 +128,39 @@ impl LRUCache {
                     break;
                 }
             }
-            let updated = match action {
-                Action::Set(value) | Action::SetDefault(value)
-                    if matches!(action, Action::Set(_)) || found.is_none() =>
-                {
-                    if let Some(entry) = &found {
-                        if entry.pair.get_borrowed_item(1)?.is(value) {
-                            Some(entry.pair.clone())
-                        } else {
-                            Some((entry.pair.get_item(0)?, value).into_pyobject(py)?)
-                        }
+            let plan = match (found, action) {
+                (Some(entry), Action::Read { touch }) => CommitPlan::Read {
+                    slot: entry.slot,
+                    pair: entry.pair,
+                    touch,
+                },
+                (Some(entry), Action::SetDefault(_)) => CommitPlan::Read {
+                    slot: entry.slot,
+                    pair: entry.pair,
+                    touch: true,
+                },
+                (Some(entry), Action::Set(value)) => {
+                    if entry.pair.get_borrowed_item(1)?.is(value) {
+                        CommitPlan::Touch(entry.slot)
                     } else {
-                        Some((key, value).into_pyobject(py)?)
+                        CommitPlan::Replace {
+                            slot: entry.slot,
+                            pair: (entry.pair.get_item(0)?, value).into_pyobject(py)?,
+                        }
                     }
                 },
-                Action::Read { .. } | Action::Set(_) | Action::SetDefault(_) | Action::Remove => {
-                    None
+                (Some(entry), Action::Remove) => CommitPlan::Remove {
+                    slot: entry.slot,
+                    pair: entry.pair,
+                },
+                (None, Action::Read { .. } | Action::Remove) => CommitPlan::Miss,
+                (None, Action::Set(value)) => CommitPlan::Insert {
+                    pair: (key, value).into_pyobject(py)?,
+                    return_pair: false,
+                },
+                (None, Action::SetDefault(value)) => CommitPlan::Insert {
+                    pair: (key, value).into_pyobject(py)?,
+                    return_pair: true,
                 },
             };
             let mut retired = None;
@@ -130,52 +169,42 @@ impl LRUCache {
                 drop(guard);
                 continue;
             }
-            let result = if let Some(entry) = &found {
-                let slot = entry.slot;
-                match action {
-                    Action::Read { touch } => {
-                        if touch {
-                            guard.touch(slot);
-                        }
-                        Some(entry.pair.clone().unbind())
-                    },
-                    Action::Set(_) => {
-                        let replacement = updated.as_ref().expect("built pair");
-                        if replacement.is(&entry.pair) {
-                            guard.touch(slot);
-                        } else {
-                            self.write(py, slot, replacement.as_any());
-                            guard.changed_value(slot);
-                        }
-                        None
-                    },
-                    Action::SetDefault(_) => {
+            let result = match plan {
+                CommitPlan::Miss => None,
+                CommitPlan::Read { slot, pair, touch } => {
+                    if touch {
                         guard.touch(slot);
-                        Some(entry.pair.clone().unbind())
-                    },
-                    Action::Remove => {
+                    }
+                    Some(pair.unbind())
+                },
+                CommitPlan::Touch(slot) => {
+                    guard.touch(slot);
+                    None
+                },
+                CommitPlan::Replace { slot, pair } => {
+                    self.write(py, slot, pair.as_any());
+                    guard.changed_value(slot);
+                    None
+                },
+                CommitPlan::Remove { slot, pair } => {
+                    guard.remove(slot);
+                    self.write(py, slot, py.None().bind(py));
+                    Some(pair.unbind())
+                },
+                CommitPlan::Insert { pair, return_pair } => {
+                    #[cfg(debug_assertions)]
+                    let insertion = guard.insertion_slot();
+                    if guard.is_full() {
+                        let slot = guard.lru().expect("full store has tail");
+                        retired = Some(self.entry(py, slot));
                         guard.remove(slot);
-                        self.write(py, slot, py.None().bind(py));
-                        Some(entry.pair.clone().unbind())
-                    },
-                }
-            } else {
-                match action {
-                    Action::Read { .. } | Action::Remove => None,
-                    Action::Set(_) | Action::SetDefault(_) => {
-                        let insertion = guard.insertion_slot();
-                        if guard.is_full() {
-                            let slot = guard.lru().expect("full store has tail");
-                            retired = Some(self.entry(py, slot));
-                            guard.remove(slot);
-                        }
-                        let slot = guard.insert(hash);
-                        debug_assert_eq!(slot, insertion);
-                        let pair = updated.as_ref().expect("built pair");
-                        self.write(py, slot, pair.as_any());
-                        matches!(action, Action::SetDefault(_)).then(|| pair.clone().unbind())
-                    },
-                }
+                    }
+                    let slot = guard.insert(hash);
+                    #[cfg(debug_assertions)]
+                    debug_assert_eq!(slot, insertion);
+                    self.write(py, slot, pair.as_any());
+                    return_pair.then(|| pair.unbind())
+                },
             };
             drop(guard);
             drop(retired);

@@ -54,46 +54,97 @@ pub struct Interval {
     pub upper: f64,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug)]
+pub enum Verdict {
+    Less(Interval),
+    More(Interval),
+    Equivalent(Interval),
+    /// Bounded interval overlapping the threshold, or `None` when the confidence set is unbounded.
+    Unresolved(Option<Interval>),
+    /// The data cannot support an interval (zero variation or withdrawn inference).
+    Insufficient,
+    /// Single-command mean estimate (no directional decision); retains its interval when bounded.
+    NotApplicable(Option<Interval>),
+}
+
+impl Verdict {
+    pub const fn decision(self) -> Decision {
+        match self {
+            Self::Less(_) => Decision::Less,
+            Self::More(_) => Decision::More,
+            Self::Equivalent(_) => Decision::Equivalent,
+            Self::Unresolved(_) => Decision::Unresolved,
+            Self::Insufficient => Decision::Insufficient,
+            Self::NotApplicable(_) => Decision::NotApplicable,
+        }
+    }
+
+    pub const fn interval(self) -> Option<Interval> {
+        match self {
+            Self::Less(interval) | Self::More(interval) | Self::Equivalent(interval) => {
+                Some(interval)
+            },
+            Self::Unresolved(interval) | Self::NotApplicable(interval) => interval,
+            Self::Insufficient => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Comparison {
     pub numerator: usize,
     pub denominator: Option<usize>,
     pub estimate: f64,
-    /// `None` when the confidence set is unbounded (decision `unresolved`) or the
-    /// data cannot support one (decision `insufficient`).
-    pub interval: Option<Interval>,
-    pub decision: Decision,
+    pub verdict: Verdict,
     /// Batch means varied more than independent runs explain: drift, load changes,
     /// or runs that influence their successors. The interval may be too narrow.
     pub correlated: bool,
+}
+
+impl Serialize for Comparison {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+
+        let mut fields = serializer.serialize_struct("Comparison", 6)?;
+        fields.serialize_field("numerator", &self.numerator)?;
+        fields.serialize_field("denominator", &self.denominator)?;
+        fields.serialize_field("estimate", &self.estimate)?;
+        fields.serialize_field("interval", &self.verdict.interval())?;
+        fields.serialize_field("decision", &self.verdict.decision())?;
+        fields.serialize_field("correlated", &self.correlated)?;
+        fields.end()
+    }
 }
 
 impl Analysis {
     pub fn withdraw_inference(&mut self, reason: &str) {
         self.limitation = Some(reason.into());
         for comparison in &mut self.comparisons {
-            comparison.interval = None;
-            comparison.decision = if comparison.denominator.is_some() {
-                Decision::Insufficient
+            comparison.verdict = if comparison.denominator.is_some() {
+                Verdict::Insufficient
             } else {
-                Decision::NotApplicable
+                Verdict::NotApplicable(None)
             };
         }
     }
 }
 
 impl Interval {
-    pub fn decision(self, margin: Option<f64>) -> Decision {
+    pub fn verdict(self, margin: Option<f64>) -> Verdict {
         let delta = margin.unwrap_or(0.0);
         if self.upper < 1.0 - delta {
-            Decision::Less
+            Verdict::Less(self)
         } else if self.lower > 1.0 + delta {
-            Decision::More
+            Verdict::More(self)
         } else if margin.is_some() && self.lower >= 1.0 - delta && self.upper <= 1.0 + delta {
-            Decision::Equivalent
+            Verdict::Equivalent(self)
         } else {
-            Decision::Unresolved
+            Verdict::Unresolved(Some(self))
         }
+    }
+
+    pub fn decision(self, margin: Option<f64>) -> Decision {
+        self.verdict(margin).decision()
     }
 }
 
@@ -454,25 +505,20 @@ pub fn analyze(rows: &[Vec<u64>], margin: Option<f64>) -> Analysis {
                 .as_ref()
                 .zip(critical)
                 .map(|(batches, critical)| batches.interval(numerator, denominator, critical));
-            let (interval, decision) = match (bound, denominator) {
-                (Some(Bound::Interval(interval)), None) => {
-                    (Some(interval), Decision::NotApplicable)
-                },
-                (Some(Bound::Interval(interval)), Some(_)) => {
-                    (Some(interval), interval.decision(margin))
-                },
+            let verdict = match (bound, denominator) {
+                (Some(Bound::Interval(interval)), None) => Verdict::NotApplicable(Some(interval)),
+                (Some(Bound::Interval(interval)), Some(_)) => interval.verdict(margin),
                 (Some(Bound::Unbounded | Bound::Degenerate) | None, None) => {
-                    (None, Decision::NotApplicable)
+                    Verdict::NotApplicable(None)
                 },
-                (Some(Bound::Unbounded), Some(_)) => (None, Decision::Unresolved),
-                (Some(Bound::Degenerate) | None, Some(_)) => (None, Decision::Insufficient),
+                (Some(Bound::Unbounded), Some(_)) => Verdict::Unresolved(None),
+                (Some(Bound::Degenerate) | None, Some(_)) => Verdict::Insufficient,
             };
             Comparison {
                 numerator,
                 denominator,
                 estimate,
-                interval,
-                decision,
+                verdict,
                 correlated: limitation.is_none()
                     && correlated(rows, count, (numerator, denominator), estimate, pairs.len()),
             }
@@ -572,8 +618,11 @@ mod tests {
     #[test]
     fn constant_observations_do_not_certify_equivalence() {
         let result = analyze(&vec![vec![100, 100]; 100], Some(0.01));
-        assert!(result.comparisons[0].interval.is_none());
-        assert_eq!(result.comparisons[0].decision, Decision::Insufficient);
+        assert!(result.comparisons[0].verdict.interval().is_none());
+        assert_eq!(
+            result.comparisons[0].verdict.decision(),
+            Decision::Insufficient
+        );
     }
 
     #[test]
@@ -582,8 +631,8 @@ mod tests {
         let rows: Vec<_> = row.iter().cycle().take(100).cloned().collect();
         let comparison = analyze(&rows, None).comparisons[0];
         assert_eq!(comparison.estimate, 2.0);
-        assert!(comparison.interval.is_none());
-        assert_eq!(comparison.decision, Decision::Insufficient);
+        assert!(comparison.verdict.interval().is_none());
+        assert_eq!(comparison.verdict.decision(), Decision::Insufficient);
     }
 
     #[test]
@@ -613,8 +662,8 @@ mod tests {
         let rows: Vec<_> = (100..200).map(|value| vec![value]).collect();
         let mean = analyze(&rows, None).comparisons[0];
         assert_eq!(mean.denominator, None);
-        assert_eq!(mean.decision, Decision::NotApplicable);
-        assert!(mean.interval.is_some());
+        assert_eq!(mean.verdict.decision(), Decision::NotApplicable);
+        assert!(mean.verdict.interval().is_some());
         assert_eq!(mean.estimate, 149.5);
     }
 
@@ -622,14 +671,17 @@ mod tests {
     fn withdrawing_inference_removes_intervals_but_keeps_measurements() {
         let rows: Vec<_> = (100..200).map(|value| vec![value, 400 - value]).collect();
         let mut result = analyze(&rows, None);
-        assert!(result.comparisons[0].interval.is_some());
+        assert!(result.comparisons[0].verdict.interval().is_some());
         let estimate = result.comparisons[0].estimate;
         result.withdraw_inference("Failed");
         assert_eq!(result.runs, 100);
         assert_eq!(result.summaries[0].mean_ns, 149.5);
         assert_eq!(result.comparisons[0].estimate, estimate);
-        assert!(result.comparisons[0].interval.is_none());
-        assert_eq!(result.comparisons[0].decision, Decision::Insufficient);
+        assert!(result.comparisons[0].verdict.interval().is_none());
+        assert_eq!(
+            result.comparisons[0].verdict.decision(),
+            Decision::Insufficient
+        );
     }
 
     #[test]
@@ -671,7 +723,7 @@ mod tests {
                 0.778_951_468_735_880_7,
             ),
         ]) {
-            let interval = comparison.interval.expect("bounded interval");
+            let interval = comparison.verdict.interval().expect("bounded interval");
             for (actual, expected) in [
                 (comparison.estimate, estimate),
                 (interval.lower, lower),
@@ -683,8 +735,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(result.comparisons[0].decision, Decision::More);
-        assert_eq!(result.comparisons[1].decision, Decision::Less);
+        assert_eq!(result.comparisons[0].verdict.decision(), Decision::More);
+        assert_eq!(result.comparisons[1].verdict.decision(), Decision::Less);
     }
 
     #[test]
@@ -726,23 +778,29 @@ mod tests {
             &[vec![1_000_000, 1_500_000], vec![1_002_000, 1_501_000]],
             None,
         );
-        assert_eq!(result.comparisons[0].decision, Decision::More);
+        assert_eq!(result.comparisons[0].verdict.decision(), Decision::More);
     }
 
     #[test]
     fn noise_larger_than_the_baseline_mean_leaves_the_ratio_unbounded() {
         let result = analyze(&[vec![1, 1_000], vec![3_000, 1_000], vec![2, 1_000]], None);
         let comparison = result.comparisons[0];
-        assert!(comparison.interval.is_none());
-        assert_eq!(comparison.decision, Decision::Unresolved);
+        assert!(comparison.verdict.interval().is_none());
+        assert_eq!(comparison.verdict.decision(), Decision::Unresolved);
     }
 
     #[test]
     fn ratio_intervals_stop_at_zero() {
         let result = analyze(&[vec![1000, 1], vec![1001, 3000], vec![999, 2]], None);
-        let interval = result.comparisons[0].interval.expect("bounded set");
+        let interval = result.comparisons[0]
+            .verdict
+            .interval()
+            .expect("bounded set");
         assert_eq!(interval.lower, 0.0);
-        assert_eq!(result.comparisons[0].decision, Decision::Unresolved);
+        assert_eq!(
+            result.comparisons[0].verdict.decision(),
+            Decision::Unresolved
+        );
     }
 
     #[test]

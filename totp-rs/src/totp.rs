@@ -16,14 +16,11 @@ fn dynamic_truncate(digest: &[u8]) -> u32 {
         .last()
         .expect("the selected HMAC algorithms produce nonempty digests");
     let offset = usize::from(last & 0x0F);
-    let &[high, second, third, low] = digest
+    let window = digest
         .get(offset..)
         .and_then(<[u8]>::first_chunk::<4>)
         .expect("the selected HMAC digests contain every dynamic-truncation window");
-    (u32::from(high & 0x7F) << 24)
-        | (u32::from(second) << 16)
-        | (u32::from(third) << 8)
-        | u32::from(low)
+    u32::from_be_bytes(*window) & 0x7FFF_FFFF
 }
 
 fn totp_code_with<M: Mac + KeyInit>(
@@ -70,14 +67,8 @@ fn verify_with_mac<M: Mac + FixedOutputReset>(
     modulus: NonZeroU32,
     code: u32,
 ) -> bool {
-    let code_bytes = code.to_be_bytes();
-
     let mut matches = |candidate: i64| -> bool {
-        totp_code_with_reset(&mut mac, candidate, modulus)
-            .to_be_bytes()
-            .ct_eq(&code_bytes)
-            .unwrap_u8()
-            == 1
+        bool::from(totp_code_with_reset(&mut mac, candidate, modulus).ct_eq(&code))
     };
 
     if matches(counter) {

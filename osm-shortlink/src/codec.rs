@@ -5,9 +5,9 @@ use std::hint::unlikely;
 use std::simd::u64x2;
 
 use crate::constants::{
-    CHARSET, DECODE_INVALID, DECODE_LUT, DECODE_OFFSET, X_SCALE, X_SCALE_INV, Y_SCALE, Y_SCALE_INV,
+    CHARSET, DECODE_LUT, DecodeSymbol, X_SCALE, X_SCALE_INV, Y_SCALE, Y_SCALE_INV,
 };
-use crate::errors::{DecodeError, EncodeError};
+use crate::errors::{Coordinate, DecodeError, EncodeError};
 
 const COORD_BITS: u8 = 32;
 const MIN_ZOOM_BIT_COUNT: u8 = 8;
@@ -38,12 +38,12 @@ pub(crate) fn encode(lon: f64, lat: f64, zoom: u8) -> Result<EncodedShortlink, E
     }
     if unlikely(!lon.is_finite()) {
         return Err(EncodeError::NonFiniteCoordinate {
-            coordinate: "longitude",
+            coordinate: Coordinate::Longitude,
         });
     }
     if unlikely(!lat.is_finite()) {
         return Err(EncodeError::NonFiniteCoordinate {
-            coordinate: "latitude",
+            coordinate: Coordinate::Latitude,
         });
     }
 
@@ -143,17 +143,18 @@ pub(crate) fn decode(s: &str) -> Result<(f64, f64, u8), DecodeError> {
     let mut offset_bits = 0_u8;
 
     for c in s.bytes() {
-        let packed = DECODE_LUT
+        let entry = DECODE_LUT
             .get(c as usize)
             .copied()
             .expect("every byte has a lookup entry");
-        if unlikely(packed == DECODE_INVALID) {
-            continue;
-        }
-        if packed == DECODE_OFFSET {
-            offset_bits = offset_bits.checked_sub(1).unwrap_or(BITS_PER_DIGIT - 1);
-            continue;
-        }
+        let packed = match entry.decode() {
+            DecodeSymbol::Packed(packed) => packed,
+            DecodeSymbol::Invalid => continue,
+            DecodeSymbol::Offset => {
+                offset_bits = offset_bits.checked_sub(1).unwrap_or(BITS_PER_DIGIT - 1);
+                continue;
+            },
+        };
 
         if unlikely(z == MAX_ZOOM_BIT_COUNT) {
             return Err(DecodeError::TooLong);

@@ -43,7 +43,7 @@ impl RandBuffer {
             .buffer
             .get(self.pos)
             .expect("refill leaves a random word available");
-        let value = u16::from_be_bytes(*bytes);
+        let value = u16::from_ne_bytes(*bytes);
         self.pos = self
             .pos
             .checked_add(1)
@@ -99,11 +99,13 @@ fn random_start_seq(max_start: u16, draw: &mut impl FnMut() -> u16) -> u16 {
     }
 }
 
+// All valid ZIDs fit in a signed integer, leaving this sentinel free.
+const UNINITIALIZED: u64 = u64::MAX;
+
 impl Generator {
     const fn new() -> Self {
         Self {
-            // All valid ZIDs fit in a signed integer, leaving this sentinel free.
-            last: AtomicU64::new(u64::MAX),
+            last: AtomicU64::new(UNINITIALIZED),
         }
     }
 
@@ -125,7 +127,7 @@ impl Generator {
             let last_seq = last as u16;
             let mut zid_time = now;
 
-            let start_seq = if last != u64::MAX && now <= last_time {
+            let start_seq = if last != UNINITIALIZED && now <= last_time {
                 zid_time = last_time;
                 match last_seq.checked_add(1) {
                     Some(next_seq) if next_seq <= max_start => next_seq,
@@ -322,16 +324,13 @@ mod tests {
         assert_eq!(reservations.len(), 256);
         assert_eq!(reservations.first(), Some(&(11, 0)));
         assert_eq!(reservations.last(), Some(&(14, 0xFC00)));
-        for pair in reservations.windows(2) {
-            let [
-                (previous_time, previous_sequence),
-                (next_time, next_sequence),
-            ] = pair
-            else {
-                unreachable!()
-            };
-            let previous = (previous_time << 16) | u64::from(*previous_sequence);
-            let next = (next_time << 16) | u64::from(*next_sequence);
+        for &[
+            (previous_time, previous_sequence),
+            (next_time, next_sequence),
+        ] in reservations.array_windows::<2>()
+        {
+            let previous = (previous_time << 16) | u64::from(previous_sequence);
+            let next = (next_time << 16) | u64::from(next_sequence);
             assert_eq!(next, previous + 1024);
         }
     }

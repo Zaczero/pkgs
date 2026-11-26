@@ -14,7 +14,7 @@ const TEXT_BYTES: usize = 256;
 // Repetition stops on the first failure. Its outcome and diagnostics must fit even
 // after every admitted success, independently of the timings or sampled activity.
 const TERMINAL_RESERVE: usize =
-    size_of::<Vec<Invocation>>() + 2 * Diagnostics::CAPTURE_BYTES + 2 * TEXT_BYTES;
+    size_of::<Vec<Invocation>>() + Diagnostics::MAX_HEAP_BYTES + 2 * TEXT_BYTES;
 
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct Summary {
@@ -54,10 +54,7 @@ impl Storage {
         let capacity = (ALLOWANCE - DETAIL_RESERVE - TERMINAL_RESERVE)
             .checked_div(bytes_per_run)
             .expect("at least one command");
-        let fixed = options
-            .runs
-            .map(std::num::NonZeroUsize::get)
-            .or_else(|| options.once.then_some(1));
+        let fixed = super::fixed_runs(options);
         let required = options
             .warmup
             .unwrap_or(0)
@@ -147,12 +144,7 @@ impl Storage {
         debug_assert!(
             sum_bytes([size_of::<Invocation>(), metadata_bytes(observation)]) <= self.record_bytes
         );
-        debug_assert!(
-            sum_bytes([
-                observation.diagnostics.first.capacity(),
-                observation.diagnostics.last.capacity()
-            ]) <= 2 * Diagnostics::CAPTURE_BYTES
-        );
+        debug_assert!(observation.diagnostics.heap_bytes() <= Diagnostics::MAX_HEAP_BYTES);
     }
 
     pub(super) fn summary(&self, records: &Vec<Invocation>, stop_reason: &String) -> Summary {
@@ -174,8 +166,7 @@ impl Storage {
                             .checked_mul(size_of::<Task>())
                             .expect("allocated tasks fit usize"),
                         sum_bytes(observation.activity.tasks.iter().map(task_bytes)),
-                        observation.diagnostics.first.capacity(),
-                        observation.diagnostics.last.capacity(),
+                        observation.diagnostics.heap_bytes(),
                     ]),
                     Collected::CollectorError(error) => error.capacity(),
                 }

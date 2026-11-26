@@ -49,12 +49,9 @@ pub(crate) fn resolve_counter(
     step_seconds: i64,
     t0: i64,
 ) -> Result<i64, TotpError> {
-    if unlikely(time.is_some() && time_window.is_some()) {
-        return Err(TotpError::TimeAndTimeWindowBothSet);
-    }
-
-    match time_window {
-        Some(window) => Ok(window),
-        None => Ok(time_window_from_time(time, step_seconds, t0)?),
+    match (time, time_window) {
+        (Some(_), Some(_)) => Err(TotpError::TimeAndTimeWindowBothSet),
+        (None, Some(window)) => Ok(window),
+        (time, None) => time_window_from_time(time, step_seconds, t0),
     }
 }

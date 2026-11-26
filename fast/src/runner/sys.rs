@@ -1,15 +1,13 @@
 use std::ffi::CString;
 use std::fs::{self, File};
+use std::num::NonZeroI32;
 use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{io, ptr};
 
-pub(super) struct Child {
-    pid: i32,
-    reaped: bool,
-}
+pub(super) struct Child(Option<NonZeroI32>);
 
 pub(super) struct Launch<'a> {
     pub input: i32,
@@ -25,25 +23,32 @@ pub(super) struct Launch<'a> {
 }
 
 impl Child {
-    pub(super) const fn new(pid: i32) -> Self {
-        Self { pid, reaped: false }
+    pub(super) const fn new(pid: NonZeroI32) -> Self {
+        Self(Some(pid))
     }
 
     pub(super) fn signal(&self, signal: i32) {
-        let group = self.pid.checked_neg().expect("a child PID is positive");
+        let Some(pid) = self.0 else {
+            return;
+        };
+        let raw = pid.get();
+        let group = raw.checked_neg().expect("a child PID is positive");
         // SAFETY: the unreaped child reserves its PID/group identity.
         unsafe {
             libc::kill(group, signal);
-            libc::kill(self.pid, signal);
+            libc::kill(raw, signal);
         }
     }
 
     pub(super) fn try_wait(&mut self) -> io::Result<Option<(i32, libc::rusage)>> {
+        let Some(pid) = self.0 else {
+            return Ok(None);
+        };
         // SAFETY: wait4 owns reaping for this child, with writable result records.
         unsafe {
             let mut status = 0;
             let mut usage = std::mem::zeroed();
-            let result = libc::wait4(self.pid, &raw mut status, libc::WNOHANG, &raw mut usage);
+            let result = libc::wait4(pid.get(), &raw mut status, libc::WNOHANG, &raw mut usage);
             if result < 0 {
                 let error = io::Error::last_os_error();
                 return if error.kind() == io::ErrorKind::Interrupted {
@@ -55,7 +60,7 @@ impl Child {
             if result == 0 {
                 return Ok(None);
             }
-            self.reaped = true;
+            self.0 = None;
             Ok(Some((status, usage)))
         }
     }
@@ -63,16 +68,17 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        if !self.reaped {
+        if let Some(pid) = self.0 {
             self.signal(libc::SIGKILL);
             // SAFETY: this is the unique reaper on the error/unwind path.
             unsafe {
-                while libc::waitpid(self.pid, ptr::null_mut(), 0) < 0 {
+                while libc::waitpid(pid.get(), ptr::null_mut(), 0) < 0 {
                     if *libc::__errno_location() != libc::EINTR {
                         break;
                     }
                 }
             }
+            self.0 = None;
             drop(kill_adopted());
         }
     }
@@ -210,7 +216,7 @@ pub(super) fn read_signal(fd: &OwnedFd) -> io::Result<Option<i32>> {
     }
 }
 
-pub(super) fn spawn(launch: &Launch<'_>) -> io::Result<i32> {
+pub(super) fn spawn(launch: &Launch<'_>) -> io::Result<NonZeroI32> {
     // SAFETY: the child uses only preallocated data and async-signal-safe syscalls
     // until exec/_exit. The parent never runs a Rust destructor in the child.
     unsafe {
@@ -270,7 +276,7 @@ pub(super) fn spawn(launch: &Launch<'_>) -> io::Result<i32> {
             }
             fail(if denied { libc::EACCES } else { libc::ENOENT });
         }
-        Ok(pid)
+        Ok(NonZeroI32::new(pid).expect("fork returned a positive child PID"))
     }
 }
 

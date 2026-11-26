@@ -26,7 +26,7 @@ fn recency_changes_preserve_slab_links_and_revision_semantics() {
             1 => [second, first, third],
             _ => [third, first, second],
         };
-        assert_eq!(store.head, Some(order[0]));
+        assert_eq!(store.recency.map(|(head, _)| head), Some(order[0]));
         assert_eq!(store.lru(), Some(order[2]));
         assert_eq!(store.insertion_slot(), order[2]);
         assert_eq!(store.len(), 3);

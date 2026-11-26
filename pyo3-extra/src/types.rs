@@ -17,27 +17,31 @@ pub fn initialize_sequence<T: pyo3::PyClass>(
         assert!(T::IS_SEQUENCE);
     }
     let ty = module.py().get_type::<T>();
-    #[cfg(Py_3_14)]
-    {
-        pyo3::types::PySequence::register::<T>(module.py())?;
-        // SAFETY: PyO3 owns this initialized heap type; its base is immutable.
-        if unsafe { pyo3::ffi::PyType_Freeze(ty.as_type_ptr()) } < 0 {
-            return Err(pyo3::PyErr::fetch(module.py()));
-        }
-    }
-    // SAFETY: the type is not yet published. Python <3.14 cannot freeze it
-    // after ABC registration, so repair PyO3's missing sequence-pattern flag.
-    #[cfg(not(Py_3_14))]
-    unsafe {
-        #[cfg(not(Py_GIL_DISABLED))]
-        {
-            (*ty.as_type_ptr()).tp_flags |= pyo3::ffi::Py_TPFLAGS_SEQUENCE;
-        }
-        #[cfg(Py_GIL_DISABLED)]
-        (*ty.as_type_ptr()).tp_flags.fetch_or(
-            pyo3::ffi::Py_TPFLAGS_SEQUENCE,
-            core::sync::atomic::Ordering::Relaxed,
-        );
+    std::cfg_select! {
+        Py_3_14 => {
+            pyo3::types::PySequence::register::<T>(module.py())?;
+            // SAFETY: PyO3 owns this initialized heap type; its base is immutable.
+            if unsafe { pyo3::ffi::PyType_Freeze(ty.as_type_ptr()) } < 0 {
+                return Err(pyo3::PyErr::fetch(module.py()));
+            }
+        },
+        Py_GIL_DISABLED => {
+            // SAFETY: the type is not yet published. Python <3.14 cannot freeze it
+            // after ABC registration, so repair PyO3's missing sequence-pattern flag.
+            unsafe {
+                (*ty.as_type_ptr()).tp_flags.fetch_or(
+                    pyo3::ffi::Py_TPFLAGS_SEQUENCE,
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        },
+        _ => {
+            // SAFETY: the type is not yet published. Python <3.14 cannot freeze it
+            // after ABC registration, so repair PyO3's missing sequence-pattern flag.
+            unsafe {
+                (*ty.as_type_ptr()).tp_flags |= pyo3::ffi::Py_TPFLAGS_SEQUENCE;
+            }
+        },
     }
     Ok(())
 }

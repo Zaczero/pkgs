@@ -1,4 +1,21 @@
+use std::fmt;
+
 use thiserror::Error;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Coordinate {
+    Latitude,
+    Longitude,
+}
+
+impl fmt::Display for Coordinate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Latitude => "latitude",
+            Self::Longitude => "longitude",
+        })
+    }
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum PolylineError {
@@ -13,12 +30,12 @@ pub(crate) enum PolylineError {
     )]
     CoordinateOutOfRange {
         index: usize,
-        coordinate: &'static str,
+        coordinate: Coordinate,
     },
     #[error("{coordinate} delta at index {index} must fit in signed 32 bits")]
     CoordinateDeltaOutOfRange {
         index: usize,
-        coordinate: &'static str,
+        coordinate: Coordinate,
     },
     #[error("polyline byte 0x{byte:02x} at index {index} is outside the encoded range")]
     InvalidPolylineByte { index: usize, byte: u8 },

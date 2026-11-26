@@ -327,7 +327,7 @@ impl Totals {
             );
             moments.log_bias += (comparison.estimate / truth).ln() / count;
             flagged |= comparison.correlated;
-            if let Some(interval) = comparison.interval {
+            if let Some(interval) = comparison.verdict.interval() {
                 covered &= interval.lower <= truth && interval.upper >= truth;
                 if interval.lower > 0.0 {
                     moments.log_width += (interval.upper / interval.lower).ln();
@@ -337,12 +337,12 @@ impl Totals {
                         .expect("calibration count fits usize");
                 }
                 wrong |= comparison.denominator.is_some()
-                    && ((comparison.decision == Decision::Less && truth >= 1.0)
-                        || (comparison.decision == Decision::More && truth <= 1.0));
+                    && ((comparison.verdict.decision() == Decision::Less && truth >= 1.0)
+                        || (comparison.verdict.decision() == Decision::More && truth <= 1.0));
                 if comparison.numerator == 1 && comparison.denominator == Some(0) {
-                    detected = comparison.decision == Decision::Less;
+                    detected = comparison.verdict.decision() == Decision::Less;
                 }
-            } else if comparison.decision == Decision::Insufficient {
+            } else if comparison.verdict.decision() == Decision::Insufficient {
                 insufficient = true;
             } else {
                 unbounded = true;

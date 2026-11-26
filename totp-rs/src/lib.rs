@@ -11,7 +11,7 @@ mod time;
 mod totp;
 
 use std::ascii::Char;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -41,17 +41,17 @@ fn parse_secret<'a>(secret: &'a Bound<'_, PyAny>) -> PyResult<Secret<'a>> {
     ))
 }
 
-const MODULUS_BY_DIGITS: [NonZeroU32; 10] = {
-    let mut table = [NonZeroU32::MIN; 10];
-    let mut value = 1;
-    let mut digits = 0;
-    while let Some(slot) = table.get_mut(digits) {
+const MODULUS_BY_DIGITS: [NonZeroU32; 9] = {
+    let mut table = [NonZeroU32::MIN; 9];
+    let mut value = 10;
+    let mut index = 0;
+    while let Some(slot) = table.get_mut(index) {
         *slot = match NonZeroU32::new(value) {
             Some(value) => value,
             None => panic!("decimal modulus must be non-zero"),
         };
-        digits += 1;
-        if digits < table.len() {
+        index += 1;
+        if index < table.len() {
             value *= 10;
         }
     }
@@ -60,24 +60,30 @@ const MODULUS_BY_DIGITS: [NonZeroU32; 10] = {
 
 #[derive(Clone, Copy)]
 struct Digits {
-    count: u8,
+    count: NonZeroU8,
     modulus: NonZeroU32,
 }
 
 const fn admit_digits(count: u8) -> Result<Digits, TotpError> {
-    let Some(&modulus) = MODULUS_BY_DIGITS.get(count as usize) else {
+    let Some(nonzero) = NonZeroU8::new(count) else {
         return Err(TotpError::DigitsOutOfRange { digits: count });
     };
-    if count == 0 {
+    let Some(index) = count.checked_sub(1) else {
         return Err(TotpError::DigitsOutOfRange { digits: count });
-    }
-    Ok(Digits { count, modulus })
+    };
+    let Some(&modulus) = MODULUS_BY_DIGITS.get(index as usize) else {
+        return Err(TotpError::DigitsOutOfRange { digits: count });
+    };
+    Ok(Digits {
+        count: nonzero,
+        modulus,
+    })
 }
 
 fn format_code_py(py: Python<'_>, mut code: u32, digits: Digits) -> PyResult<Py<PyString>> {
     // The finite decimal alphabet carries ASCII validity into the direct writer.
     const DECIMAL: &[Char; 10] = b"0123456789".as_ascii().unwrap();
-    PyString::new_ascii_with(py, usize::from(digits.count), |characters| {
+    PyString::new_ascii_with(py, NonZeroUsize::from(digits.count).get(), |characters| {
         for character in characters.iter_mut().rev() {
             *character = *DECIMAL
                 .get((code % 10) as usize)
@@ -92,7 +98,7 @@ fn format_code_py(py: Python<'_>, mut code: u32, digits: Digits) -> PyResult<Py<
 fn parse_code_str(code: &str, digits: Digits) -> Option<u32> {
     let mut value = 0_u32;
     let mut decimal = code.bytes().filter(u8::is_ascii_digit);
-    for _ in 0..digits.count {
+    for _ in 0..digits.count.get() {
         let digit = decimal
             .next()?
             .checked_sub(b'0')
@@ -104,30 +110,31 @@ fn parse_code_str(code: &str, digits: Digits) -> Option<u32> {
 
 enum Code<'a> {
     Text(&'a str),
-    Parsed(Option<u32>),
+    Value(u32),
+    Invalid,
 }
 
 impl Code<'_> {
     fn parse(self, digits: Digits) -> Option<u32> {
         match self {
             Self::Text(text) => parse_code_str(text, digits),
-            Self::Parsed(value) => value,
+            Self::Value(value) => Some(value),
+            Self::Invalid => None,
         }
     }
 }
 
 fn parse_code_py<'a>(code: &'a Bound<'_, PyAny>, digits: Digits) -> PyResult<Code<'a>> {
     if let Ok(value) = code.cast::<PyString>() {
-        return Ok(value.to_str().map_or(Code::Parsed(None), Code::Text));
+        return Ok(value.to_str().map_or(Code::Invalid, Code::Text));
     }
 
     if let Ok(value) = code.cast::<PyInt>() {
-        return Ok(Code::Parsed(
-            value
-                .extract::<u32>()
-                .ok()
-                .filter(|&value| value < digits.modulus.get()),
-        ));
+        return Ok(value
+            .extract::<u32>()
+            .ok()
+            .filter(|&value| value < digits.modulus.get())
+            .map_or(Code::Invalid, Code::Value));
     }
 
     Err(PyTypeError::new_err("code must be a string or an integer"))

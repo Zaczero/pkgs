@@ -19,6 +19,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 statrs = { version = "0.19", default-features = false }
 unicode-width = "0.2"
+zerocopy.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

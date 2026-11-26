@@ -3,7 +3,7 @@
 use std::ascii::Char;
 
 use crate::constants::{ASCII_OFFSET, CHUNK_BITS, CHUNK_MASK, CONTINUATION_BIT, PrecisionScale};
-use crate::errors::PolylineError;
+use crate::errors::{Coordinate, PolylineError};
 use crate::zigzag::zigzag_encode;
 
 /// Admits the protocol's ASCII offset without a dependent alphabet-table load.
@@ -30,7 +30,7 @@ fn encode_coordinate(
     scale: f64,
     previous: i32,
     index: usize,
-    coordinate: &'static str,
+    coordinate: Coordinate,
 ) -> Result<i32, PolylineError> {
     let scaled = coordinate_value * scale;
     let rounded = scaled.round();
@@ -81,7 +81,7 @@ impl Encoder {
             self.scale,
             self.last_lat,
             index,
-            "latitude",
+            Coordinate::Latitude,
         )?;
         self.last_lon = encode_coordinate(
             &mut self.out,
@@ -89,7 +89,7 @@ impl Encoder {
             self.scale,
             self.last_lon,
             index,
-            "longitude",
+            Coordinate::Longitude,
         )?;
         Ok(())
     }

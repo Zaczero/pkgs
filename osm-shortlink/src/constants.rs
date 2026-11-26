@@ -13,17 +13,34 @@ pub(crate) const Y_SCALE: f64 = ((u32::MAX as f64) + 1.0) / 180.0;
 pub(crate) const X_SCALE_INV: f64 = 360.0 / (u32::MAX as f64 + 1.0);
 pub(crate) const Y_SCALE_INV: f64 = 180.0 / (u32::MAX as f64 + 1.0);
 
-pub(crate) const DECODE_INVALID: u8 = 0xFF;
-pub(crate) const DECODE_OFFSET: u8 = 0xFE;
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct DecodeByte(u8);
 
-// LUT mapping ASCII byte -> packed (x_chunk | (y_chunk << 3)).
-// Special values:
-// - DECODE_INVALID: not a valid shortlink character
-// - DECODE_OFFSET: '-' or '=' offset (legacy) character
-pub(crate) const DECODE_LUT: [u8; 256] = {
-    let mut lut = [DECODE_INVALID; 256];
-    *lut.get_mut(b'-' as usize).unwrap() = DECODE_OFFSET;
-    *lut.get_mut(b'=' as usize).unwrap() = DECODE_OFFSET;
+pub(crate) enum DecodeSymbol {
+    Invalid,
+    Offset,
+    Packed(u8),
+}
+
+impl DecodeByte {
+    const INVALID: Self = Self(0xFF);
+    const OFFSET: Self = Self(0xFE);
+
+    pub(crate) const fn decode(self) -> DecodeSymbol {
+        match self.0 {
+            0xFF => DecodeSymbol::Invalid,
+            0xFE => DecodeSymbol::Offset,
+            packed => DecodeSymbol::Packed(packed),
+        }
+    }
+}
+
+// LUT mapping ASCII byte -> packed (x_chunk | (y_chunk << 3)), or a sentinel.
+pub(crate) const DECODE_LUT: [DecodeByte; 256] = {
+    let mut lut = [DecodeByte::INVALID; 256];
+    *lut.get_mut(b'-' as usize).unwrap() = DecodeByte::OFFSET;
+    *lut.get_mut(b'=' as usize).unwrap() = DecodeByte::OFFSET;
 
     let mut i = 0;
     while let Some(&byte) = CHARSET.get(i) {
@@ -33,7 +50,7 @@ pub(crate) const DECODE_LUT: [u8; 256] = {
         let packed = x_chunk | (y_chunk << 3);
 
         *lut.get_mut(byte.to_u8() as usize)
-            .expect("alphabet byte fits lookup table") = packed;
+            .expect("alphabet byte fits lookup table") = DecodeByte(packed);
         i += 1;
     }
 

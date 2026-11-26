@@ -259,10 +259,14 @@ impl Result {
             5
         } else if comparisons
             .clone()
-            .any(|c| c.interval.is_some_and(|i| i.lower > 1.0 + margin))
+            .any(|c| c.verdict.interval().is_some_and(|i| i.lower > 1.0 + margin))
         {
             4
-        } else if comparisons.all(|c| c.interval.is_some_and(|i| i.upper <= 1.0 + margin)) {
+        } else if comparisons.all(|c| {
+            c.verdict
+                .interval()
+                .is_some_and(|i| i.upper <= 1.0 + margin)
+        }) {
             0
         } else {
             5
@@ -752,6 +756,13 @@ fn protocol(options: &Cli, runner: &Runner) -> io::Result<Protocol> {
     })
 }
 
+fn fixed_runs(options: &Cli) -> Option<usize> {
+    options
+        .runs
+        .map(std::num::NonZeroUsize::get)
+        .or_else(|| options.once.then_some(1))
+}
+
 pub(crate) fn run(options: Cli) -> std::result::Result<(Result, Cli), Failure> {
     let (commands, shell) = commands(&options).map_err(Failure::Usage)?;
     runner::check_jobserver().map_err(Failure::Usage)?;
@@ -767,10 +778,7 @@ pub(crate) fn run(options: Cli) -> std::result::Result<(Result, Cli), Failure> {
     )
     .map_err(Failure::Usage)?;
     let capacity = storage.runs();
-    let fixed = options
-        .runs
-        .map(std::num::NonZeroUsize::get)
-        .or_else(|| options.once.then_some(1));
+    let fixed = fixed_runs(&options);
     let result = Result {
         schema: 2,
         version: env!("CARGO_PKG_VERSION"),

@@ -372,11 +372,8 @@ fn activity(out: &mut impl io::Write, activity: &Activity, width: usize) -> io::
             if task.samples.len() > 2 {
                 let percentages: Vec<_> = task
                     .samples
-                    .windows(2)
-                    .map(|pair| {
-                        let [first, last] = pair else {
-                            unreachable!("two samples")
-                        };
+                    .array_windows::<2>()
+                    .map(|[first, last]| {
                         100.0 * last.cpu_ticks.saturating_sub(first.cpu_ticks) as f64
                             / activity.clock_ticks_per_second as f64
                             / (last.elapsed_ns.saturating_sub(first.elapsed_ns) as f64 / 1e9)

@@ -91,9 +91,9 @@ fn admitted_plan_keeps_failure_when_task_detail_exhausts_allowance() {
         }
         if run == runs - 1 {
             reading.outcome = Outcome::Exit { code: 23 };
-            reading.diagnostics.first = vec![b'h'; 32 * 1024];
-            reading.diagnostics.last = VecDeque::from(vec![b't'; 32 * 1024]);
-            reading.diagnostics.omitted_bytes = 17;
+            reading.diagnostics.push(&vec![b'h'; 32 * 1024]);
+            reading.diagnostics.push(&vec![b'x'; 17]);
+            reading.diagnostics.push(&vec![b't'; 32 * 1024]);
         }
         storage.retain(&mut reading);
         if run < 2 {
@@ -126,8 +126,11 @@ fn admitted_plan_keeps_failure_when_task_detail_exhausts_allowance() {
         .observation()
         .expect("collected");
     assert!(matches!(last.outcome, Outcome::Exit { code: 23 }));
-    assert_eq!(last.diagnostics.first, vec![b'h'; 32 * 1024]);
-    assert_eq!(last.diagnostics.last, VecDeque::from(vec![b't'; 32 * 1024]));
+    assert_eq!(last.diagnostics.first(), vec![b'h'; 32 * 1024]);
+    assert_eq!(
+        last.diagnostics.last(),
+        Some(&VecDeque::from(vec![b't'; 32 * 1024]))
+    );
     assert_eq!(last.diagnostics.omitted_bytes, 17);
 }
 

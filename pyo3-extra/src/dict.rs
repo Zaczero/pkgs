@@ -83,22 +83,19 @@ impl<'py, const N: usize> DictEntryBuf<'py, N> {
     #[inline]
     pub fn into_dict(self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let len = self.len;
+        let keys_init = self.keys.get(..len).unwrap_or(&[]);
         // SAFETY: `keys[..len]` were initialized by `push_*`.
-        let keys = unsafe {
-            std::slice::from_raw_parts(self.keys.as_ptr().cast::<Borrowed<'_, 'py, PyAny>>(), len)
-        };
+        let keys = unsafe { keys_init.assume_init_ref() };
         let mut borrowed_values = [const { MaybeUninit::<Borrowed<'_, 'py, PyAny>>::uninit() }; N];
-        for (dst, src) in borrowed_values.iter_mut().zip(self.values.iter()).take(len) {
-            // SAFETY: `src` is within `0..len` and therefore initialized.
-            dst.write(unsafe { src.assume_init_ref() }.as_borrowed());
+        let values_init = self.values.get(..len).unwrap_or(&[]);
+        // SAFETY: `values[..len]` were initialized by `push_*`.
+        let values_ref = unsafe { values_init.assume_init_ref() };
+        for (dst, src) in borrowed_values.iter_mut().zip(values_ref) {
+            dst.write(src.as_borrowed());
         }
+        let borrowed_init = borrowed_values.get(..len).unwrap_or(&[]);
         // SAFETY: `borrowed_values[..len]` were initialized in the loop above.
-        let values = unsafe {
-            std::slice::from_raw_parts(
-                borrowed_values.as_ptr().cast::<Borrowed<'_, 'py, PyAny>>(),
-                len,
-            )
-        };
+        let values = unsafe { borrowed_init.assume_init_ref() };
         PyDict::from_borrowed_items(py, keys, values)
     }
 }
@@ -111,10 +108,10 @@ impl<const N: usize> Default for DictEntryBuf<'_, N> {
 
 impl<const N: usize> Drop for DictEntryBuf<'_, N> {
     fn drop(&mut self) {
-        for slot in self.values.iter_mut().take(self.len) {
+        if let Some(initialized) = self.values.get_mut(..self.len) {
             // SAFETY: `values[..self.len]` were initialized by `push_*`.
             unsafe {
-                slot.assume_init_drop();
+                initialized.assume_init_drop();
             }
         }
     }
