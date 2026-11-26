@@ -14,10 +14,6 @@ use crate::{
     require_geojson_crs,
 };
 
-#[expect(
-    clippy::used_underscore_items,
-    reason = "the leading underscore is the Python convention for a module-private helper, and pickle stores these names in its stream, so the name is a wire contract rather than a Rust style choice"
-)]
 #[pymethods]
 impl PyGeometry {
     #[new]

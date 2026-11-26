@@ -116,10 +116,6 @@ fn shapely_wkb_batch<'py>(
     ))
 }
 
-#[expect(
-    clippy::used_underscore_items,
-    reason = "the leading underscore is the Python convention for a module-private helper, and pickle stores these names in its stream, so the name is a wire contract rather than a Rust style choice"
-)]
 #[pymethods]
 impl PyGeometryArray {
     /// Estimate one conformal metric CRS for all present rows.

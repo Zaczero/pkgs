@@ -58,11 +58,9 @@ fn shared_segment_part_rejects_collinear_point_touch() {
     assert!(shared_segment_part(left, right).is_none());
 }
 
-/// The closest pair of two non-intersecting segments can be an EDGE-INTERIOR
-/// foot, not a vertex: a vertical stub above the middle of a horizontal
-/// segment witnesses at the perpendicular foot (5, 0), which is interior to
-/// the horizontal segment.
-
+/// The crossing is the nearest-even rounding of the exact point. Interpolating
+/// from a binary64 fraction places this pair at `(-0.333_333_333_333_333_37,
+/// 0.833_333_333_333_333_3)`, an ulp off on both axes.
 #[test]
 fn segment_cross_point_is_the_correctly_rounded_crossing() {
     // Exactly (-1/3, 5/6).

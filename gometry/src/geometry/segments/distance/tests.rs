@@ -73,10 +73,6 @@ fn segment_nearest_points_uses_intersection_for_crossing() {
     assert_eq!(left, right);
 }
 
-/// The crossing is the nearest-even rounding of the exact point. Interpolating
-/// from a binary64 fraction places this pair at `(-0.333_333_333_333_333_37,
-/// 0.833_333_333_333_333_3)`, an ulp off on both axes.
-
 #[test]
 fn squared_distance_intervals_contain_the_exact_stored_double_distance() {
     let left = XY::new(

@@ -694,10 +694,6 @@ impl PyGeometryArray {
     ///
     /// The array's row count determines the expected mask length. The mask's
     /// length hint is ignored; its iterator supplies the values.
-    #[expect(
-        clippy::used_underscore_items,
-        reason = "the pandas bridge calls this private helper to attach a validity mask without rebuilding storage"
-    )]
     pub fn _with_missing(&self, mask: &Bound<'_, PyAny>) -> PyResult<Self> {
         let expected = self.len();
         let mask = crate::collect_bool_mask(mask, expected)?;
