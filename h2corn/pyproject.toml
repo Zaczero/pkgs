@@ -119,6 +119,7 @@ requires = ["maturin~=1.14"]
 build-backend = "maturin"
 
 [tool.maturin]
+editable-profile = "dev"
 include = [
   { path = "LICENSE*.md", format = "sdist" },
   { path = "rust-toolchain.toml", format = "sdist" },
@@ -164,3 +165,23 @@ convention = "google"
 # ConnectRPC supports protobuf-py's relocated well-known types.
 constraint-dependencies = ["protobuf-py<0.7"]
 sources = { pyo3stubs = { path = "../pyo3stubs", editable = true }, benchroom = { path = "../benchroom", editable = true } }
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "Cargo.toml" },
+  { file = "build.rs" },
+  { file = "src/**/*.rs" },
+  { file = "python/h2corn/**/*.py" },
+  { file = "python/h2corn/**/*.pyi" },
+  { file = "python/h2corn/py.typed" },
+  { file = "../Cargo.toml" },
+  { file = "../Cargo.lock" },
+  { file = "../.cargo/config.toml" },
+  { file = "../pyo3-extra/**/*" },
+  { file = "../vendor/pyo3/**/*" },
+  { env = "MATURIN_PEP517_ARGS" },
+  { env = "CARGO_BUILD_TARGET" },
+  { env = "RUSTFLAGS" },
+  { env = "CARGO_ENCODED_RUSTFLAGS" },
+  { env = "PYO3_PYTHON" },
+  { env = "PYO3_CONFIG_FILE" },
+]

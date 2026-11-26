@@ -1,5 +1,3 @@
-cargo-features = ["profile-rustflags"]
-
 [workspace]
 resolver = "3"
 members = [
@@ -21,6 +19,24 @@ exclude = ["vendor"]
 [workspace.package]
 edition = "2024"
 publish = false
+
+[workspace.metadata.build-offload]
+# Documentation, Python wrappers, tests, wheels and measurement outputs are
+# consumed on the caller, not by rustc.
+exclude = [
+  "gometry/dist",
+  "gometry/docs",
+  "gometry/python",
+  "gometry/site",
+  "gometry/spec",
+  "gometry/tests",
+  "h2corn/assets",
+  "h2corn/bench",
+  "h2corn/dist",
+  "h2corn/python",
+  "h2corn/site",
+  "h2corn/tests",
+]
 
 [workspace.dependencies]
 anstream = "1.0"
@@ -204,13 +220,11 @@ unused_lifetimes = "warn"
 
 [profile.dev]
 debug = "line-tables-only"
-split-debuginfo = "unpacked"
+split-debuginfo = "off"
 
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
-# Cargo's wildcard excludes workspace members, including our native helpers.
-rustflags = ["--cap-lints", "allow"]
 
 # Keep gometry's CMake-built native dependencies optimized and debug-free,
 # which also makes their CMake builds Release-type. `trim-paths` hands Cargo's path
@@ -234,9 +248,6 @@ trim-paths = "all"
 lto = "thin"
 debug = "line-tables-only"
 trim-paths = "all"
-
-[profile.release.package."*"]
-rustflags = ["--cap-lints", "allow"]
 
 # Local profiling keeps release code generation and full source-level DWARF.
 [profile.profiling]
