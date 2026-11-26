@@ -167,11 +167,8 @@ fn start_task(
     args: AppCallArgs,
     slot: &Arc<TaskSlot<Result<(), H2CornError>, RequestTaskGuard>>,
 ) -> PyResult<()> {
-    let args = args.build(py, shard)?;
     let (app, state) = shard.application_for_request(py)?;
-    if let Some(state) = state {
-        args.scope.set_item(pyo3::intern!(py, "state"), state)?;
-    }
+    let args = args.build(py, shard, state)?;
     // pyo3's tuple `call1` moves the owned bounds straight into an
     // offset-flag `PyObject_Vectorcall` — no Python tuple, no extra
     // refcount traffic.

@@ -46,6 +46,7 @@ use crate::http::app::HttpSendWaiter;
 use crate::http::header::{
     ApplicationResponseField, RESPONSE_DEFAULT_BUILTIN_SLOTS, ResponseConnectionDirective,
     application_response_field, protocol_token_is_valid, split_commas_bytes,
+    trailer_field_name_is_forbidden,
 };
 #[cfg(unix)]
 use crate::http::pathsend::read_at;
@@ -55,7 +56,7 @@ use crate::http::types::{
 };
 use crate::pyapi::errors::into_pyerr;
 use crate::pyloop::{
-    PumpEvent, ResolveOp, ResolvePayload, Shard, new_rust_future, observe_waiter, runtime,
+    ResolveOp, ResolvePayload, Shard, WeakShard, new_rust_future, spawn_observed_waiter,
 };
 use crate::runtime::H2InputCredit;
 use crate::websocket::{
@@ -95,23 +96,23 @@ macro_rules! asgi_outbound_types {
 
         impl AsgiMessage<'_> {
             fn $interned(&self) -> Option<$name> {
+                static INTERNED: pyo3::sync::PyOnceLock<Box<[(Py<PyString>, $name)]>> =
+                    pyo3::sync::PyOnceLock::new();
                 let py = self.message_type.py();
                 let message_type = self.message_type.as_ptr();
-                $(
-                    $(#[$attr])*
-                    {
-                        static CELL: pyo3::sync::PyOnceLock<Py<PyString>> =
-                            pyo3::sync::PyOnceLock::new();
-                        if ptr::eq(
-                            message_type,
-                            CELL.get_or_init(py, || PyString::intern(py, $wire).unbind())
-                                .bind(py)
-                                .as_ptr(),
-                        ) {
-                            return Some($name::$variant);
-                        }
+                let table = INTERNED.get_or_init(py, || {
+                    let mut entries = Vec::new();
+                    $(
+                        $(#[$attr])*
+                        entries.push((PyString::intern(py, $wire).unbind(), $name::$variant));
+                    )+
+                    entries.into_boxed_slice()
+                });
+                for (interned, variant) in table {
+                    if ptr::eq(message_type, interned.as_ptr()) {
+                        return Some(*variant);
                     }
-                )+
+                }
                 None
             }
 
@@ -434,21 +435,15 @@ impl<'py> AsgiMessage<'py> {
         )
     }
 
-    fn response_headers(&self, container: AsgiContainer) -> Result<ResponseHeaders, H2CornError> {
-        parse_headers(container, self.headers_item()?)
-    }
-
     fn application_response_headers(
         &self,
         container: AsgiContainer,
     ) -> Result<(ResponseHeaders, ResponseConnectionDirective), H2CornError> {
-        let mut headers = self.response_headers(container)?;
-        let control = validate_application_response_headers(&mut headers)?;
-        Ok((headers, control))
+        parse_application_response_headers(container, self.headers_item()?)
     }
 
     fn response_trailers(&self, container: AsgiContainer) -> Result<ResponseTrailers, H2CornError> {
-        ResponseTrailers::try_from(parse_headers(container, self.headers_item()?)?)
+        parse_response_trailers(container, self.headers_item()?)
     }
 
     fn status(&self, container: AsgiContainer) -> Result<HttpStatusCode, H2CornError> {
@@ -705,18 +700,24 @@ struct ReadyAwaitable {
 }
 
 impl ReadyAwaitable {
-    fn next_result(&mut self) -> PyResult<Py<PyAny>> {
+    fn next_result(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.result.take().map_or_else(
             || Err(PyRuntimeError::new_err("awaitable was already awaited")),
-            |result| Err(PyStopIteration::new_err((result,))),
+            |result| {
+                // ASGI inbound events are always dicts (never tuples or
+                // exceptions), so CPython sets `StopIteration.value` directly
+                // from the object without allocating a 1-element args tuple.
+                debug_assert!(result.bind(py).is_exact_instance_of::<PyDict>());
+                Err(PyStopIteration::new_err(result))
+            },
         )
     }
 }
 
 #[pymethods]
 impl ReadyAwaitable {
-    fn send(&mut self, _py: Python<'_>, _value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.next_result()
+    fn send(&mut self, py: Python<'_>, _value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.next_result(py)
     }
 
     fn close(&mut self) {
@@ -731,8 +732,8 @@ impl ReadyAwaitable {
         self_
     }
 
-    fn __next__(&mut self, _py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.next_result()
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.next_result(py)
     }
 }
 
@@ -740,7 +741,7 @@ impl ReadyAwaitable {
 ///
 /// Every successful ASGI `send()` resolves to `None`, so instead of building a
 /// fresh awaitable per send we hand out a reference to one cached instance per
-/// shard (see [`ready_none`]). It holds no state and takes `&self`, so sharing
+/// shard. It holds no state and takes `&self`, so sharing
 /// it is sound even under repeated or concurrent awaits (including across
 /// free-threaded shard threads): `__next__` just raises a bare `StopIteration`
 /// synchronously, with nothing to corrupt.
@@ -875,20 +876,13 @@ pub(crate) fn ready_awaitable(py: Python<'_>, result: Py<PyAny>) -> PyResult<Bou
     .into_any())
 }
 
-/// The shard's cached `None`-resolving awaitable, for a `send()` that
-/// completed synchronously. No allocation — just a new reference to the shared
-/// [`ReadyNone`] singleton.
-pub(crate) fn ready_none<'py>(py: Python<'py>, shard: &Shard) -> Bound<'py, PyAny> {
-    shard.ready_none().bind(py).clone().into_any()
-}
-
 #[expect(
     clippy::significant_drop_tightening,
     reason = "the receive guard travels with the event until it is committed or requeued"
 )]
 pub(crate) fn receive_or_await<'py, S>(
     py: Python<'py>,
-    shard: &crate::pyloop::WeakShard,
+    shard: &WeakShard,
     state: &Arc<Mutex<Requeueable<S>>>,
     build_event: fn(Python<'_>, &S::Event) -> PyResult<Py<PyAny>>,
     disconnected: impl FnOnce() -> S::Event,
@@ -918,10 +912,8 @@ where
     // pump requeues the in-flight event.
     let fut = new_rust_future(py, &shard)?;
     let waiter_fut = PyWeakrefReference::new(fut.bind(py).as_any())?.unbind();
-    let panic_fut = waiter_fut.clone_ref(py);
-    let waiter_shard = Arc::clone(&shard);
     let state = Arc::clone(state);
-    let join = runtime().spawn(async move {
+    let abort = spawn_observed_waiter(shard, waiter_fut, "receive waiter", async move {
         let mut guard = state.lock_owned().await;
         let wait_guard =
             wait_guard.or_else(|| guard.wait_signal().map(|signal| signal.begin_wait()));
@@ -931,17 +923,11 @@ where
             guard,
             build_event,
         }));
-        waiter_shard.push(PumpEvent::Resolve {
-            fut: waiter_fut,
-            payload,
-        });
-        // Completing the guard after push is the cancellation ordering
-        // handshake. Its Drop also runs when this waiter is aborted, so a
-        // producer can never wait forever on a stale "receive pending" bit.
-        drop(wait_guard);
+        // `spawn_observed_waiter` drops `wait_guard` strictly after pushing
+        // `PumpEvent::Resolve`, preserving the cancellation ordering handshake.
+        (payload, wait_guard)
     });
-    fut.get().set_abort(join.abort_handle());
-    observe_waiter(join, shard, panic_fut, "receive waiter");
+    fut.get().set_abort(abort);
     Ok(fut.into_bound(py).into_any())
 }
 
@@ -1022,28 +1008,175 @@ fn build_websocket_inbound_event_ref(
     Ok(dict.into_any().unbind())
 }
 
-fn parse_headers(
-    container: AsgiContainer,
-    value: Option<Bound<'_, PyAny>>,
-) -> Result<ResponseHeaders, H2CornError> {
-    let Some(value) = value else {
-        return Ok(ResponseHeaders::new());
-    };
+enum HeaderSink {
+    Application(ApplicationResponseHeaderBuilder),
+    Trailers(ResponseHeaders),
+}
 
-    if let Ok(list) = value.cast_exact::<PyList>()
-        && let Some(headers) = try_parse_exact_header_list(list)?
-    {
-        return Ok(headers);
+struct ApplicationResponseHeaderBuilder {
+    headers: ResponseHeaders,
+    directive: ResponseConnectionDirective,
+    has_upgrade: bool,
+}
+
+impl ApplicationResponseHeaderBuilder {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            headers: ResponseHeaders::with_capacity(capacity),
+            directive: ResponseConnectionDirective::default(),
+            has_upgrade: false,
+        }
     }
 
-    parse_header_iterable(container, &value)
+    fn push(
+        &mut self,
+        name: ResponseHeaderName,
+        value: ResponseHeaderValue,
+    ) -> Result<(), H2CornError> {
+        match application_response_field(name.as_bytes()) {
+            // Transport-owned fields. ASGI explicitly assigns
+            // `transfer-encoding` to the server, and the rest are hop-by-hop:
+            // an application may send any of them and the server removes them
+            // without comment.
+            ApplicationResponseField::TransferEncoding
+            | ApplicationResponseField::Te
+            | ApplicationResponseField::KeepAlive
+            | ApplicationResponseField::ProxyConnection => Ok(()),
+            ApplicationResponseField::Connection => {
+                for token in split_commas_bytes(value.as_bytes()).map(<[u8]>::trim_ascii) {
+                    match token {
+                        b"close" if self.directive != ResponseConnectionDirective::Upgrade => {
+                            self.directive = ResponseConnectionDirective::Close;
+                        },
+                        b"keep-alive" => {},
+                        b"upgrade" if self.directive != ResponseConnectionDirective::Close => {
+                            self.directive = ResponseConnectionDirective::Upgrade;
+                        },
+                        _ => return Err(HttpResponseError::InvalidResponseHeaderValue.into()),
+                    }
+                }
+                Ok(())
+            },
+            ApplicationResponseField::Upgrade => {
+                let valid = split_commas_bytes(value.as_bytes()).all(|token| {
+                    let token = token.trim_ascii();
+                    !token.is_empty() && protocol_token_is_valid(token)
+                });
+                if !valid || self.has_upgrade {
+                    return Err(HttpResponseError::InvalidResponseHeaderValue.into());
+                }
+                self.has_upgrade = true;
+                self.headers.push((name, value));
+                Ok(())
+            },
+            ApplicationResponseField::Other => {
+                if name.as_bytes() == b"trailer" {
+                    // The ASGI trailers extension puts semantic announcement
+                    // policy in the framework. Only its list grammar belongs
+                    // to the server; actual trailer fields stay separately
+                    // validated by ResponseTrailers.
+                    let valid = split_commas_bytes(value.as_bytes()).all(|field| {
+                        let field = field.trim_ascii();
+                        !field.is_empty() && protocol_token_is_valid(field)
+                    });
+                    if !valid {
+                        return Ok(());
+                    }
+                }
+                self.headers.push((name, value));
+                Ok(())
+            },
+        }
+    }
+
+    fn finish(self) -> Result<(ResponseHeaders, ResponseConnectionDirective), H2CornError> {
+        if (self.directive == ResponseConnectionDirective::Upgrade) != self.has_upgrade {
+            return Err(HttpResponseError::InvalidResponseHeaderValue.into());
+        }
+        Ok((self.headers, self.directive))
+    }
+}
+
+impl HeaderSink {
+    fn push(
+        &mut self,
+        name: ResponseHeaderName,
+        value: ResponseHeaderValue,
+    ) -> Result<(), H2CornError> {
+        match self {
+            Self::Application(builder) => builder.push(name, value),
+            Self::Trailers(headers) => {
+                if trailer_field_name_is_forbidden(name.as_bytes()) {
+                    return Err(HttpResponseError::InvalidResponseTrailerField.into());
+                }
+                headers.push((name, value));
+                Ok(())
+            },
+        }
+    }
+}
+
+fn parse_application_response_headers(
+    container: AsgiContainer,
+    value: Option<Bound<'_, PyAny>>,
+) -> Result<(ResponseHeaders, ResponseConnectionDirective), H2CornError> {
+    let Some(value) = value else {
+        return Ok((
+            ResponseHeaders::new(),
+            ResponseConnectionDirective::default(),
+        ));
+    };
+    if let Ok(list) = value.cast_exact::<PyList>() {
+        let capacity = list
+            .len()
+            .checked_add(RESPONSE_DEFAULT_BUILTIN_SLOTS)
+            .unwrap_or_else(|| list.len());
+        let mut sink =
+            HeaderSink::Application(ApplicationResponseHeaderBuilder::with_capacity(capacity));
+        if try_parse_exact_header_list(list, &mut sink)? {
+            let HeaderSink::Application(builder) = sink else {
+                unreachable!("application sink stays application")
+            };
+            return builder.finish();
+        }
+    }
+    let mut sink = HeaderSink::Application(ApplicationResponseHeaderBuilder::with_capacity(0));
+    parse_header_iterable(container, &value, &mut sink)?;
+    let HeaderSink::Application(builder) = sink else {
+        unreachable!("application sink stays application")
+    };
+    builder.finish()
+}
+
+fn parse_response_trailers(
+    container: AsgiContainer,
+    value: Option<Bound<'_, PyAny>>,
+) -> Result<ResponseTrailers, H2CornError> {
+    let Some(value) = value else {
+        return Ok(ResponseTrailers::new());
+    };
+    if let Ok(list) = value.cast_exact::<PyList>() {
+        let mut sink = HeaderSink::Trailers(ResponseHeaders::with_capacity(list.len()));
+        if try_parse_exact_header_list(list, &mut sink)? {
+            let HeaderSink::Trailers(headers) = sink else {
+                unreachable!("trailer sink stays trailers")
+            };
+            return Ok(ResponseTrailers::from_validated(headers));
+        }
+    }
+    let mut sink = HeaderSink::Trailers(ResponseHeaders::new());
+    parse_header_iterable(container, &value, &mut sink)?;
+    let HeaderSink::Trailers(headers) = sink else {
+        unreachable!("trailer sink stays trailers")
+    };
+    Ok(ResponseTrailers::from_validated(headers))
 }
 
 fn parse_header_iterable(
     container: AsgiContainer,
     value: &Bound<'_, PyAny>,
-) -> Result<ResponseHeaders, H2CornError> {
-    let mut headers = ResponseHeaders::new();
+    sink: &mut HeaderSink,
+) -> Result<(), H2CornError> {
     let items = value.try_iter().map_err(|_| {
         field_type_error(
             container,
@@ -1086,44 +1219,41 @@ fn parse_header_iterable(
                 field_type_error(container, "headers", "two-item (bytes, bytes) pairs", &item)
             })?
             .to_owned();
-        let name = PyBackedBytes::from(name);
-        let value = PyBackedBytes::from(value);
-        headers.push(parse_response_header(name, value)?);
+        let (name, value) =
+            parse_response_header(PyBackedBytes::from(name), PyBackedBytes::from(value))?;
+        sink.push(name, value)?;
     }
-    Ok(headers)
+    Ok(())
 }
 
 fn try_parse_exact_header_list(
     list: &Bound<'_, PyList>,
-) -> Result<Option<ResponseHeaders>, H2CornError> {
-    let entries = list.len();
-    let capacity = entries
-        .checked_add(RESPONSE_DEFAULT_BUILTIN_SLOTS)
-        .unwrap_or(entries);
-    let mut headers = ResponseHeaders::with_capacity(capacity);
+    sink: &mut HeaderSink,
+) -> Result<bool, H2CornError> {
     for item in list.iter() {
         let Ok(tuple) = item.cast_exact::<pyo3::types::PyTuple>() else {
-            return Ok(None);
+            return Ok(false);
         };
         let mut pair = tuple.iter_borrowed();
         let (Some(name), Some(value), None) = (pair.next(), pair.next(), pair.next()) else {
-            return Ok(None);
+            return Ok(false);
         };
         let Ok(name) = name
             .cast_exact::<PyBytes>()
             .map(|bytes| PyBackedBytes::from(bytes.to_owned()))
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let Ok(value) = value
             .cast_exact::<PyBytes>()
             .map(|bytes| PyBackedBytes::from(bytes.to_owned()))
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        headers.push(parse_response_header(name, value)?);
+        let (name, value) = parse_response_header(name, value)?;
+        sink.push(name, value)?;
     }
-    Ok(Some(headers))
+    Ok(true)
 }
 
 fn parse_response_header(
@@ -1135,76 +1265,6 @@ fn parse_response_header(
     let value = ResponseHeaderValue::from_python(value)
         .ok_or_else(|| H2CornError::from(HttpResponseError::InvalidResponseHeaderValue))?;
     Ok((name, value))
-}
-
-fn validate_application_response_headers(
-    headers: &mut ResponseHeaders,
-) -> Result<ResponseConnectionDirective, H2CornError> {
-    let mut directive = ResponseConnectionDirective::default();
-    let mut has_upgrade = false;
-    let mut invalid = false;
-
-    headers.retain(|(name, value)| {
-        match application_response_field(name.as_bytes()) {
-            // Transport-owned fields. ASGI explicitly assigns
-            // `transfer-encoding` to the server, and the rest are hop-by-hop:
-            // an application may send any of them and the server removes them
-            // without comment.
-            ApplicationResponseField::TransferEncoding
-            | ApplicationResponseField::Te
-            | ApplicationResponseField::KeepAlive
-            | ApplicationResponseField::ProxyConnection => false,
-            ApplicationResponseField::Connection => {
-                for token in split_commas_bytes(value.as_bytes()).map(<[u8]>::trim_ascii) {
-                    match token {
-                        b"close" if directive != ResponseConnectionDirective::Upgrade => {
-                            directive = ResponseConnectionDirective::Close;
-                        },
-                        b"keep-alive" => {},
-                        b"upgrade" if directive != ResponseConnectionDirective::Close => {
-                            directive = ResponseConnectionDirective::Upgrade;
-                        },
-                        _ => {
-                            invalid = true;
-                            return false;
-                        },
-                    }
-                }
-                false
-            },
-            ApplicationResponseField::Upgrade => {
-                let valid = split_commas_bytes(value.as_bytes()).all(|token| {
-                    let token = token.trim_ascii();
-                    !token.is_empty() && protocol_token_is_valid(token)
-                });
-                invalid |= !valid || has_upgrade;
-                has_upgrade = true;
-                valid
-            },
-            ApplicationResponseField::Other => {
-                if name.as_bytes() == b"trailer" {
-                    // The ASGI trailers extension puts semantic announcement
-                    // policy in the framework. Only its list grammar belongs
-                    // to the server; actual trailer fields stay separately
-                    // validated by ResponseTrailers.
-                    split_commas_bytes(value.as_bytes()).all(|field| {
-                        let field = field.trim_ascii();
-                        !field.is_empty() && protocol_token_is_valid(field)
-                    })
-                } else {
-                    true
-                }
-            },
-        }
-    });
-
-    // `retain` cannot carry an error. Recheck the observable facts after the
-    // one-pass transformation so invalid Connection/Upgrade syntax raises out
-    // of send(), rather than turning into an accidental strip.
-    if invalid || (directive == ResponseConnectionDirective::Upgrade) != has_upgrade {
-        return Err(HttpResponseError::InvalidResponseHeaderValue.into());
-    }
-    Ok(directive)
 }
 
 fn extract_payload_bytes(
@@ -1295,15 +1355,21 @@ where
 
 pub(crate) fn try_send_or_await<'py, T: Send + 'static>(
     py: Python<'py>,
-    shard: &Shard,
+    shard: &WeakShard,
+    ready_none: &Py<ReadyNone>,
     tx: &mpsc::Sender<T>,
     event: T,
 ) -> PyResult<Bound<'py, PyAny>> {
     match try_push(tx, event) {
-        // The uncontended send never needs an owned handle; only the
+        // The uncontended send never upgrades the weak shard; only the
         // backpressure arm, which spawns, does.
-        TryPush::Sent => Ok(ready_none(py, shard)),
-        TryPush::Full(event) => send_after_full(py, Arc::clone(shard), tx.clone(), event),
+        TryPush::Sent => Ok(ready_none.bind(py).clone().into_any()),
+        TryPush::Full(event) => {
+            let shard = shard
+                .upgrade()
+                .ok_or_else(|| into_pyerr(AsgiError::SendAfterClose))?;
+            send_after_full(py, shard, tx.clone(), event)
+        },
         TryPush::Closed(_) => Err(into_pyerr(AsgiError::SendAfterClose)),
     }
 }
@@ -1319,9 +1385,7 @@ where
 {
     let fut = new_rust_future(py, &shard)?;
     let waiter_fut = PyWeakrefReference::new(fut.bind(py).as_any())?.unbind();
-    let panic_fut = waiter_fut.clone_ref(py);
-    let waiter_shard = Arc::clone(&shard);
-    let join = runtime().spawn(async move {
+    let abort = spawn_observed_waiter(shard, waiter_fut, "send waiter", async move {
         let sent = deliver.await;
         let payload = ResolvePayload::Simple(Box::new(move |py| {
             if sent {
@@ -1330,13 +1394,9 @@ where
                 Err(into_pyerr(AsgiError::SendAfterClose))
             }
         }));
-        waiter_shard.push(PumpEvent::Resolve {
-            fut: waiter_fut,
-            payload,
-        });
+        (payload, ())
     });
-    fut.get().set_abort(join.abort_handle());
-    observe_waiter(join, shard, panic_fut, "send waiter");
+    fut.get().set_abort(abort);
     Ok(fut.into_bound(py).into_any())
 }
 

@@ -697,9 +697,11 @@ fn exact_header_list_reserves_all_builtin_default_slots() {
         // configured extras because their count belongs to configuration.
 
         let one = PyList::new(py, [(PyBytes::new(py, b"x-app"), PyBytes::new(py, b"one"))])?;
-        let mut headers = super::try_parse_exact_header_list(&one)
-            .expect("response header list parses")
-            .expect("exact list stays on the exact path");
+        let (mut headers, _) = super::parse_application_response_headers(
+            AsgiContainer::HttpResponseStart,
+            Some(one.clone().into_any()),
+        )
+        .expect("response header list parses");
         assert_eq!(headers.capacity(), headers.len() + 3);
         let allocation = headers.as_ptr();
         let defaults = ResponseHeaderConfig {
@@ -717,9 +719,11 @@ fn exact_header_list_reserves_all_builtin_default_slots() {
         // field allocation, and default preparation grows it once to the
         // four-field (320-byte) allocation. The production path above
         // must remain the no-growth counterpart of this control.
-        let mut old_capacity = super::try_parse_exact_header_list(&one)
-            .expect("response header list parses")
-            .expect("exact list stays on the exact path");
+        let (mut old_capacity, _) = super::parse_application_response_headers(
+            AsgiContainer::HttpResponseStart,
+            Some(one.into_any()),
+        )
+        .expect("response header list parses");
         old_capacity.shrink_to_fit();
         assert_eq!(old_capacity.capacity(), 1);
         let old_allocation = old_capacity.as_ptr();
@@ -739,9 +743,11 @@ fn exact_header_list_reserves_all_builtin_default_slots() {
             (PyBytes::new(py, b"date"), PyBytes::new(py, b"date")),
             (PyBytes::new(py, b"content-length"), PyBytes::new(py, b"3")),
         ])?;
-        let mut supplied = super::try_parse_exact_header_list(&supplied)
-            .expect("response header list parses")
-            .expect("exact list stays on the exact path");
+        let (mut supplied, _) = super::parse_application_response_headers(
+            AsgiContainer::HttpResponseStart,
+            Some(supplied.into_any()),
+        )
+        .expect("response header list parses");
         let allocation = supplied.as_ptr();
         let defaults = ResponseHeaderConfig::default();
         let mut scan = inspect_response_headers(&supplied);
@@ -752,9 +758,11 @@ fn exact_header_list_reserves_all_builtin_default_slots() {
         // Configured extras retain their existing exact reserve in the
         // default helper and are appended once, after application fields.
         let empty = PyList::empty(py);
-        let mut configured = super::try_parse_exact_header_list(&empty)
-            .expect("response header list parses")
-            .expect("exact list stays on the exact path");
+        let (mut configured, _) = super::parse_application_response_headers(
+            AsgiContainer::HttpResponseStart,
+            Some(empty.into_any()),
+        )
+        .expect("response header list parses");
         let defaults = ResponseHeaderConfig {
             server_header: None,
             date_header: false,

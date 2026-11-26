@@ -537,13 +537,15 @@ impl PyHttpReceive {
 #[pyclass(frozen, immutable_type, name = "_HttpSend", freelist = 64)]
 pub(crate) struct PyHttpSend {
     shard: WeakShard,
+    ready_none: Py<super::ReadyNone>,
     state: HttpSendState,
 }
 
 impl PyHttpSend {
-    pub(crate) fn new(shard: &Shard, state: HttpSendState) -> Self {
+    pub(crate) fn new(py: Python<'_>, shard: &Shard, state: HttpSendState) -> Self {
         Self {
             shard: Arc::downgrade(shard),
+            ready_none: shard.ready_none().clone_ref(py),
             state,
         }
     }
@@ -572,15 +574,20 @@ impl PyHttpSend {
                 });
             },
         };
-        let shard = self
-            .shard
-            .upgrade()
-            .ok_or_else(|| into_pyerr(AsgiError::SendAfterClose))?;
+        if self.shard.strong_count() == 0 {
+            return Err(into_pyerr(AsgiError::SendAfterClose));
+        }
         match self.state.push_or_forward(event) {
             HttpSendDisposition::Buffered | HttpSendDisposition::Sent => {
-                Ok(super::ready_none(py, &shard))
+                Ok(self.ready_none.bind(py).clone().into_any())
             },
-            HttpSendDisposition::Backpressured(waiter) => super::await_http_send(py, shard, waiter),
+            HttpSendDisposition::Backpressured(waiter) => {
+                let shard = self
+                    .shard
+                    .upgrade()
+                    .ok_or_else(|| into_pyerr(AsgiError::SendAfterClose))?;
+                super::await_http_send(py, shard, waiter)
+            },
             HttpSendDisposition::Closed => Err(into_pyerr(AsgiError::SendAfterClose)),
         }
     }

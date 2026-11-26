@@ -10,8 +10,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, wa
 
 use crate::bridge::{
     EventSource, RequestInputShared, Requeueable, WebSocketInboundEvent, WebSocketOutboundEvent,
-    build_websocket_inbound_event_ref, parse_websocket_outbound_event, ready_none,
-    receive_or_await,
+    build_websocket_inbound_event_ref, parse_websocket_outbound_event, receive_or_await,
+    try_send_or_await,
 };
 use crate::buffered_events::BufferedState;
 use crate::error::{AsgiError, WebSocketFrameKind};
@@ -439,6 +439,7 @@ impl PyWebSocketReceive {
 #[pyclass(frozen, immutable_type, name = "_WebSocketSend")]
 pub(crate) struct PyWebSocketSend {
     shard: WeakShard,
+    ready_none: Py<super::ReadyNone>,
     state: WebSocketSendState,
     tx: mpsc::Sender<WebSocketOutboundEvent>,
     /// Held here so `websocket.accept` can be checked against what the client
@@ -448,6 +449,7 @@ pub(crate) struct PyWebSocketSend {
 
 impl PyWebSocketSend {
     pub(crate) fn new(
+        py: Python<'_>,
         shard: &Shard,
         state: WebSocketSendState,
         tx: mpsc::Sender<WebSocketOutboundEvent>,
@@ -455,6 +457,7 @@ impl PyWebSocketSend {
     ) -> Self {
         Self {
             shard: Arc::downgrade(shard),
+            ready_none: shard.ready_none().clone_ref(py),
             state,
             tx,
             requested_subprotocols,
@@ -500,14 +503,13 @@ impl PyWebSocketSend {
             )
             .into_pyresult()?;
         }
-        let shard = self
-            .shard
-            .upgrade()
-            .ok_or_else(|| into_pyerr(AsgiError::SendAfterClose))?;
+        if self.shard.strong_count() == 0 {
+            return Err(into_pyerr(AsgiError::SendAfterClose));
+        }
         match self.state.push_or_forward(event) {
-            WebSocketSendDisposition::Buffered => Ok(ready_none(py, &shard)),
+            WebSocketSendDisposition::Buffered => Ok(self.ready_none.bind(py).clone().into_any()),
             WebSocketSendDisposition::Forward(event) => {
-                super::try_send_or_await(py, &shard, &self.tx, event)
+                try_send_or_await(py, &self.shard, &self.ready_none, &self.tx, event)
             },
             WebSocketSendDisposition::Closed => Err(into_pyerr(AsgiError::SendAfterClose)),
         }

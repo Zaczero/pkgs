@@ -97,16 +97,26 @@ impl AppCallArgs {
         })))
     }
 
-    pub(crate) fn build<'py>(self, py: Python<'py>, shard: &Shard) -> PyResult<BuiltAppCall<'py>> {
+    pub(crate) fn build<'py>(
+        self,
+        py: Python<'py>,
+        shard: &Shard,
+        state: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<BuiltAppCall<'py>> {
         match self {
-            Self::Http(call) => call.build(py, shard),
-            Self::WebSocket(call) => call.build(py, shard),
+            Self::Http(call) => call.build(py, shard, state),
+            Self::WebSocket(call) => call.build(py, shard, state),
         }
     }
 }
 
 impl HttpAppCall {
-    fn build<'py>(self, py: Python<'py>, shard: &Shard) -> PyResult<BuiltAppCall<'py>> {
+    fn build<'py>(
+        self,
+        py: Python<'py>,
+        shard: &Shard,
+        state: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<BuiltAppCall<'py>> {
         if let HttpRequestBody::Stream { disconnect, .. } = &self.body {
             // Connection/body ownership may need to cancel this app before it
             // reaches receive(). Publish pump ownership before constructing
@@ -114,7 +124,7 @@ impl HttpAppCall {
             // ordered behind eager-start side effects.
             disconnect.mark_app_started();
         }
-        let scope = build_http_scope(py, &self.ctx)?;
+        let scope = build_http_scope(py, &self.ctx, state)?;
         let receive = match self.body {
             HttpRequestBody::NoBody => PyHttpReceive::new_no_body(shard, self.send_state.clone()),
             HttpRequestBody::Single(body) => {
@@ -125,7 +135,7 @@ impl HttpAppCall {
             },
         };
         let receive = Py::new(py, receive)?.into_bound(py).into_any();
-        let send = Py::new(py, PyHttpSend::new(shard, self.send_state))?
+        let send = Py::new(py, PyHttpSend::new(py, shard, self.send_state))?
             .into_bound(py)
             .into_any();
         Ok(BuiltAppCall {
@@ -137,14 +147,19 @@ impl HttpAppCall {
 }
 
 impl WebSocketAppCall {
-    fn build<'py>(self, py: Python<'py>, shard: &Shard) -> PyResult<BuiltAppCall<'py>> {
-        let scope = build_websocket_scope(py, &self.ctx, self.subprotocols.as_ref())?;
+    fn build<'py>(
+        self,
+        py: Python<'py>,
+        shard: &Shard,
+        state: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<BuiltAppCall<'py>> {
+        let scope = build_websocket_scope(py, &self.ctx, self.subprotocols.as_ref(), state)?;
         let receive = Py::new(py, PyWebSocketReceive::new_stream(shard, self.receive))?
             .into_bound(py)
             .into_any();
         let send = Py::new(
             py,
-            PyWebSocketSend::new(shard, self.send_state, self.send, self.subprotocols),
+            PyWebSocketSend::new(py, shard, self.send_state, self.send, self.subprotocols),
         )?
         .into_bound(py)
         .into_any();

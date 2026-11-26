@@ -13,7 +13,8 @@ use crate::ascii;
 use crate::config::{ForwardedFields, ServerConfig};
 use crate::http::header_meta::{ProxyHeaderSlots, proxy_header_kind};
 pub(crate) use crate::http::scope::forwarded::{
-    ScopeHost, default_scope_view, resolve_scope_view, scope_view_with_defaults,
+    ResolvedScopeView, ScopeHost, default_scope_view, resolve_scope_view,
+    resolve_scope_view_for_asgi,
 };
 use crate::http::types::{
     BytesStr, HttpVersion, KnownRequestHeaderName, RequestHeaderNameRef, RequestHeaderRef,
@@ -64,20 +65,23 @@ fn decode_path(raw_path: &str) -> Cow<'_, str> {
 pub(crate) fn build_http_scope<'py>(
     py: Python<'py>,
     ctx: &RequestContext,
+    state: Option<Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    build_base_scope::<true>(py, ctx, http_scope_extensions(py, ctx)?, &[])
+    build_base_scope::<true>(py, ctx, http_scope_extensions(py, ctx)?, &[], state)
 }
 
 pub(crate) fn build_websocket_scope<'py>(
     py: Python<'py>,
     ctx: &RequestContext,
     requested_subprotocols: &[BytesStr],
+    state: Option<Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     build_base_scope::<false>(
         py,
         ctx,
         websocket_scope_extensions(py, ctx)?,
         requested_subprotocols,
+        state,
     )
 }
 
@@ -86,10 +90,15 @@ fn build_base_scope<'py, const IS_HTTP: bool>(
     ctx: &RequestContext,
     extensions: Bound<'py, PyDict>,
     websocket_subprotocols: &[BytesStr],
+    state: Option<Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let request = &ctx.request;
-    let (view, defaults, consumed_fields) =
-        scope_view_with_defaults(request, &ctx.connection.config, &ctx.connection.info);
+    let ResolvedScopeView {
+        view,
+        server_overridden,
+        client_overridden,
+        consumed_fields,
+    } = resolve_scope_view_for_asgi(request, &ctx.connection.config, &ctx.connection.info);
     let path_and_query = request.path_and_query().map_or("", BytesStr::as_str);
     let (raw_path, query) = path_and_query
         .split_once('?')
@@ -121,7 +130,7 @@ fn build_base_scope<'py, const IS_HTTP: bool>(
         if !view.root_path.is_empty() => {
             "root_path" => root_path_to_python(py, &ctx.connection.config, view.root_path.as_ref()),
         },
-        "server" => server_scope_value(py, ctx, view.server.clone(), view.server != defaults.server)?,
+        "server" => server_scope_value(py, ctx, view.server, server_overridden)?,
         "headers" => headers_to_python(
             py,
             &request.headers,
@@ -139,8 +148,11 @@ fn build_base_scope<'py, const IS_HTTP: bool>(
         if IS_HTTP => {
             "method" => method_to_python(py, &request.method),
         },
-        if let Some(client) = client_scope_value(py, ctx, view.client.clone(), view.client != defaults.client)? => {
+        if let Some(client) = client_scope_value(py, ctx, view.client, client_overridden)? => {
             "client" => client,
+        },
+        if let Some(state) = state => {
+            "state" => state,
         },
     }))
 }
@@ -217,44 +229,35 @@ fn http_scope_extensions<'py>(
     //
     // Conditional entries keep each capability in one place. `dict!` evaluates
     // conditions once and leaves values in omitted branches unevaluated.
-    let extensions = dict!(py, {
-        "http.response.pathsend" => empty_extension_params(py)?,
+    let empty = empty_extension_params(py)?;
+    Ok(dict!(py, {
+        "http.response.pathsend" => &empty,
         if cfg!(unix) => {
-            "http.response.zerocopysend" => empty_extension_params(py)?,
+            "http.response.zerocopysend" => &empty,
         },
         if ctx.request.accepts_trailers() => {
-            "http.response.trailers" => empty_extension_params(py)?,
+            "http.response.trailers" => &empty,
         },
         if ctx.request.http_version == HttpVersion::Http2 => {
-            "http.response.early_hint" => empty_extension_params(py)?,
+            "http.response.early_hint" => &empty,
         },
-    });
-    add_tls_extension(py, ctx, &extensions)?;
-    Ok(extensions)
+        if let Some(tls) = ctx.connection.tls_scope_extension(py)? => {
+            "tls" => tls,
+        },
+    }))
 }
 
 fn websocket_scope_extensions<'py>(
     py: Python<'py>,
     ctx: &RequestContext,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let extensions = dict!(py, {
-        "websocket.http.response" => empty_extension_params(py)?,
-    });
-    add_tls_extension(py, ctx, &extensions)?;
-    Ok(extensions)
-}
-
-/// Add `tls` when the connection has one — the extension requires the key to
-/// be absent, not empty, on a connection that is not TLS.
-fn add_tls_extension(
-    py: Python<'_>,
-    ctx: &RequestContext,
-    extensions: &Bound<'_, PyDict>,
-) -> PyResult<()> {
-    if let Some(tls) = ctx.connection.tls_scope_extension(py)? {
-        extensions.set_item(pyo3::intern!(py, "tls"), tls)?;
-    }
-    Ok(())
+    let empty = empty_extension_params(py)?;
+    Ok(dict!(py, {
+        "websocket.http.response" => &empty,
+        if let Some(tls) = ctx.connection.tls_scope_extension(py)? => {
+            "tls" => tls,
+        },
+    }))
 }
 
 fn asgi_scope_dict(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
@@ -274,9 +277,10 @@ pub(crate) fn headers_to_python<'py>(
     consumed_fields: ForwardedFields,
     proxy_headers: Option<&ProxyHeaderSlots>,
 ) -> PyResult<Bound<'py, PyList>> {
+    let known_names = cached_known_header_names(py);
     let to_python = |header: RequestHeaderRef<'_>| {
         (
-            header_name_to_python(py, header.name()),
+            header_name_to_python(py, known_names, header.name()),
             PyBytes::new(py, header.value()),
         )
     };
@@ -333,25 +337,34 @@ fn scope_type_to_python<const IS_HTTP: bool>(py: Python<'_>) -> Bound<'_, PyStri
 
 fn header_name_to_python<'py>(
     py: Python<'py>,
+    known_names: &'static [Py<PyBytes>; KnownRequestHeaderName::COUNT],
     name: RequestHeaderNameRef<'_>,
 ) -> Bound<'py, PyBytes> {
     match name {
-        RequestHeaderNameRef::Known(name) => known_header_name_to_python(py, name),
+        RequestHeaderNameRef::Known(name) => known_names.get(name as usize).map_or_else(
+            || PyBytes::new(py, name.as_bytes()),
+            |bytes| bytes.bind(py).clone(),
+        ),
         RequestHeaderNameRef::Other(name) => PyBytes::new(py, name.as_bytes()),
     }
 }
 
-fn known_header_name_to_python(py: Python<'_>, name: KnownRequestHeaderName) -> Bound<'_, PyBytes> {
+fn cached_known_header_names(
+    py: Python<'_>,
+) -> &'static [Py<PyBytes>; KnownRequestHeaderName::COUNT] {
     static CACHED: PyOnceLock<[Py<PyBytes>; KnownRequestHeaderName::COUNT]> = PyOnceLock::new();
-    CACHED
-        .get_or_init(py, || {
-            KnownRequestHeaderName::ALL.map(|known| PyBytes::new(py, known.as_bytes()).unbind())
-        })
-        .get(name as usize)
-        .map_or_else(
-            || PyBytes::new(py, name.as_bytes()),
-            |bytes| bytes.bind(py).clone(),
-        )
+    CACHED.get_or_init(py, || {
+        KnownRequestHeaderName::ALL.map(|known| PyBytes::new(py, known.as_bytes()).unbind())
+    })
+}
+
+#[cfg(test)]
+fn known_header_name_to_python(py: Python<'_>, name: KnownRequestHeaderName) -> Bound<'_, PyBytes> {
+    header_name_to_python(
+        py,
+        cached_known_header_names(py),
+        RequestHeaderNameRef::Known(name),
+    )
 }
 
 fn scheme_to_python<'py>(py: Python<'py>, scheme: &str) -> Bound<'py, PyString> {
@@ -458,11 +471,11 @@ mod tests {
 
             let scope_one = {
                 let request = RequestContext::new(Arc::clone(&connection), test_request());
-                build_http_scope(py, &request)?
+                build_http_scope(py, &request, None)?
             };
             let scope_two = {
                 let request = RequestContext::new(Arc::clone(&connection), test_request());
-                build_http_scope(py, &request)?
+                build_http_scope(py, &request, None)?
             };
             drop(connection);
 
@@ -513,10 +526,10 @@ mod tests {
         init_python();
         Python::attach(|py| -> PyResult<()> {
             let request_one = RequestContext::new(test_connection(py), test_request());
-            let scope_one = build_http_scope(py, &request_one)?;
+            let scope_one = build_http_scope(py, &request_one, None)?;
             let request_two =
                 RequestContext::new(Arc::clone(&request_one.connection), test_request());
-            let scope_two = build_http_scope(py, &request_two)?;
+            let scope_two = build_http_scope(py, &request_two, None)?;
             drop(request_one);
             drop(request_two);
 
@@ -562,7 +575,7 @@ mod tests {
                 header_meta: RequestHeaderMeta::default(),
             };
             let request = RequestContext::new(test_connection(py), request);
-            let scope = build_http_scope(py, &request)?;
+            let scope = build_http_scope(py, &request, None)?;
             drop(request);
             let headers = scope
                 .get_item("headers")?
@@ -583,8 +596,8 @@ mod tests {
             let request_one = RequestContext::new(test_connection(py), test_request());
             let request_two =
                 RequestContext::new(Arc::clone(&request_one.connection), test_request());
-            let scope_one = build_http_scope(py, &request_one)?;
-            let scope_two = build_http_scope(py, &request_two)?;
+            let scope_one = build_http_scope(py, &request_one, None)?;
+            let scope_two = build_http_scope(py, &request_two, None)?;
             drop(request_one);
             drop(request_two);
 
@@ -646,8 +659,8 @@ mod tests {
             let request_one = RequestContext::new(test_connection(py), test_request());
             let request_two =
                 RequestContext::new(Arc::clone(&request_one.connection), test_request());
-            let scope_one = build_websocket_scope(py, &request_one, &[])?;
-            let scope_two = build_websocket_scope(py, &request_two, &[])?;
+            let scope_one = build_websocket_scope(py, &request_one, &[], None)?;
+            let scope_two = build_websocket_scope(py, &request_two, &[], None)?;
             drop(request_one);
             drop(request_two);
 
@@ -690,7 +703,7 @@ mod tests {
                 let mut request = test_request();
                 request.http_version = http_version;
                 let request = RequestContext::new(test_connection(py), request);
-                let scope = build_websocket_scope(py, &request, &[])?;
+                let scope = build_websocket_scope(py, &request, &[], None)?;
                 drop(request);
 
                 assert_eq!(

@@ -174,6 +174,15 @@ impl ResponseTrailers {
         Self(Vec::new())
     }
 
+    pub(crate) fn from_validated(headers: ResponseHeaders) -> Self {
+        debug_assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| trailer_field_name_is_forbidden(name.as_bytes()))
+        );
+        Self(headers)
+    }
+
     pub(crate) fn append(&mut self, other: Self) {
         self.0.extend(other.0);
     }

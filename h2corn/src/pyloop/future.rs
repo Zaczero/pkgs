@@ -5,16 +5,17 @@
 //! which invokes the stored done-callbacks directly.
 
 use std::fmt::{self, Formatter};
-use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{mem, ptr};
 
 use parking_lot::Mutex;
 use pyo3::exceptions::asyncio::{CancelledError, InvalidStateError};
 use pyo3::exceptions::{PyBaseException, PyRuntimeError, PyStopIteration, PyTypeError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyTraceback, PyType};
+use pyo3::types::{PyTraceback, PyTuple, PyType};
 use smallvec::SmallVec;
 use tokio::task::AbortHandle;
 
@@ -253,6 +254,7 @@ impl RustFuture {
         future: &Bound<'_, PyAny>,
         context: &Py<PyAny>,
     ) -> PyResult<()> {
+        static CONTEXT_KWNAMES: PyOnceLock<Py<PyTuple>> = PyOnceLock::new();
         let call_soon = self
             .event_loop
             .lock()
@@ -260,12 +262,28 @@ impl RustFuture {
             .ok_or_else(|| PyRuntimeError::new_err("future has been cleared"))?
             .call_soon
             .clone_ref(py);
-        let kwargs = PyDict::new(py);
-        kwargs.set_item(pyo3::intern!(py, "context"), context)?;
-        call_soon
-            .bind(py)
-            .call((callback.bind(py), future), Some(&kwargs))
-            .map(drop)
+        let kwnames = CONTEXT_KWNAMES.get_or_try_init(py, || {
+            Ok::<_, PyErr>(PyTuple::new(py, [pyo3::intern!(py, "context")])?.unbind())
+        })?;
+        let args: [*mut ffi::PyObject; 4] = [
+            ptr::null_mut(),
+            callback.as_ptr(),
+            future.as_ptr(),
+            context.as_ptr(),
+        ];
+        // SAFETY: `args[0]` is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`,
+        // `args[1..3]` are positional `(callback, future)`, and `args[3]` is the
+        // keyword value matching `kwnames = ("context",)`.
+        let result = unsafe {
+            ffi::PyObject_Vectorcall(
+                call_soon.as_ptr(),
+                args.as_ptr().add(1),
+                2 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                kwnames.as_ptr(),
+            )
+        };
+        // SAFETY: `PyObject_Vectorcall` returns a new reference or null with an error set.
+        unsafe { Bound::from_owned_ptr_or_err(py, result) }.map(drop)
     }
 }
 
@@ -600,11 +618,11 @@ fn cancelled_error(py: Python<'_>, msg: Option<&Py<PyAny>>) -> PyErr {
 }
 
 fn copy_context(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    static COPY_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let func = COPY_CONTEXT.get_or_try_init(py, || {
-        Ok::<_, PyErr>(py.import("contextvars")?.getattr("copy_context")?.unbind())
-    })?;
-    func.call0(py)
+    // SAFETY: `py` witnesses Python attachment; `PyContext_CopyCurrent` returns
+    // a new reference to the copied Context or null with an exception set.
+    let ptr = unsafe { ffi::PyContext_CopyCurrent() };
+    // SAFETY: `ptr` is owned by the caller on success and null on error.
+    unsafe { Bound::from_owned_ptr_or_err(py, ptr) }.map(Bound::unbind)
 }
 
 /// Create a pending future plus its resolve handle.

@@ -358,9 +358,9 @@ impl ResponseStart {
     pub(crate) fn strip_http2_only_fields(&mut self) {
         if self.directive == ResponseConnectionDirective::Upgrade {
             self.directive = ResponseConnectionDirective::None;
+            self.headers
+                .retain(|(name, _)| name.as_bytes() != b"upgrade");
         }
-        self.headers
-            .retain(|(name, _)| name.as_bytes() != b"upgrade");
     }
 
     pub(crate) fn take_for_action(&mut self) -> Self {

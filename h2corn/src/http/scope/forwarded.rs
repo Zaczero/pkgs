@@ -129,26 +129,47 @@ pub(crate) fn default_scope_view<'a>(
     }
 }
 
-/// The request's scope view, and the connection defaults it started from.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedScopeView<'a> {
+    pub view: ScopeView<'a>,
+    pub server_overridden: bool,
+    pub client_overridden: bool,
+    pub consumed_fields: ForwardedFields,
+}
+
+/// Resolve the request's scope view and record whether trusted proxy headers
+/// replaced the connection's default client or server endpoints.
 ///
-/// Callers that need to know *whether* a field was overridden need both, and
-/// building the defaults separately meant constructing the same value twice
-/// per request -- for nothing on the common path, where no proxy is trusted
-/// and the two are equal by construction.
-pub(crate) fn scope_view_with_defaults<'a>(
+/// The untrusted fast path returns the connection defaults directly without
+/// cloning `ScopeView` or comparing endpoints against themselves.
+pub(crate) fn resolve_scope_view_for_asgi<'a>(
     request: &'a RequestHead,
     config: &'a ServerConfig,
     info: &'a ConnectionInfo,
-) -> (ScopeView<'a>, ScopeView<'a>, ForwardedFields) {
+) -> ResolvedScopeView<'a> {
     let defaults = default_scope_view(request.scheme_str(), config, info);
 
     if !info.proxy_headers_trusted {
-        return (defaults.clone(), defaults, ForwardedFields::empty());
+        return ResolvedScopeView {
+            view: defaults,
+            server_overridden: false,
+            client_overridden: false,
+            consumed_fields: ForwardedFields::empty(),
+        };
     }
+    let Some(slots) = request.header_meta.proxy_headers() else {
+        return ResolvedScopeView {
+            view: defaults,
+            server_overridden: false,
+            client_overridden: false,
+            consumed_fields: ForwardedFields::empty(),
+        };
+    };
+
     let mut view = defaults.clone();
     let mut consumed_fields = ForwardedFields::empty();
 
-    let proxy_headers = request_proxy_headers(request);
+    let proxy_headers = request_proxy_headers(&request.headers, slots);
     let forwarded_fields = config.proxy.forwarded_fields;
     if forwarded_fields.contains(ForwardedFields::FORWARDED)
         && !proxy_headers.forwarded_duplicate
@@ -228,7 +249,14 @@ pub(crate) fn scope_view_with_defaults<'a>(
         view.root_path = join_root_path(prefix, config.root_path.as_ref());
     }
 
-    (view, defaults, consumed_fields)
+    let server_overridden = view.server != defaults.server;
+    let client_overridden = view.client != defaults.client;
+    ResolvedScopeView {
+        view,
+        server_overridden,
+        client_overridden,
+        consumed_fields,
+    }
 }
 
 /// The request's scope view alone, for callers with no use for the defaults.
@@ -237,15 +265,13 @@ pub(crate) fn resolve_scope_view<'a>(
     config: &'a ServerConfig,
     info: &'a ConnectionInfo,
 ) -> ScopeView<'a> {
-    scope_view_with_defaults(request, config, info).0
+    resolve_scope_view_for_asgi(request, config, info).view
 }
 
-fn request_proxy_headers(request: &RequestHead) -> ProxyHeaderView<'_> {
-    let headers = &request.headers;
-    let Some(slots) = request.header_meta.proxy_headers() else {
-        return ProxyHeaderView::default();
-    };
-
+fn request_proxy_headers<'a>(
+    headers: &'a RequestHeaders,
+    slots: &ProxyHeaderSlots,
+) -> ProxyHeaderView<'a> {
     ProxyHeaderView {
         forwarded: proxy_header_value(headers, slots.forwarded),
         forwarded_duplicate: slots.forwarded_duplicate,

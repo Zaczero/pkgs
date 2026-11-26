@@ -609,10 +609,11 @@ where
 }
 
 pub(super) fn append_header_lines(dst: &mut ResponseBuf, headers: &ResponseHeaders) {
-    append_response_fields(dst, headers);
+    let _has_upgrade = append_response_fields(dst, headers);
 }
 
-fn append_response_fields(dst: &mut ResponseBuf, headers: &[ResponseField]) {
+fn append_response_fields(dst: &mut ResponseBuf, headers: &[ResponseField]) -> bool {
+    let mut has_upgrade = false;
     for (name, value) in headers {
         if matches!(
             name.kind(),
@@ -622,8 +623,12 @@ fn append_response_fields(dst: &mut ResponseBuf, headers: &[ResponseField]) {
         ) {
             continue;
         }
+        if name.as_bytes() == b"upgrade" {
+            has_upgrade = true;
+        }
         append_header_line(dst, name.as_bytes(), value.as_bytes());
     }
+    has_upgrade
 }
 
 fn append_status_line(dst: &mut ResponseBuf, status: HttpStatusCode) {
@@ -653,11 +658,7 @@ fn append_response_headers(
     close_after: bool,
     framing: BodyFraming,
 ) {
-    append_header_lines(dst, headers);
-    if headers
-        .iter()
-        .any(|(name, _)| name.as_bytes() == b"upgrade")
-    {
+    if append_response_fields(dst, headers) {
         // Application `Upgrade` advertisements were admitted only after a
         // paired `Connection: upgrade` directive was validated at ingress.
         // The directive itself is transport-owned and was removed there, so
