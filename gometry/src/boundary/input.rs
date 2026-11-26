@@ -108,7 +108,7 @@ pub(crate) fn py_index_object<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     reject_masked_array(value)?;
-    if value.cast_exact::<PyBool>().is_ok() || !py_index_check(value) {
+    if !pyo3_extra::protocol::has_non_bool_index(value) {
         return Err(PyTypeError::new_err(format!("{name} must be an integer")));
     }
     pyo3_extra::protocol::index(value)

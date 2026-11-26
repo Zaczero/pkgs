@@ -169,27 +169,14 @@ impl<'a> Scalar<'a> {
     }
 }
 
-#[expect(
-    clippy::option_if_let_else,
-    reason = "the ordered alternatives form one readable dispatch over the protobuf value fields"
-)]
-fn value_to_python(py: Python<'_>, value: &wire::Value) -> PyResult<Py<PyAny>> {
-    if let Some(item) = &value.string {
-        item.into_py_any(py)
-    } else if let Some(item) = value.float {
-        item.into_py_any(py)
-    } else if let Some(item) = value.double {
-        item.into_py_any(py)
-    } else if let Some(item) = value.int {
-        item.into_py_any(py)
-    } else if let Some(item) = value.uint {
-        item.into_py_any(py)
-    } else if let Some(item) = value.sint {
-        item.into_py_any(py)
-    } else if let Some(item) = value.boolean {
-        item.into_py_any(py)
-    } else {
-        Err(parse_error("invalid MVT value", ParseFormat::Mvt))
+fn value_to_python(py: Python<'_>, value: &wire::DecodedValue) -> PyResult<Py<PyAny>> {
+    match value {
+        wire::DecodedValue::String(item) => item.into_py_any(py),
+        wire::DecodedValue::Float(item) => item.into_py_any(py),
+        wire::DecodedValue::Double(item) => item.into_py_any(py),
+        wire::DecodedValue::Int(item) | wire::DecodedValue::Sint(item) => item.into_py_any(py),
+        wire::DecodedValue::Uint(item) => item.into_py_any(py),
+        wire::DecodedValue::Bool(item) => item.into_py_any(py),
     }
 }
 
@@ -690,11 +677,14 @@ fn decode_local(
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<MVTSpatialIndex>()?;
-    module.add_function(wrap_pyfunction!(encode_layer_py, module)?)?;
-    module.add_function(wrap_pyfunction!(validate_layer_py, module)?)?;
-    module.add_function(wrap_pyfunction!(decode_local, module)?)?;
-    module.add_function(wrap_pyfunction!(validate_inputs, module)?)?;
-    module.add_function(wrap_pyfunction!(prepare_grid, module)?)?;
-    module.add_function(wrap_pyfunction!(locate_grid, module)?)?;
+    pyo3_extra::add_functions!(
+        module;
+        encode_layer_py,
+        validate_layer_py,
+        decode_local,
+        validate_inputs,
+        prepare_grid,
+        locate_grid,
+    );
     Ok(())
 }

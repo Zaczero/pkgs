@@ -634,6 +634,8 @@ fn decode_binary_view_wkb(node: &NativeNode) -> DecodeResult<NativeDecodedBatch>
     let views = node
         .bytes_at(1)
         .ok_or_else(|| NativeArrowImportError::geoarrow("Arrow binary-view buffer is missing"))?;
+    let descriptors =
+        super::binary_view::BinaryViewDescriptor::<zerocopy::LittleEndian>::slice_from_bytes(views);
     let mut shapes = Vec::with_capacity(node.present_count());
     let mut srids = Vec::with_capacity(node.present_count());
     let mut missing = Vec::with_capacity(node.missing_count());
@@ -642,32 +644,21 @@ fn decode_binary_view_wkb(node: &NativeNode) -> DecodeResult<NativeDecodedBatch>
             missing.push(row);
             continue;
         }
-        let start = row.wrapping_mul(16);
-        // The Arrow binary-view descriptor is a fixed 16-byte record; taking it
-        // as an array lets every field below be a constant read of a known size.
-        let view = views
-            .get(start..)
-            .and_then(<[u8]>::first_chunk::<16>)
-            .ok_or_else(|| {
-                NativeArrowImportError::geoarrow(
-                    "Arrow binary-view buffer is shorter than declared",
-                )
-            })?;
-        let length = i32::from_le_bytes([view[0], view[1], view[2], view[3]]);
-        let length = usize::try_from(length).map_err(|_| {
+        let view = descriptors.get(row).ok_or_else(|| {
+            NativeArrowImportError::geoarrow("Arrow binary-view buffer is shorter than declared")
+        })?;
+        let length = usize::try_from(view.length.get()).map_err(|_| {
             NativeArrowImportError::geoarrow("Arrow binary-view length is negative")
         })?;
         let bytes = if length <= 12 {
-            view.get(4..4_usize.wrapping_add(length)).ok_or_else(|| {
+            view.inline_bytes(length).ok_or_else(|| {
                 NativeArrowImportError::geoarrow("Arrow binary-view inline value is truncated")
             })?
         } else {
-            let buffer_index = i32::from_le_bytes([view[8], view[9], view[10], view[11]]);
-            let buffer_index = usize::try_from(buffer_index).map_err(|_| {
+            let buffer_index = usize::try_from(view.buffer_index.get()).map_err(|_| {
                 NativeArrowImportError::geoarrow("Arrow binary-view buffer index is negative")
             })?;
-            let byte_offset = i32::from_le_bytes([view[12], view[13], view[14], view[15]]);
-            let byte_offset = usize::try_from(byte_offset).map_err(|_| {
+            let byte_offset = usize::try_from(view.offset.get()).map_err(|_| {
                 NativeArrowImportError::geoarrow("Arrow binary-view byte offset is negative")
             })?;
             let buffer_slot = buffer_index.checked_add(2).ok_or_else(|| {

@@ -212,10 +212,7 @@ unsafe fn capture(
             }
             None
         } else {
-            let last_byte = end
-                .checked_add(7)
-                .ok_or(Overflow("Arrow bitmap span overflows"))?
-                / 8;
+            let last_byte = end.div_ceil(8);
             // SAFETY: only the selected bitmap bytes are requested.
             let bytes = unsafe {
                 copy_bytes(
@@ -304,10 +301,7 @@ unsafe fn capture(
                     unsafe { copy_bytes(pointer, span(offset, length, *byte_width)?) }?
                 },
                 BufferSpec::BitMap => {
-                    let last = end
-                        .checked_add(7)
-                        .ok_or(Overflow("Arrow bitmap span overflows"))?
-                        / 8;
+                    let last = end.div_ceil(8);
                     // SAFETY: the producer supplies the selected bitmap window.
                     let bytes = unsafe {
                         copy_bytes(
@@ -529,6 +523,8 @@ unsafe fn capture_views(
     offset: usize,
     length: usize,
 ) -> Result<Vec<Buffer>> {
+    use super::native::binary_view::BinaryViewDescriptor;
+
     // SAFETY: the caller retains the selected descriptor span.
     let views = unsafe { copy_bytes(buffers[1], span(offset, length, 16)?) }?;
     let mut descriptors = views.as_slice().to_vec();
@@ -536,17 +532,17 @@ unsafe fn capture_views(
     let sizes = *buffers.last().expect("view sizes table");
     span(0, count, 8)?;
     let mut ranges: BTreeMap<usize, Range<usize>> = BTreeMap::new();
-    for descriptor in descriptors.as_chunks_mut::<16>().0 {
-        let size = i32::from_ne_bytes(descriptor[..4].try_into().expect("view length"));
+    for descriptor in BinaryViewDescriptor::<zerocopy::NativeEndian>::slice_from_bytes(&descriptors)
+    {
+        let size = descriptor.length.get();
         if size < 0 {
             return Err(malformed("negative Arrow view length"));
         }
         if size <= 12 {
             continue;
         }
-        let buffer_index =
-            u32::from_ne_bytes(descriptor[8..12].try_into().expect("view buffer index")) as usize;
-        let start = u32::from_ne_bytes(descriptor[12..].try_into().expect("view offset")) as usize;
+        let buffer_index = descriptor.buffer_index.get().cast_unsigned() as usize;
+        let start = descriptor.offset.get().cast_unsigned() as usize;
         if buffer_index >= count {
             return Err(malformed("Arrow view buffer index is out of range"));
         }
@@ -583,8 +579,6 @@ unsafe fn capture_views(
     let mut owned = Vec::with_capacity(ranges.len().saturating_add(1));
     let mut remap = BTreeMap::new();
     for (index, (&buffer_index, range)) in ranges.iter().enumerate() {
-        // SAFETY: all selected descriptor spans were checked against this buffer's size.
-        owned.push(unsafe { copy_bytes(buffers[buffer_index.saturating_add(2)], range.clone()) }?);
         remap.insert(
             buffer_index,
             (
@@ -593,22 +587,27 @@ unsafe fn capture_views(
             ),
         );
     }
-    for descriptor in descriptors.as_chunks_mut::<16>().0 {
-        if i32::from_ne_bytes(descriptor[..4].try_into().expect("view length")) <= 12 {
+    for descriptor in
+        BinaryViewDescriptor::<zerocopy::NativeEndian>::slice_from_bytes_mut(&mut descriptors)
+    {
+        if descriptor.length.get() <= 12 {
             continue;
         }
-        let old =
-            u32::from_ne_bytes(descriptor[8..12].try_into().expect("view buffer index")) as usize;
-        let offset = u32::from_ne_bytes(descriptor[12..].try_into().expect("view offset"));
+        let old = descriptor.buffer_index.get().cast_unsigned() as usize;
+        let offset = descriptor.offset.get().cast_unsigned();
         let &(index, start) = remap.get(&old).expect("selected view buffer");
-        descriptor[8..12].copy_from_slice(&index.to_ne_bytes());
-        descriptor[12..].copy_from_slice(
-            &offset
+        descriptor.buffer_index.set(index.cast_signed());
+        descriptor.offset.set(
+            offset
                 .wrapping_sub(u32::try_from(start).expect("view offset is u32"))
-                .to_ne_bytes(),
+                .cast_signed(),
         );
     }
-    owned.insert(0, Buffer::from_vec(descriptors));
+    owned.push(Buffer::from_vec(descriptors));
+    for (&buffer_index, range) in &ranges {
+        // SAFETY: all selected descriptor spans were checked against this buffer's size.
+        owned.push(unsafe { copy_bytes(buffers[buffer_index.saturating_add(2)], range.clone()) }?);
+    }
     Ok(owned)
 }
 

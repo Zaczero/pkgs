@@ -17,9 +17,7 @@ use pyo3::types::{PyBytes, PyMemoryView};
 /// This distinguishes an ordinary non-buffer value from an exporter whose
 /// `PyObject_GetBuffer` callback raised an exception.
 pub(crate) fn get_untyped_buffer(value: &Bound<'_, PyAny>) -> PyResult<Option<PyUntypedBuffer>> {
-    // SAFETY: `value` is a live Python object attached to this call.
-    let supports_buffer = unsafe { pyo3::ffi::PyObject_CheckBuffer(value.as_ptr()) } != 0;
-    if !supports_buffer {
+    if !pyo3_extra::protocol::supports_buffer(value) {
         return Ok(None);
     }
     PyUntypedBuffer::get(value).map(Some)
@@ -140,38 +138,37 @@ fn validate_buffer_stride_span<T: Element>(buffer: &PyBuffer<T>) -> PyResult<()>
     not(Py_GIL_DISABLED),
     expect(
         clippy::missing_const_for_fn,
-        clippy::needless_return,
         reason = "the GIL build keeps the existing direct path while the free-threaded build walks the owner chain"
     )
 )]
 pub(crate) fn exporter_supports_direct_capture<T>(py: Python<'_>, buffer: &PyBuffer<T>) -> bool {
-    #[cfg(not(Py_GIL_DISABLED))]
-    {
-        let _ = (py, buffer);
-        return true;
-    }
-    #[cfg(Py_GIL_DISABLED)]
-    {
-        let Some(exporter) = buffer.obj(py) else {
-            return false;
-        };
-        let mut owner = exporter.clone().unbind();
-        // PyBuffer reports a memoryview as the exporter for typed views. Only
-        // follow the exact built-in memoryview's own obj link; never invoke an
-        // attribute supplied by an arbitrary exporter.
-        loop {
-            let owner_bound = owner.bind(py);
-            if owner_bound.is_exact_instance_of::<PyBytes>() {
-                return true;
-            }
-            if !owner_bound.is_exact_instance_of::<PyMemoryView>() {
-                return false;
-            }
-            let Ok(next) = owner_bound.getattr("obj") else {
+    std::cfg_select! {
+        not(Py_GIL_DISABLED) => {
+            let _ = (py, buffer);
+            true
+        },
+        Py_GIL_DISABLED => {
+            let Some(exporter) = buffer.obj(py) else {
                 return false;
             };
-            owner = next.unbind();
-        }
+            let mut owner = exporter.clone().unbind();
+            // PyBuffer reports a memoryview as the exporter for typed views. Only
+            // follow the exact built-in memoryview's own obj link; never invoke an
+            // attribute supplied by an arbitrary exporter.
+            loop {
+                let owner_bound = owner.bind(py);
+                if owner_bound.is_exact_instance_of::<PyBytes>() {
+                    return true;
+                }
+                if !owner_bound.is_exact_instance_of::<PyMemoryView>() {
+                    return false;
+                }
+                let Ok(next) = owner_bound.getattr("obj") else {
+                    return false;
+                };
+                owner = next.unbind();
+            }
+        },
     }
 }
 

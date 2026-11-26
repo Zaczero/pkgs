@@ -63,9 +63,14 @@ struct OrderNode<T> {
     left: Option<usize>,
     right: Option<usize>,
     parent: Option<usize>,
-    height: usize,
     subtree_len: usize,
+    /// AVL tree height is always ≥ 1 and logarithmic in node count (≤ 91 for
+    /// 2^64 nodes); `NonZeroU8` gives `Option<OrderNode<T>>` a zero-cost niche
+    /// so `Option<OrderNode<u32>>` fits in a single 64-byte cache line.
+    height: std::num::NonZeroU8,
 }
+
+const _: () = assert!(size_of::<Option<OrderNode<u32>>>() == 64);
 
 /// An index-backed AVL sequence. Geometry is supplied by each search; no
 /// mutable geometric ordering is stored in the tree.
@@ -129,8 +134,8 @@ impl<T: Copy> OrderTree<T> {
             .expect("live AVL node has an arena value")
     }
 
-    fn height(&self, root: Option<usize>) -> usize {
-        root.map_or(0, |index| self.node(index).height)
+    fn height(&self, root: Option<usize>) -> u8 {
+        root.map_or(0, |index| self.node(index).height.get())
     }
 
     fn subtree_len(&self, root: Option<usize>) -> usize {
@@ -148,8 +153,8 @@ impl<T: Copy> OrderTree<T> {
             left: None,
             right: None,
             parent: None,
-            height: 1,
             subtree_len: 1,
+            height: std::num::NonZeroU8::MIN,
         };
         if let Some(index) = self.free.pop() {
             self.nodes[index] = Some(node);
@@ -227,7 +232,9 @@ impl<T: Copy> OrderTree<T> {
             let node = self.node(index);
             (node.left, node.right)
         };
-        let height = self.height(left).max(self.height(right)).wrapping_add(1);
+        let height =
+            std::num::NonZeroU8::new(self.height(left).max(self.height(right)).wrapping_add(1))
+                .expect("AVL node height is non-zero");
         let subtree_len = self
             .subtree_len(left)
             .wrapping_add(self.subtree_len(right))
@@ -242,9 +249,9 @@ impl<T: Copy> OrderTree<T> {
 
     fn balance(&self, index: usize) -> isize {
         let node = self.node(index);
-        // AVL height is logarithmic in the usize-bounded node count, so both
-        // heights and their difference fit in `isize`.
-        (self.height(node.left) as isize).wrapping_sub(self.height(node.right) as isize)
+        // AVL height fits in `u8` (≤ 91 for 2^64 nodes), so both heights and
+        // their difference fit in `isize`.
+        isize::from(self.height(node.left)).wrapping_sub(isize::from(self.height(node.right)))
     }
 
     fn rotate_left<W: Work>(&mut self, root: usize, work: &mut W) -> WorkResult<W, usize> {
@@ -710,12 +717,13 @@ impl<T: Copy> OrderTree<T> {
             output.push(node.item);
             let (right_height, right_len) = visit(tree, node.right, Some(root), output);
             assert!(left_height.abs_diff(right_height) <= 1);
-            assert_eq!(node.height, left_height.max(right_height).wrapping_add(1));
+            let height = std::num::NonZeroUsize::from(node.height).get();
+            assert_eq!(height, left_height.max(right_height).wrapping_add(1));
             assert_eq!(
                 node.subtree_len,
                 left_len.wrapping_add(right_len).wrapping_add(1)
             );
-            (node.height, node.subtree_len)
+            (height, node.subtree_len)
         }
 
         let mut output = Vec::with_capacity(self.len());

@@ -32,8 +32,8 @@ use crate::py::cells::{
     pyfunction, rect_cells_to_polygon, sort_value_counts,
 };
 use crate::py::numpy::{
-    astype_readonly, bool_array, false_bool_array, float64_array, int64_array, numpy_module,
-    uint64_array, uint64_slice_array,
+    FrozenSliceOr, ImmutableSliceOwner, astype_readonly, bool_array, false_bool_array,
+    float64_array, frozen_i64_owner, frozen_slice_view_or, int64_array, numpy_module, uint64_array,
 };
 use crate::py::row::{RowContainer, RowGetItemContainer, array_getitem, slice_row_indices};
 use crate::py::sizeof::python_sizeof;

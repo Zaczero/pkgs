@@ -398,7 +398,7 @@ pub(super) fn geoarrow_native_layout(
         ordinate_fields.push((name.as_str(), is_float64));
     }
     let axes = geoarrow::classify_geoarrow_ordinates(ordinate_fields).ok();
-    Ok(axes.map(|axes| (depth, axes.has_z, axes.has_m)))
+    Ok(axes.map(|axes| (depth, axes.has_z(), axes.has_m())))
 }
 
 pub(crate) fn arrow_type_is_large_binary(

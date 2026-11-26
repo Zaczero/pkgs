@@ -58,6 +58,42 @@ impl Hasher for IndexHasher {
 /// [`std::collections::HashMap`] keyed by a crate-produced integer.
 pub(crate) type IndexMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IndexHasher>>;
 
+/// Reinterpret a `Vec<A>` as `Vec<B>` in place when both element types are
+/// plain byte-compatible types with identical size and alignment.
+pub(crate) fn try_cast_vec_in_place<A, B>(values: Vec<A>) -> Result<Vec<B>, Vec<A>>
+where
+    A: zerocopy::IntoBytes + zerocopy::Immutable,
+    B: zerocopy::FromBytes + zerocopy::Immutable,
+{
+    if const { size_of::<A>() == size_of::<B>() && align_of::<A>() == align_of::<B>() } {
+        let (ptr, len, cap) = values.into_raw_parts();
+        // SAFETY: `A: IntoBytes` has no uninitialized padding bytes, `B: FromBytes`
+        // accepts any bit pattern, and the const check proves identical element
+        // size and alignment for the Global allocator's layout contract.
+        Ok(unsafe { Vec::from_raw_parts(ptr.cast::<B>(), len, cap) })
+    } else {
+        Err(values)
+    }
+}
+
+/// Reinterpret a `Vec<A>` as `Vec<B>` in place when size and alignment match
+/// unconditionally at compile time.
+pub(crate) fn cast_vec_in_place<A, B>(values: Vec<A>) -> Vec<B>
+where
+    A: zerocopy::IntoBytes + zerocopy::Immutable,
+    B: zerocopy::FromBytes + zerocopy::Immutable,
+{
+    const {
+        assert!(
+            size_of::<A>() == size_of::<B>() && align_of::<A>() == align_of::<B>(),
+            "cast_vec_in_place requires identical element size and alignment",
+        );
+    }
+    try_cast_vec_in_place(values)
+        .ok()
+        .expect("const check proved identical element layout")
+}
+
 static COLLECTION_HASH_STATE: OnceLock<ahash::RandomState> = OnceLock::new();
 
 pub(crate) fn collection_hash_state() -> crate::error::Result<&'static ahash::RandomState> {
@@ -440,7 +476,7 @@ pub(crate) fn reserve_hint<T>(vec: &mut Vec<T>, additional: usize) {
 
 #[cfg(test)]
 mod capacity_tests {
-    use super::{MAX_RESERVE_HINT, reserve_hint};
+    use super::{MAX_RESERVE_HINT, cast_vec_in_place, reserve_hint, try_cast_vec_in_place};
 
     #[test]
     fn reserve_hint_clamps_instead_of_rejecting() {
@@ -448,5 +484,17 @@ mod capacity_tests {
         reserve_hint(&mut v, MAX_RESERVE_HINT + 1);
         assert!(v.capacity() <= MAX_RESERVE_HINT);
         assert!(v.capacity() > 0);
+    }
+
+    #[test]
+    fn cast_vec_in_place_preserves_bytes_and_rejects_mismatched_layout() {
+        let signed = vec![-1_i8, 0, 127, -128];
+        let ptr = signed.as_ptr().addr();
+        let unsigned = cast_vec_in_place::<i8, u8>(signed);
+        assert_eq!(unsigned, [0xFF_u8, 0, 127, 0x80]);
+        assert_eq!(unsigned.as_ptr().addr(), ptr);
+
+        let mismatched = try_cast_vec_in_place::<u8, u16>(vec![1, 2, 3, 4]);
+        assert_eq!(mismatched, Err(vec![1, 2, 3, 4]));
     }
 }

@@ -156,9 +156,7 @@ fn copy_exported_byte_buffer(
         let signed = buffer
             .to_vec(value.py())
             .map_err(ByteBufferCopyError::PythonError)?;
-        let (ptr, len, capacity) = signed.into_raw_parts();
-        // SAFETY: i8 and u8 have the same layout and every byte is initialized.
-        return Ok(unsafe { Vec::from_raw_parts(ptr.cast(), len, capacity) });
+        return Ok(crate::collections::cast_vec_in_place::<i8, u8>(signed));
     }
     Err(ByteBufferCopyError::NotOneByte)
 }

@@ -529,12 +529,11 @@ mod coordseq_builder_tests {
     }
 
     #[test]
-    fn coordinate_axes_from_bits_accepts_only_canonical_layouts() {
-        assert_eq!(CoordinateAxes::from_bits(0), Some(CoordinateAxes::XY));
-        assert_eq!(CoordinateAxes::from_bits(1), Some(CoordinateAxes::XYZ));
-        assert_eq!(CoordinateAxes::from_bits(2), Some(CoordinateAxes::XYM));
-        assert_eq!(CoordinateAxes::from_bits(3), Some(CoordinateAxes::XYZM));
-        assert_eq!(CoordinateAxes::from_bits(4), None);
+    fn coordinate_axes_bits_match_canonical_layouts() {
+        assert_eq!(CoordinateAxes::XY.bits(), 0);
+        assert_eq!(CoordinateAxes::XYZ.bits(), 1);
+        assert_eq!(CoordinateAxes::XYM.bits(), 2);
+        assert_eq!(CoordinateAxes::XYZM.bits(), 3);
     }
 
     #[test]

@@ -1,3 +1,6 @@
+use zerocopy::FromBytes as _;
+use zerocopy::byteorder::little_endian::{I32 as LeI32, I64 as LeI64};
+
 use super::binary_view::{
     rebase_owned_binary_view_offsets, scan_binary_view_data_ranges_owned,
     validate_binary_view_prefixes,
@@ -234,65 +237,68 @@ fn snapshot_rebased_offsets(array: &CaptureLayout) -> PyResult<(OwnedBuffer, usi
     // it carries no payload and is unambiguous only at physical offset zero.
     // A sliced empty array still has a meaningful start slot and therefore
     // must provide it for validation.
-    let raw = if array.length == 0
+    let mut rebased = if array.length == 0
         && array.offset == 0
         // SAFETY: `CaptureLayout` pins the producer buffer table for this
         // admission snapshot.
         && unsafe { array.buffer_ptr(1) }.is_null()
     {
-        arc_from_vec(vec![0; width])
+        vec![0; width]
     } else {
         let OwnedBuffer::Bytes(raw) = snapshot_one_buffer_range(array, 1, start, len)? else {
             unreachable!("offset snapshots are byte buffers")
         };
-        raw
+        Arc::unwrap_or_clone(raw)
     };
-    let read = |index: usize| -> PyResult<i64> {
-        let at = index
-            .checked_mul(width)
-            .ok_or_else(|| PyTypeError::new_err("Arrow offset index overflows"))?;
-        let end = at
-            .checked_add(width)
-            .ok_or_else(|| PyTypeError::new_err("Arrow offset index overflows"))?;
-        let bytes = raw
-            .get(at..end)
+    let (first, last) = if width == 4 {
+        let offsets = <[LeI32]>::mut_from_bytes(&mut rebased)
+            .map_err(|_| PyTypeError::new_err("Arrow offsets buffer is shorter than declared"))?;
+        let first_slot = offsets
+            .first()
             .ok_or_else(|| PyTypeError::new_err("Arrow offsets buffer is shorter than declared"))?;
-        Ok(if width == 4 {
-            let bytes = bytes
-                .first_chunk::<4>()
-                .ok_or_else(|| PyTypeError::new_err("Arrow offset is truncated"))?;
-            i64::from(i32::from_le_bytes(*bytes))
-        } else {
-            let bytes = bytes
-                .first_chunk::<8>()
-                .ok_or_else(|| PyTypeError::new_err("Arrow offset width is invalid"))?;
-            i64::from_le_bytes(*bytes)
-        })
-    };
-    let first = usize::try_from(read(0)?)
-        .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
-    let mut rebased = raw.to_vec();
-    let mut last = first;
-    for (index, window) in rebased.chunks_exact_mut(width).enumerate() {
-        let value = usize::try_from(read(index)?)
+        let first = usize::try_from(first_slot.get())
             .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
-        if value < last {
-            return Err(arrow::geoarrow_parse_error("Arrow offsets must be ordered"));
-        }
-        let local = value
-            .checked_sub(first)
-            .ok_or_else(|| arrow::geoarrow_parse_error("Arrow offsets must be ordered"))?;
-        last = value;
-        if width == 4 {
+        let mut last = first;
+        for slot in offsets {
+            let value = usize::try_from(slot.get())
+                .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
+            if value < last {
+                return Err(arrow::geoarrow_parse_error("Arrow offsets must be ordered"));
+            }
+            let local = value
+                .checked_sub(first)
+                .ok_or_else(|| arrow::geoarrow_parse_error("Arrow offsets must be ordered"))?;
+            last = value;
             let local = i32::try_from(local)
                 .map_err(|_| arrow::geoarrow_parse_error("Arrow offset exceeds i32 range"))?;
-            window.copy_from_slice(&local.to_le_bytes());
-        } else {
+            slot.set(local);
+        }
+        (first, last)
+    } else {
+        let offsets = <[LeI64]>::mut_from_bytes(&mut rebased)
+            .map_err(|_| PyTypeError::new_err("Arrow offsets buffer is shorter than declared"))?;
+        let first_slot = offsets
+            .first()
+            .ok_or_else(|| PyTypeError::new_err("Arrow offsets buffer is shorter than declared"))?;
+        let first = usize::try_from(first_slot.get())
+            .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
+        let mut last = first;
+        for slot in offsets {
+            let value = usize::try_from(slot.get())
+                .map_err(|_| arrow::geoarrow_parse_error("Arrow offsets must be non-negative"))?;
+            if value < last {
+                return Err(arrow::geoarrow_parse_error("Arrow offsets must be ordered"));
+            }
+            let local = value
+                .checked_sub(first)
+                .ok_or_else(|| arrow::geoarrow_parse_error("Arrow offsets must be ordered"))?;
+            last = value;
             let local = i64::try_from(local)
                 .map_err(|_| arrow::geoarrow_parse_error("Arrow offset exceeds i64 range"))?;
-            window.copy_from_slice(&local.to_le_bytes());
+            slot.set(local);
         }
-    }
+        (first, last)
+    };
     Ok((OwnedBuffer::Bytes(arc_from_vec(rebased)), first, last))
 }
 

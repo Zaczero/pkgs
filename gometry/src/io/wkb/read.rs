@@ -147,57 +147,82 @@ impl WkbReader<'_> {
 
 /// Resolve runtime axes to the const-generic decoder instantiations.
 fn decode_coordseq_axes<const BIG: bool>(bytes: &[u8], axes: CoordinateAxes) -> Result<CoordSeq> {
-    crate::geometry::dispatch_axes!((axes.has_z(), axes.has_m()), HAS_Z, HAS_M, {
-        decode_coordseq::<BIG, HAS_Z, HAS_M>(bytes)
-    })
+    if BIG {
+        decode_coordseq_order::<zerocopy::BigEndian>(bytes, axes)
+    } else {
+        decode_coordseq_order::<zerocopy::LittleEndian>(bytes, axes)
+    }
 }
 
 /// Decode one coordinate run into separated columns, monomorphized over
-/// byte order AND axes so the hot loop carries no per-vertex branch or
-/// `Option` at all — eight straight-line loop bodies, dispatched once.
+/// byte order AND axes so the hot loop carries no per-vertex branch,
+/// `Option`, or checked slice split — eight straight-line loop bodies,
+/// dispatched once.
 ///
 /// Vertex **count is derived from the byte span length** (no external
 /// `size_hint` / trusted-count parameter). Each final column reserves that
 /// proven count once. Every WKB caller shares this decoder.
-fn decode_coordseq<const BIG: bool, const Z: bool, const M: bool>(
+fn decode_coordseq_order<O: zerocopy::ByteOrder>(
     bytes: &[u8],
+    axes: CoordinateAxes,
 ) -> Result<CoordSeq> {
-    let decode = |array: [u8; 8]| {
-        if BIG {
-            f64::from_be_bytes(array)
-        } else {
-            f64::from_le_bytes(array)
-        }
+    use zerocopy::FromBytes as _;
+    use zerocopy::byteorder::F64;
+
+    let (xs, ys, zs, ms) = match axes {
+        CoordinateAxes::XY => {
+            let vertices = <[[F64<O>; 2]]>::ref_from_bytes(bytes)
+                .expect("WKB XY coordinate bytes are a multiple of 16");
+            let mut xs = Vec::with_capacity(vertices.len());
+            let mut ys = Vec::with_capacity(vertices.len());
+            for &[x, y] in vertices {
+                xs.push(x.get());
+                ys.push(y.get());
+            }
+            (xs, ys, None, None)
+        },
+        CoordinateAxes::XYZ => {
+            let vertices = <[[F64<O>; 3]]>::ref_from_bytes(bytes)
+                .expect("WKB XYZ coordinate bytes are a multiple of 24");
+            let mut xs = Vec::with_capacity(vertices.len());
+            let mut ys = Vec::with_capacity(vertices.len());
+            let mut zs = Vec::with_capacity(vertices.len());
+            for &[x, y, z] in vertices {
+                xs.push(x.get());
+                ys.push(y.get());
+                zs.push(z.get());
+            }
+            (xs, ys, Some(zs), None)
+        },
+        CoordinateAxes::XYM => {
+            let vertices = <[[F64<O>; 3]]>::ref_from_bytes(bytes)
+                .expect("WKB XYM coordinate bytes are a multiple of 24");
+            let mut xs = Vec::with_capacity(vertices.len());
+            let mut ys = Vec::with_capacity(vertices.len());
+            let mut ms = Vec::with_capacity(vertices.len());
+            for &[x, y, m] in vertices {
+                xs.push(x.get());
+                ys.push(y.get());
+                ms.push(m.get());
+            }
+            (xs, ys, None, Some(ms))
+        },
+        CoordinateAxes::XYZM => {
+            let vertices = <[[F64<O>; 4]]>::ref_from_bytes(bytes)
+                .expect("WKB XYZM coordinate bytes are a multiple of 32");
+            let mut xs = Vec::with_capacity(vertices.len());
+            let mut ys = Vec::with_capacity(vertices.len());
+            let mut zs = Vec::with_capacity(vertices.len());
+            let mut ms = Vec::with_capacity(vertices.len());
+            for &[x, y, z, m] in vertices {
+                xs.push(x.get());
+                ys.push(y.get());
+                zs.push(z.get());
+                ms.push(m.get());
+            }
+            (xs, ys, Some(zs), Some(ms))
+        },
     };
-    let stride = NonZeroUsize::new(
-        2_usize
-            .wrapping_add(usize::from(Z))
-            .wrapping_add(usize::from(M))
-            .wrapping_mul(size_of::<f64>()),
-    )
-    .expect("WKB vertices contain XY");
-    debug_assert!(bytes.len().is_multiple_of(stride.get()));
-    // Count proven by byte length ÷ stride (no separate trusted count).
-    let count = bytes.len() / stride;
-    let mut xs = Vec::with_capacity(count);
-    let mut ys = Vec::with_capacity(count);
-    let mut zs = Z.then(|| Vec::with_capacity(count));
-    let mut ms = M.then(|| Vec::with_capacity(count));
-    for vertex in bytes.chunks_exact(stride.get()) {
-        let (ordinates, _) = vertex.as_chunks::<{ size_of::<f64>() }>();
-        let (&[x_bytes, y_bytes], remaining) = ordinates
-            .split_first_chunk::<2>()
-            .expect("every WKB vertex contains XY");
-        xs.push(decode(x_bytes));
-        ys.push(decode(y_bytes));
-        let mut remaining = remaining.iter();
-        if let Some(column) = &mut zs {
-            column.push(decode(*remaining.next().expect("WKB stride includes Z")));
-        }
-        if let Some(column) = &mut ms {
-            column.push(decode(*remaining.next().expect("WKB stride includes M")));
-        }
-    }
     if !column_all_finite(&xs)
         || !column_all_finite(&ys)
         || zs

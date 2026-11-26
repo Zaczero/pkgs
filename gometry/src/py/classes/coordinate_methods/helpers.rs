@@ -5,7 +5,9 @@ use crate::py::classes::coordinate_methods::{
     CoordinateAxes, CoordinateAxis, Point, PyCoordinates, coordinates, point_tuple,
 };
 use crate::py::errors::parameter_error;
-use crate::py::numpy::{float64_array, float64_slice_array, optional_float64_array};
+use crate::py::numpy::{
+    FrozenSliceOr, float64_array, frozen_slice_view_or, optional_float64_array,
+};
 
 /// Resolve an axis layout token to [`CoordinateAxes`]; `concept` names the
 /// rejected parameter in the canonical error template.
@@ -199,39 +201,43 @@ pub(crate) fn column_axis_to_py(
     slf: &Bound<'_, PyCoordinates>,
     axis: CoordinateAxis,
 ) -> PyResult<Py<PyAny>> {
-    let owner = (*slf).clone().into_any();
-    let this = slf.borrow();
-    let excluded = this.layout.is_some_and(|axes| match axis {
-        CoordinateAxis::X | CoordinateAxis::Y => false,
-        CoordinateAxis::Z => !axes.has_z(),
-        CoordinateAxis::M => !axes.has_m(),
-    });
-    let column = if excluded {
-        coordinates::CoordinateColumnRef::Missing
-    } else {
-        this.view.try_column(py, axis)?
-    };
-    match column {
-        coordinates::CoordinateColumnRef::Missing => {
-            let count = this.view.len_for_python(py)?;
-            let capacity = coordinates::checked_vector_len::<f64>(count, "coordinate column")?;
-            float64_array(py, vec![f64::NAN; capacity])
-        },
-        column @ (coordinates::CoordinateColumnRef::Borrowed(_)
-        | coordinates::CoordinateColumnRef::Dense(_)
-        | coordinates::CoordinateColumnRef::Nullable(_)) => match column {
-            coordinates::CoordinateColumnRef::Borrowed(slice) => {
-                // SAFETY: `owner` pins the immutable `Coordinates` object; the
-                // borrowed slice points into its stable backing storage.
-                unsafe { float64_slice_array(owner, slice) }
-            },
-            coordinates::CoordinateColumnRef::Dense(values) => float64_array(py, values),
-            coordinates::CoordinateColumnRef::Nullable(values) => {
-                optional_float64_array(py, values)
-            },
-            coordinates::CoordinateColumnRef::Missing => {
-                unreachable!("column_axis_to_py handles Missing")
-            },
-        },
+    enum OwnedAxisColumn {
+        Dense(Vec<f64>),
+        Nullable(Vec<Option<f64>>),
     }
+
+    frozen_slice_view_or(
+        slf,
+        |this| {
+            let excluded = this.layout.is_some_and(|axes| match axis {
+                CoordinateAxis::X | CoordinateAxis::Y => false,
+                CoordinateAxis::Z => !axes.has_z(),
+                CoordinateAxis::M => !axes.has_m(),
+            });
+            let column = if excluded {
+                coordinates::CoordinateColumnRef::Missing
+            } else {
+                this.view.try_column(py, axis)?
+            };
+            Ok(match column {
+                coordinates::CoordinateColumnRef::Borrowed(slice) => FrozenSliceOr::Borrowed(slice),
+                coordinates::CoordinateColumnRef::Missing => {
+                    let count = this.view.len_for_python(py)?;
+                    let capacity =
+                        coordinates::checked_vector_len::<f64>(count, "coordinate column")?;
+                    FrozenSliceOr::Owned(OwnedAxisColumn::Dense(vec![f64::NAN; capacity]))
+                },
+                coordinates::CoordinateColumnRef::Dense(values) => {
+                    FrozenSliceOr::Owned(OwnedAxisColumn::Dense(values))
+                },
+                coordinates::CoordinateColumnRef::Nullable(values) => {
+                    FrozenSliceOr::Owned(OwnedAxisColumn::Nullable(values))
+                },
+            })
+        },
+        |py, owned| match owned {
+            OwnedAxisColumn::Dense(values) => float64_array(py, values),
+            OwnedAxisColumn::Nullable(values) => optional_float64_array(py, values),
+        },
+    )
 }

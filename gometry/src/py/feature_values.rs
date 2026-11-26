@@ -222,7 +222,6 @@ pub(crate) fn snapshot_feature_rows(
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(snapshot_feature_value, module)?)?;
-    module.add_function(wrap_pyfunction!(snapshot_feature_rows, module)?)?;
+    pyo3_extra::add_functions!(module; snapshot_feature_value, snapshot_feature_rows);
     Ok(())
 }

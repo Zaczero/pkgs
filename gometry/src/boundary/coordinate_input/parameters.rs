@@ -337,8 +337,7 @@ impl I64Param {
                     )));
                 },
             }
-        } else if value.cast_exact::<pyo3::types::PyBool>().is_err() && crate::py_index_check(value)
-        {
+        } else if pyo3_extra::protocol::has_non_bool_index(value) {
             let scalar = crate::py_i64_required(name, value)?;
             return Ok(Self::Scalar(scalar));
         }

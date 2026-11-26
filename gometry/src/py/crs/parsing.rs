@@ -1,15 +1,15 @@
 use crate::boundary::FloatInput;
 use crate::py::crs::{
-    Bound, CRSError, Crs, PyAny, PyAnyMethods as _, PyBool, PyCrs, PyDict, PyDictMethods as _,
-    PyList, PyListMethods as _, PyResult, PyStringMethods as _, PyTuple, PyTupleMethods as _,
-    PyTypeError, crs, crs_arc, finite_f64_required,
+    Bound, CRSError, Crs, PyAny, PyAnyMethods as _, PyCrs, PyDict, PyDictMethods as _, PyList,
+    PyListMethods as _, PyResult, PyStringMethods as _, PyTuple, PyTupleMethods as _, PyTypeError,
+    crs, crs_arc, finite_f64_required,
 };
 use crate::py::errors::InvalidGeometryError;
 // ---- CRS/CF input parsing (relocated from the crate root; consumed here and
 // by the crate-central `parse_crs`) ----
 
 pub(super) fn crs_epsg_code(value: &Bound<'_, PyAny>) -> PyResult<Option<u32>> {
-    if value.cast_exact::<PyBool>().is_ok() || !crate::py_index_check(value) {
+    if !pyo3_extra::protocol::has_non_bool_index(value) {
         return Ok(None);
     }
     let code = crate::py_index_object("EPSG code", value)?
@@ -151,7 +151,7 @@ pub(super) fn crs_authority_tuple_part(
 }
 
 pub(super) fn crs_authority_tuple_code(value: &Bound<'_, PyAny>, label: &str) -> PyResult<String> {
-    if value.cast_exact::<PyBool>().is_err() && crate::py_index_check(value) {
+    if pyo3_extra::protocol::has_non_bool_index(value) {
         let code = crate::py_index_object("CRS authority code", value)?
             .extract::<i64>()
             .map_err(|_| CRSError::new_err(format!("{label} code is too large")))?;

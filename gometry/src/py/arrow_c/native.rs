@@ -22,7 +22,7 @@ use crate::py::arrow_c::{
 use crate::py::geoarrow::GeometryEncoding;
 use crate::py::{arrow, arrow_c, errors};
 
-mod binary_view;
+pub(super) mod binary_view;
 pub(super) mod buffers;
 pub(super) mod capture;
 pub(super) mod decode;

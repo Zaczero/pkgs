@@ -142,3 +142,13 @@ pub struct MultiPolygon {
     values: SharedSlice<Polygon>,
     members: MultipartMembers,
 }
+
+const _: () = {
+    assert!(size_of::<CoordinateAxes>() == 1);
+    assert!(size_of::<Option<CoordinateAxes>>() == 1);
+    assert!(size_of::<Option<Point>>() == 40);
+    assert!(size_of::<CoordSeq>() == 48);
+    assert!(size_of::<MultipartMembers>() == 8);
+    assert!(size_of::<Shape>() <= 64);
+    assert!(size_of::<Option<Shape>>() <= 64);
+};

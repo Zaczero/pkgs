@@ -431,10 +431,7 @@ pub(crate) fn indirect_float64_buffer(
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<IndirectFloat64Buffer>()?;
-    module.add_function(wrap_pyfunction!(indirect_float64_buffer, module)?)?;
-    module.add_class::<MalformedBuffer>()?;
-    module.add_function(wrap_pyfunction!(malformed_buffer, module)?)?;
-    module.add_class::<RaisingBuffer>()?;
+    pyo3_extra::add_classes!(module; IndirectFloat64Buffer, MalformedBuffer, RaisingBuffer);
+    pyo3_extra::add_functions!(module; indirect_float64_buffer, malformed_buffer);
     Ok(())
 }

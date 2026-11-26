@@ -259,23 +259,48 @@ fn write_geometry(geometry: &Geometry, emit: &mut impl FnMut(u32)) -> Result<u32
     }
 }
 
-fn validate_value(value: &Value) -> Result<(), &'static str> {
-    let count = [
-        value.string.is_some(),
-        value.float.is_some(),
-        value.double.is_some(),
-        value.int.is_some(),
-        value.uint.is_some(),
-        value.sint.is_some(),
-        value.boolean.is_some(),
-    ]
-    .into_iter()
-    .filter(|present| *present)
-    .count();
-    if count != 1 {
-        return Err("invalid value alternatives");
+/// Validated MVT property value (one protobuf `Value` alternative).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DecodedValue {
+    String(String),
+    Float(f32),
+    Double(f64),
+    Int(i64),
+    Uint(u64),
+    Sint(i64),
+    Bool(bool),
+}
+
+fn decode_validated_value(value: Value) -> Result<DecodedValue, &'static str> {
+    let mut found = None;
+    let mut set = |candidate: DecodedValue| -> Result<(), &'static str> {
+        if found.replace(candidate).is_some() {
+            return Err("invalid value alternatives");
+        }
+        Ok(())
+    };
+    if let Some(v) = value.string {
+        set(DecodedValue::String(v))?;
     }
-    Ok(())
+    if let Some(v) = value.float {
+        set(DecodedValue::Float(v))?;
+    }
+    if let Some(v) = value.double {
+        set(DecodedValue::Double(v))?;
+    }
+    if let Some(v) = value.int {
+        set(DecodedValue::Int(v))?;
+    }
+    if let Some(v) = value.uint {
+        set(DecodedValue::Uint(v))?;
+    }
+    if let Some(v) = value.sint {
+        set(DecodedValue::Sint(v))?;
+    }
+    if let Some(v) = value.boolean {
+        set(DecodedValue::Bool(v))?;
+    }
+    found.ok_or("invalid value alternatives")
 }
 
 fn length_field<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
@@ -309,7 +334,7 @@ pub(crate) struct DecodedLayer {
     pub name: String,
     pub extent: u32,
     pub keys: Vec<String>,
-    pub values: Vec<Option<Value>>,
+    pub values: Vec<Option<DecodedValue>>,
     pub features: Vec<DecodedFeature>,
 }
 
@@ -375,8 +400,7 @@ pub(crate) fn decode_layer(
     if properties.is_none() {
         for (slot, raw_value) in values.iter_mut().zip(&value_messages) {
             let value = Value::decode(*raw_value).map_err(|error| error.to_string())?;
-            validate_value(&value).map_err(str::to_owned)?;
-            *slot = Some(value);
+            *slot = Some(decode_validated_value(value).map_err(str::to_owned)?);
         }
     }
     let mut features = Vec::new();
@@ -413,8 +437,7 @@ pub(crate) fn decode_layer(
                     .expect("tag value index was validated");
                 if value_slot.is_none() {
                     let value = Value::decode(*raw_value).map_err(|error| error.to_string())?;
-                    validate_value(&value).map_err(str::to_owned)?;
-                    *value_slot = Some(value);
+                    *value_slot = Some(decode_validated_value(value).map_err(str::to_owned)?);
                 }
                 tags.push((key_index, value_index));
             }
@@ -559,8 +582,8 @@ mod tests {
         assert_eq!(selected.features[0].id, Some(0));
         assert_eq!(selected.features[0].tags, vec![(0, 0)]);
         assert_eq!(
-            selected.values[0].as_ref().unwrap().string.as_deref(),
-            Some("station")
+            selected.values[0].as_ref(),
+            Some(&DecodedValue::String("station".to_owned()))
         );
         assert!(selected.values[1].is_none());
         assert!(

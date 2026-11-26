@@ -22,7 +22,7 @@ use crate::py::cells::h3::{
     h3_edge_index, h3_vertex_index, validate_h3_index_ids,
 };
 use crate::py::cells::{GridKind, Point, PyCellArray, Shape, sort_value_counts};
-use crate::py::numpy::float64_array;
+use crate::py::numpy::{ImmutableSliceOwner, float64_array, frozen_i64_owner};
 use crate::py::row::{RowContainer, RowGetItemContainer, RowIterState, array_getitem};
 
 fn hex_token(id: u64) -> String {
@@ -47,6 +47,9 @@ pub(crate) struct PyH3VertexArray {
     ids: Arc<[u64]>,
     selection: RowSelection,
 }
+
+impl frozen_i64_owner::Sealed for PyH3VertexArray {}
+impl ImmutableSliceOwner<u64> for PyH3VertexArray {}
 
 /// Lazy iterator over an `H3VertexArray`'s vertices.
 #[pyclass(
@@ -79,6 +82,9 @@ pub(crate) struct PyH3EdgeArray {
     ids: Arc<[u64]>,
     selection: RowSelection,
 }
+
+impl frozen_i64_owner::Sealed for PyH3EdgeArray {}
+impl ImmutableSliceOwner<u64> for PyH3EdgeArray {}
 
 /// Lazy iterator over an `H3EdgeArray`'s edges.
 #[pyclass(
@@ -677,16 +683,19 @@ macro_rules! h3_index_array_common {
     /// >>> type(edges.to_numpy()).__name__
     /// 'ndarray'
             fn to_numpy(slf: Bound<'_, Self>) -> PyResult<Py<PyAny>> {
-                let owner = slf.clone().into_any();
-                let borrowed = slf.borrow();
-                if let Some(values) = borrowed.logical_contiguous_ids() {
-                    // SAFETY: `values` is tied to `slf`, and `owner` pins that object as
-                    // the array base.
-                    return unsafe { crate::py::numpy::uint64_slice_array(owner, values) };
-                }
-                let array = &*borrowed;
-                let py = owner.py();
-                crate::py::numpy::uint64_array(py, py.detach(|| array.logical_ids_vec()))
+                let py = slf.py();
+                crate::py::numpy::frozen_slice_view_or(
+                    &slf,
+                    |this| {
+                        if let Some(values) = this.logical_contiguous_ids() {
+                            return Ok(crate::py::numpy::FrozenSliceOr::Borrowed(values));
+                        }
+                        Ok(crate::py::numpy::FrozenSliceOr::Owned(
+                            py.detach(|| this.logical_ids_vec()),
+                        ))
+                    },
+                    crate::py::numpy::uint64_array,
+                )
             }
 
             /// NumPy array protocol.

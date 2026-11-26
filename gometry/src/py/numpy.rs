@@ -107,24 +107,6 @@ pub(crate) fn astype_readonly(
     Ok(cast.unbind())
 }
 
-/// Read-only `NumPy` view over a `u64` slice owned by `owner`.
-///
-/// # Safety
-///
-/// The returned array stores `owner` as its `NumPy` base object. Callers must
-/// pass a slice whose allocation stays valid and unreallocated for as long as
-/// the owner lives.
-pub(crate) unsafe fn uint64_slice_array(
-    owner: Bound<'_, PyAny>,
-    values: &[u64],
-) -> PyResult<Py<PyAny>> {
-    let view = ArrayView1::from(values);
-    // SAFETY: forwarded from this helper's caller.
-    let array = unsafe { PyArray1::borrow_from_array(&view, owner) };
-    freeze(&array)?;
-    Ok(array.into_any().unbind())
-}
-
 pub(crate) fn optional_float64_array(
     py: Python<'_>,
     values: impl IntoIterator<Item = Option<f64>>,
@@ -162,21 +144,57 @@ pub(crate) fn bounds_array(py: Python<'_>, values: Vec<f64>) -> PyResult<Py<PyAn
 #[path = "frozen_i64_bound.rs"]
 mod frozen_i64_bound;
 
-pub(crate) use frozen_i64_bound::{ImmutableI64Owner, frozen_i64_owner};
-use frozen_i64_bound::{owner_derived_i64_slice, require_immutable_i64_owner};
+pub(crate) use frozen_i64_bound::{ImmutableI64Owner, ImmutableSliceOwner, frozen_i64_owner};
+use frozen_i64_bound::{
+    owner_derived_i64_slice, require_immutable_i64_owner, require_immutable_slice_owner,
+};
 
-/// Safe read-only `NumPy` view over immutable Arc i64 storage.
+/// Result of projecting an immutable frozen Python owner into either a
+/// zero-copy borrowed slice or an owned fallback payload.
+pub(crate) enum FrozenSliceOr<'a, E, O> {
+    Borrowed(&'a [E]),
+    Owned(O),
+}
+
+/// Safe read-only `NumPy` view over immutable backing storage owned by `slf`,
+/// with an owned fallback path when the selection is not contiguous.
 ///
-/// The closure ties `slf` and the returned slice lifetimes so the backing
-/// cannot outlive its owner. Two independent bounds enforce the safety claim:
+/// Two independent bounds enforce the safety claim:
 ///
 /// 1. **`PyClass<Frozen = True>`** — the language-level PyO3 frozen marker; a
 ///    mutable `#[pyclass]` cannot satisfy this bound at all.
-/// 2. **`ImmutableI64Owner`** — sealed opt-in for immutable i64 backing
-///    (only `Groups` implements it today).
-///
-/// The [`require_immutable_i64_owner`] call couples this function to the seal
-/// module so the where-clause cannot silently drop that half of the bound.
+/// 2. **`ImmutableSliceOwner<E>`** — sealed opt-in for immutable backing.
+pub(crate) fn frozen_slice_view_or<T, E, O>(
+    slf: &Bound<'_, T>,
+    pick: impl for<'a> FnOnce(&'a T) -> PyResult<FrozenSliceOr<'a, E, O>>,
+    fallback: impl FnOnce(Python<'_>, O) -> PyResult<Py<PyAny>>,
+) -> PyResult<Py<PyAny>>
+where
+    T: ImmutableSliceOwner<E> + PyClass<Frozen = pyo3::pyclass::boolean_struct::True>,
+    E: Element,
+{
+    let py = slf.py();
+    let owner = (*slf).clone().into_any();
+    let borrowed = slf.borrow();
+    require_immutable_slice_owner::<T, E>(&*borrowed);
+    match pick(&*borrowed)? {
+        FrozenSliceOr::Borrowed(values) => {
+            let view = ArrayView1::from(values);
+            // SAFETY: `ImmutableSliceOwner<E>` + frozen `PyClass` prove immutable
+            // backing; `pick`'s higher-ranked lifetime ties the slice to `slf`;
+            // `owner` pins that same object as the NumPy base.
+            let array = unsafe { PyArray1::borrow_from_array(&view, owner) };
+            freeze(&array)?;
+            Ok(array.into_any().unbind())
+        },
+        FrozenSliceOr::Owned(other) => {
+            drop(borrowed);
+            fallback(py, other)
+        },
+    }
+}
+
+/// Safe read-only `NumPy` view over immutable Arc i64 storage.
 pub(crate) fn frozen_i64_view<T>(
     slf: &Bound<'_, T>,
     pick: impl for<'a> FnOnce(&'a T) -> &'a [i64],
@@ -184,49 +202,15 @@ pub(crate) fn frozen_i64_view<T>(
 where
     T: ImmutableI64Owner + PyClass<Frozen = pyo3::pyclass::boolean_struct::True>,
 {
-    let owner = (*slf).clone().into_any();
-    let borrowed = slf.borrow();
-    // Production seal gate — same trait the compile-fail fixture path-includes.
-    require_immutable_i64_owner(&*borrowed);
-    let values = owner_derived_i64_slice(&*borrowed, pick);
-    // SAFETY: `ImmutableI64Owner` + frozen `PyClass` prove immutable
-    // backing; `pick` ties the slice lifetime to `slf`; `owner` is that same
-    // object pinned as the NumPy base.
-    unsafe { int64_slice_array(owner, values) }
-}
-
-/// Read-only `NumPy` view over an `i64` slice owned by `owner`.
-///
-/// # Safety
-///
-/// The returned array stores `owner` as its `NumPy` base object. Callers must
-/// pass a slice whose allocation stays valid and unreallocated for as long as
-/// the owner lives.
-pub(crate) unsafe fn int64_slice_array(
-    owner: Bound<'_, PyAny>,
-    values: &[i64],
-) -> PyResult<Py<PyAny>> {
-    let view = ArrayView1::from(values);
-    // SAFETY: forwarded from this helper's caller.
-    let array = unsafe { PyArray1::borrow_from_array(&view, owner) };
-    freeze(&array)?;
-    Ok(array.into_any().unbind())
-}
-
-/// Read-only `NumPy` view over an `f64` slice owned by `owner`.
-///
-/// # Safety
-///
-/// The returned array stores `owner` as its `NumPy` base object. Callers must
-/// pass a slice whose allocation stays valid and unreallocated for as long as
-/// the owner lives.
-pub(crate) unsafe fn float64_slice_array(
-    owner: Bound<'_, PyAny>,
-    values: &[f64],
-) -> PyResult<Py<PyAny>> {
-    let view = ArrayView1::from(values);
-    // SAFETY: forwarded from this helper's caller.
-    let array = unsafe { PyArray1::borrow_from_array(&view, owner) };
-    freeze(&array)?;
-    Ok(array.into_any().unbind())
+    frozen_slice_view_or::<T, i64, !>(
+        slf,
+        |owner| {
+            // Production seal gate — same trait the compile-fail fixture path-includes.
+            require_immutable_i64_owner(owner);
+            Ok(FrozenSliceOr::Borrowed(owner_derived_i64_slice(
+                owner, pick,
+            )))
+        },
+        |_, never| match never {},
+    )
 }

@@ -224,7 +224,6 @@ fn restore_arrow_column(
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(restore_arrow_value, module)?)?;
-    module.add_function(wrap_pyfunction!(restore_arrow_column, module)?)?;
+    pyo3_extra::add_functions!(module; restore_arrow_value, restore_arrow_column);
     Ok(())
 }

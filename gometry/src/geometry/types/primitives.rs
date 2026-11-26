@@ -95,55 +95,53 @@ pub(crate) struct MOrdinate(pub Option<f64>);
 ///
 /// The single source of truth for the `XY`/`XYZ`/`XYM`/`XYZM` dimensionality,
 /// shared by geometry, WKT/WKB, and Arrow instead of stringly `&str` tags.
-/// A `u8` bitflag (Z=1, M=2).
+/// Encoded as a 4-variant `#[repr(u8)]` enum (Z=1, M=2) so `Option<Point>` and
+/// `Shape` can reuse the 252 unused byte niches.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-#[repr(transparent)]
-pub struct CoordinateAxes(u8);
+#[expect(
+    clippy::upper_case_acronyms,
+    reason = "OGC coordinate dimensionality names (XY, XYZ, XYM, XYZM)"
+)]
+#[repr(u8)]
+pub enum CoordinateAxes {
+    XY = 0,
+    XYZ = 1,
+    XYM = 2,
+    XYZM = 3,
+}
 
 impl CoordinateAxes {
-    pub const XY: Self = Self(0);
-    pub const XYZ: Self = Self(Self::Z);
-    pub const XYM: Self = Self(Self::M);
-    pub const XYZM: Self = Self(Self::Z | Self::M);
-    const Z: u8 = 1;
-    const M: u8 = 2;
-
     pub(crate) const fn new(z: HasZ, m: HasM) -> Self {
-        let bits = (if z.0 { Self::Z } else { 0 }) | (if m.0 { Self::M } else { 0 });
-        debug_assert!(Self::from_bits(bits).is_some());
-        Self(bits)
-    }
-
-    pub(crate) const fn from_bits(bits: u8) -> Option<Self> {
-        if bits & !(Self::Z | Self::M) == 0 {
-            Some(Self(bits))
-        } else {
-            None
+        match (z.0, m.0) {
+            (false, false) => Self::XY,
+            (true, false) => Self::XYZ,
+            (false, true) => Self::XYM,
+            (true, true) => Self::XYZM,
         }
     }
 
     pub(crate) const fn bits(self) -> u8 {
-        self.0
+        self as u8
     }
 
     pub(crate) const fn with_axes(self, has_z: bool, has_m: bool) -> Self {
-        Self((if has_z { Self::Z } else { 0 }) | (if has_m { Self::M } else { 0 }))
+        Self::new(HasZ(has_z), HasM(has_m))
     }
 
     pub const fn has_z(self) -> bool {
-        self.0 & Self::Z != 0
+        matches!(self, Self::XYZ | Self::XYZM)
     }
 
     pub const fn has_m(self) -> bool {
-        self.0 & Self::M != 0
+        matches!(self, Self::XYM | Self::XYZM)
     }
 
     /// Number of ordinates per coordinate (2 for XY … 4 for XYZM).
     pub const fn dimension(self) -> usize {
-        match (self.has_z(), self.has_m()) {
-            (false, false) => 2,
-            (true, false) | (false, true) => 3,
-            (true, true) => 4,
+        match self {
+            Self::XY => 2,
+            Self::XYZ | Self::XYM => 3,
+            Self::XYZM => 4,
         }
     }
 
@@ -163,22 +161,22 @@ impl CoordinateAxes {
 
     /// Canonical tag: `"XY"`, `"XYZ"`, `"XYM"`, or `"XYZM"`.
     pub const fn as_str(self) -> &'static str {
-        match (self.has_z(), self.has_m()) {
-            (false, false) => "XY",
-            (true, false) => "XYZ",
-            (false, true) => "XYM",
-            (true, true) => "XYZM",
+        match self {
+            Self::XY => "XY",
+            Self::XYZ => "XYZ",
+            Self::XYM => "XYM",
+            Self::XYZM => "XYZM",
         }
     }
 
     /// WKT dimensionality tag including the leading space: `""`, `" Z"`, `"
     /// M"`, or `" ZM"` (e.g. `POINT Z (...)`).
     pub const fn wkt_tag(self) -> &'static str {
-        match (self.has_z(), self.has_m()) {
-            (false, false) => "",
-            (true, false) => " Z",
-            (false, true) => " M",
-            (true, true) => " ZM",
+        match self {
+            Self::XY => "",
+            Self::XYZ => " Z",
+            Self::XYM => " M",
+            Self::XYZM => " ZM",
         }
     }
 
@@ -190,12 +188,18 @@ impl CoordinateAxes {
     /// Union of two layouts — Z/M present if present in either. Used to fold
     /// the shared axes of a multi-part / mixed coordinate view.
     pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+        Self::new(
+            HasZ(self.has_z() || other.has_z()),
+            HasM(self.has_m() || other.has_m()),
+        )
     }
 
     /// Intersection of two layouts — Z/M present only if present in both.
     pub const fn intersection(self, other: Self) -> Self {
-        Self(self.0 & other.0)
+        Self::new(
+            HasZ(self.has_z() && other.has_z()),
+            HasM(self.has_m() && other.has_m()),
+        )
     }
 }
 

@@ -4,7 +4,7 @@
 //! coordinate storage and helpers via `use super::*`.
 use pyo3::types::{PyAny, PyDict, PyList};
 
-use crate::py::numpy::float64_matrix;
+use crate::py::numpy::{ImmutableSliceOwner, float64_matrix, frozen_i64_owner};
 use crate::py::row::{RowIndexOrSlice, parse_row_index_or_slice};
 use crate::py::sizeof::python_sizeof;
 use crate::{
@@ -36,6 +36,9 @@ pub struct PyCoordinates {
     /// rectangular coordinate-view layout.
     pub(crate) layout: Option<CoordinateAxes>,
 }
+
+impl frozen_i64_owner::Sealed for PyCoordinates {}
+impl ImmutableSliceOwner<f64> for PyCoordinates {}
 
 impl PyCoordinates {
     pub(crate) fn to_numpy_internal(

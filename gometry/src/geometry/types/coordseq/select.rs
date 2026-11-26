@@ -4,21 +4,24 @@ use super::{CoordSeq, CoordWindow, MColumn, Result, SharedSlice, reversed_column
 
 impl CoordSeq {
     /// Zero-copy coordinate sub-sequence: the same shared columns, a narrowed
-    /// XY window. Local M advances `offset` by `window.start` once; Shared M
-    /// stays aligned to the XY owner. Visible length is `CoordSeq::range`.
+    /// XY window and advanced M start. Visible length is `CoordSeq::range`.
     pub fn view(&self, window: CoordWindow) -> Self {
-        let start = self.range.start.wrapping_add(window.start() as u32);
+        let offset = window.start() as u32;
+        let start = self.range.start.wrapping_add(offset);
         let end = self.range.start.wrapping_add(window.end() as u32);
-        let ms = self
-            .ms
-            .as_ref()
-            .map(|column| column.view(window.start()..window.end()));
+        let m_start = if self.axes.has_m() {
+            self.m_start.wrapping_add(offset)
+        } else {
+            0
+        };
         Self {
             xs: self.xs.clone(),
             ys: self.ys.clone(),
             zs: self.zs.clone(),
-            ms,
+            ms: self.ms.clone(),
             range: start..end,
+            m_start,
+            axes: self.axes,
         }
     }
 
@@ -61,6 +64,8 @@ impl CoordSeq {
             zs: self.zs.clone(),
             ms: self.ms.clone(),
             range: self.range.clone(),
+            m_start: self.m_start,
+            axes: self.axes,
         }
     }
 
@@ -128,9 +133,7 @@ impl CoordSeq {
         let ys = SharedSlice::from_vec(ys);
         let zs = zs.map(SharedSlice::from_vec);
         let ms = ms.map(|values| MColumn::Shared(SharedSlice::from_vec(values)));
-        // SAFETY: the same source runs populate every column once, preserving
-        // parallel lengths and the source sequence's admitted vertex capacity.
-        unsafe { Self::from_shared_columns_unchecked(xs, ys, zs, ms) }
+        Self::from_admitted_columns(xs, ys, zs, ms)
     }
 
     /// Concatenate two sequences of identical axes. `Ok(None)` means only an

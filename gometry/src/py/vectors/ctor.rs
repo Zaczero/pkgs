@@ -57,24 +57,19 @@ impl Groups {
     /// kernels that stream matches directly.
     pub fn from_int64_csr(ids: Vec<usize>, offsets: Vec<i64>) -> Result<Self> {
         // Row ids are bounded by `isize::MAX` (the Vec length bound), so they
-        // always fit in i64; the bytemuck cast reuses that allocation in place.
-        // The fallback arm only fires on an allocation-layout mismatch, which
-        // no supported target produces.
+        // always fit in i64; the in-place cast reuses that allocation on 64-bit
+        // targets. The fallback arm only fires on an allocation-layout mismatch.
         fn cast_usize_vec(values: Vec<usize>) -> Result<Vec<i64>> {
-            bytemuck::allocation::try_cast_vec(values).map_or_else(
-                |(_, values)| {
-                    values
-                        .into_iter()
-                        .map(|value| {
-                            i64::try_from(value).map_err(|_| {
-                                ResourceError::SizeOverflowContext("index does not fit in int64")
-                                    .into()
-                            })
+            crate::collections::try_cast_vec_in_place(values).or_else(|values| {
+                values
+                    .into_iter()
+                    .map(|value| {
+                        i64::try_from(value).map_err(|_| {
+                            ResourceError::SizeOverflowContext("index does not fit in int64").into()
                         })
-                        .collect::<Result<Vec<_>>>()
-                },
-                Ok,
-            )
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
         }
         Self::from_int64_values_csr(cast_usize_vec(ids)?, offsets)
     }

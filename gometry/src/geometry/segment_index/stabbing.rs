@@ -42,8 +42,24 @@ pub(crate) const fn uses_linear_plan_for_len(len: usize) -> bool {
 /// still trip the factor and fall back to the interval tree.
 const DENSE_REF_FACTOR: usize = 16;
 
-/// Sentinel child / root for the flat interval tree.
-const NIL: u32 = u32::MAX;
+/// Non-zero node handle for the flat interval tree so `Option<ITreeNodeId>`
+/// stays 4 bytes via niche optimization instead of a raw `u32::MAX` sentinel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ITreeNodeId(std::num::NonZeroU32);
+
+impl ITreeNodeId {
+    fn from_index(index: usize) -> Self {
+        let raw = u32::try_from(index.wrapping_add(1))
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .expect("interval tree node index fits below u32::MAX");
+        Self(raw)
+    }
+
+    const fn index(self) -> usize {
+        self.0.get().wrapping_sub(1) as usize
+    }
+}
 
 /// One node of a centered (median-of-sorted-lo) interval tree.
 #[derive(Clone, Debug)]
@@ -53,8 +69,8 @@ struct ITreeNode {
     hi: f64,
     /// Max `hi` in this subtree (inclusive).
     max_hi: f64,
-    left: u32,
-    right: u32,
+    left: Option<ITreeNodeId>,
+    right: Option<ITreeNodeId>,
 }
 
 /// Representation chosen by the sizing pass.
@@ -71,7 +87,7 @@ enum YPlan {
     },
     IntervalTree {
         nodes: Vec<ITreeNode>,
-        root: u32,
+        root: Option<ITreeNodeId>,
     },
 }
 
@@ -584,7 +600,7 @@ fn build_itree(spans: &[(f64, f64)]) -> YPlan {
     if n == 0 {
         return YPlan::IntervalTree {
             nodes: Vec::new(),
-            root: NIL,
+            root: None,
         };
     }
     // Indices sorted by lo (then hi, then id for stability).
@@ -602,14 +618,18 @@ fn build_itree(spans: &[(f64, f64)]) -> YPlan {
     YPlan::IntervalTree { nodes, root }
 }
 
-/// Median-of-sorted-lo recursive build. Returns node index (`NIL` if empty).
+/// Median-of-sorted-lo recursive build. Returns node handle (`None` if empty).
 #[expect(
     clippy::indexing_slicing,
     reason = "median item IDs and postorder child IDs are bounded by this admitted spans/node arena"
 )]
-fn build_itree_node(order: &mut [u32], spans: &[(f64, f64)], nodes: &mut Vec<ITreeNode>) -> u32 {
+fn build_itree_node(
+    order: &mut [u32],
+    spans: &[(f64, f64)],
+    nodes: &mut Vec<ITreeNode>,
+) -> Option<ITreeNodeId> {
     if order.is_empty() {
-        return NIL;
+        return None;
     }
     let mid = order.len() / 2;
     let item = order[mid];
@@ -618,13 +638,13 @@ fn build_itree_node(order: &mut [u32], spans: &[(f64, f64)], nodes: &mut Vec<ITr
     let left = build_itree_node(&mut order[..mid], spans, nodes);
     let right = build_itree_node(&mut order[mid.wrapping_add(1)..], spans, nodes);
     let mut max_hi = hi;
-    if left != NIL {
-        max_hi = max_hi.max(nodes[left as usize].max_hi);
+    if let Some(left) = left {
+        max_hi = max_hi.max(nodes[left.index()].max_hi);
     }
-    if right != NIL {
-        max_hi = max_hi.max(nodes[right as usize].max_hi);
+    if let Some(right) = right {
+        max_hi = max_hi.max(nodes[right.index()].max_hi);
     }
-    let id = nodes.len() as u32;
+    let id = ITreeNodeId::from_index(nodes.len());
     nodes.push(ITreeNode {
         item,
         lo,
@@ -633,7 +653,7 @@ fn build_itree_node(order: &mut [u32], spans: &[(f64, f64)], nodes: &mut Vec<ITr
         left,
         right,
     });
-    id
+    Some(id)
 }
 
 /// Allocation-free, early-terminating interval-tree stabbing.
@@ -644,14 +664,11 @@ fn build_itree_node(order: &mut [u32], spans: &[(f64, f64)], nodes: &mut Vec<ITr
 /// heap alloc/free per probe.
 fn query_itree<B>(
     nodes: &[ITreeNode],
-    root: u32,
+    root: Option<ITreeNodeId>,
     y: f64,
     visit: &mut impl FnMut(u32) -> std::ops::ControlFlow<B>,
 ) -> Option<B> {
-    if root == NIL {
-        return None;
-    }
-    query_itree_node(nodes, root, y, visit)
+    query_itree_node(nodes, root?, y, visit)
 }
 
 #[expect(
@@ -660,18 +677,18 @@ fn query_itree<B>(
 )]
 fn query_itree_node<B>(
     nodes: &[ITreeNode],
-    idx: u32,
+    idx: ITreeNodeId,
     y: f64,
     visit: &mut impl FnMut(u32) -> std::ops::ControlFlow<B>,
 ) -> Option<B> {
     use std::ops::ControlFlow;
-    let node = &nodes[idx as usize];
+    let node = &nodes[idx.index()];
     if node.max_hi < y {
         return None;
     }
     // Left first (lower lo values) — same visit order as the prior stack walk.
-    if node.left != NIL
-        && let Some(b) = query_itree_node(nodes, node.left, y, visit)
+    if let Some(left) = node.left
+        && let Some(b) = query_itree_node(nodes, left, y, visit)
     {
         return Some(b);
     }
@@ -684,8 +701,8 @@ fn query_itree_node<B>(
     {
         return Some(b);
     }
-    if node.right != NIL {
-        return query_itree_node(nodes, node.right, y, visit);
+    if let Some(right) = node.right {
+        return query_itree_node(nodes, right, y, visit);
     }
     None
 }

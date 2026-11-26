@@ -423,14 +423,12 @@ pub(crate) fn snapshot_arrow_array(
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<ArrowValue>()?;
-    module.add_class::<OwnedArrowArray>()?;
+    pyo3_extra::add_classes!(module; ArrowValue, OwnedArrowArray);
     super::column::register(module)?;
     super::schema::register(module)?;
     super::state::register(module)?;
     super::table::register(module)?;
-    module.add_function(wrap_pyfunction!(arrow_value, module)?)?;
-    module.add_function(wrap_pyfunction!(snapshot_arrow_array, module)?)?;
+    pyo3_extra::add_functions!(module; arrow_value, snapshot_arrow_array);
     Ok(())
 }
 

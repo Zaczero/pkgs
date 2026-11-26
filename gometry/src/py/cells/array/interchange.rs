@@ -2,6 +2,9 @@ use pyo3::IntoPyObjectExt as _;
 
 use super::*;
 
+impl frozen_i64_owner::Sealed for PyCellArray {}
+impl ImmutableSliceOwner<u64> for PyCellArray {}
+
 impl PyCellArray {
     pub(super) fn has_missing(&self, py: Python<'_>) -> bool {
         if self.storage.missing.is_none() {
@@ -35,16 +38,17 @@ impl PyCellArray {
     }
 
     fn numeric_id_array(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
-        let owner = slf.clone().into_any();
-        let borrowed = slf.borrow();
-        if let Some(values) = borrowed.logical_contiguous_ids() {
-            // SAFETY: values is tied to slf, and owner pins that object as
-            // the array base.
-            return unsafe { uint64_slice_array(owner, values) };
-        }
-        let array = &*borrowed;
-        let py = owner.py();
-        uint64_array(py, py.detach(|| array.logical_ids_vec()))
+        let py = slf.py();
+        frozen_slice_view_or(
+            slf,
+            |this| {
+                if let Some(values) = this.logical_contiguous_ids() {
+                    return Ok(FrozenSliceOr::Borrowed(values));
+                }
+                Ok(FrozenSliceOr::Owned(py.detach(|| this.logical_ids_vec())))
+            },
+            uint64_array,
+        )
     }
 
     fn arrow_buffers(

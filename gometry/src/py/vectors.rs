@@ -1502,11 +1502,13 @@ fn restore_group_missing(groups: Groups, missing: Option<&Bound<'_, PyAny>>) -> 
 
 /// Register the public result containers on the module.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<Groups>()?;
-    module.add_class::<GroupsIter>()?;
-    module.add_function(wrap_pyfunction!(_unpickle_int64_groups_v1, module)?)?;
-    module.add_function(wrap_pyfunction!(_unpickle_float64_groups_v1, module)?)?;
-    module.add_function(wrap_pyfunction!(_unpickle_geometry_groups_v1, module)?)?;
-    module.add_function(wrap_pyfunction!(_unpickle_cell_groups_v1, module)?)?;
+    pyo3_extra::add_classes!(module; Groups, GroupsIter);
+    pyo3_extra::add_functions!(
+        module;
+        _unpickle_int64_groups_v1,
+        _unpickle_float64_groups_v1,
+        _unpickle_geometry_groups_v1,
+        _unpickle_cell_groups_v1,
+    );
     Ok(())
 }

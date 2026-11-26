@@ -271,19 +271,15 @@ fn classify_and_collect_stable_tuple<'py>(
 /// from the generic list-snapshot rules above.
 fn classify_and_collect_exact_tuple(tuple: &Bound<'_, PyTuple>) -> PyResult<CollectedFancyIndex> {
     let len = tuple.len();
-    if len == 0 {
+    let Some(first) = tuple.iter_borrowed().next() else {
         return Ok(CollectedFancyIndex::Empty);
-    }
-    // SAFETY: index 0 is in range for a non-empty exact tuple.
-    let first = unsafe { tuple.get_item_unchecked(0) };
+    };
     if first.cast_exact::<PyBool>().is_ok() {
         let py = tuple.py();
         let true_ptr = PyBool::new(py, true).as_ptr();
         let false_ptr = PyBool::new(py, false).as_ptr();
         let mut mask = Vec::with_capacity(len);
-        for i in 0..len {
-            // SAFETY: `i` is in `0..len` for this exact tuple.
-            let item = unsafe { tuple.get_item_unchecked(i) };
+        for item in tuple.iter_borrowed() {
             let ptr = item.as_ptr();
             if ptr == true_ptr {
                 mask.push(true);
@@ -297,9 +293,7 @@ fn classify_and_collect_exact_tuple(tuple: &Bound<'_, PyTuple>) -> PyResult<Coll
     }
     if first.cast::<PyInt>().is_ok() {
         let mut indices = Vec::with_capacity(len);
-        for i in 0..len {
-            // SAFETY: `i` is in `0..len` for this exact tuple.
-            let item = unsafe { tuple.get_item_unchecked(i) };
+        for item in tuple.iter_borrowed() {
             if item.cast_exact::<PyBool>().is_ok() {
                 return Ok(CollectedFancyIndex::Invalid);
             }

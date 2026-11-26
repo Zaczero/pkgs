@@ -219,8 +219,11 @@ pub(crate) fn materialize_feature_geometries(
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FeatureIterator>()?;
-    module.add_function(wrap_pyfunction!(iter_feature_rows, module)?)?;
-    module.add_function(wrap_pyfunction!(select_feature_rows, module)?)?;
-    module.add_function(wrap_pyfunction!(materialize_feature_geometries, module)?)?;
+    pyo3_extra::add_functions!(
+        module;
+        iter_feature_rows,
+        select_feature_rows,
+        materialize_feature_geometries,
+    );
     Ok(())
 }

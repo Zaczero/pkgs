@@ -95,8 +95,10 @@ pub(crate) struct VisiblePointRunKey {
 /// (which yield `Point` by value), index with [`point_at`](Self::point_at), and
 /// read hot kernels straight off the [`xs`](Self::xs)/[`ys`](Self::ys) columns.
 ///
-/// Column presence is the single source of axis truth: `zs`/`ms` are `Some`
-/// exactly when the sequence carries that ordinate (see [`axes`](Self::axes)).
+/// `axes` is the authoritative dimensionality tag; inactive `zs`/`ms` columns
+/// hold `SharedSlice::empty()`, and `m_start` stores the visible M start for
+/// both aligned and local M owners (keeping `CoordSeq` at 48 bytes and `Shape`
+/// within a single 64-byte cache line).
 #[derive(Clone, Debug)]
 pub struct CoordSeq {
     // `Arc`-shared columns + a row window: cloning a sequence (and any
@@ -104,15 +106,12 @@ pub struct CoordSeq {
     // sub-sequences — the enabler for packed lineal array storage.
     xs: SharedSlice<f64>,
     ys: SharedSlice<f64>,
-    zs: Option<SharedSlice<f64>>,
-    ms: Option<MColumn>,
+    zs: SharedSlice<f64>,
+    ms: SharedSlice<f64>,
     range: Range<u32>,
+    m_start: u32,
+    axes: CoordinateAxes,
 }
-
-// Three (fat) `Arc` pointers, an explicit M-column owner, and the u32 window;
-// the storage win is per-vertex, not per-sequence: the XY case (the common one)
-// holds 16 B/vertex in two `f64` columns versus the 40-byte AoS `Point` — 2.5×
-// less cache/bandwidth, and contiguous columns the reducers read with no gather.
 
 impl AsRef<Self> for CoordSeq {
     fn as_ref(&self) -> &Self {
@@ -142,8 +141,8 @@ impl CoordSeq {
         self.range.is_empty()
     }
 
-    /// The axes carried by every coordinate, derived from column presence.
+    /// The axes carried by every coordinate.
     pub const fn axes(&self) -> CoordinateAxes {
-        CoordinateAxes::new(HasZ(self.zs.is_some()), HasM(self.ms.is_some()))
+        self.axes
     }
 }

@@ -1,7 +1,7 @@
 use super::{
-    CoordSeq, CoordSeqBuilder, CoordWindow, CoordinateAxes, GeometryErrorKind, MColumn, MOrdinate,
-    Point, Result, SharedSlice, Unmetered, Work, XY, ZOrdinate, admit_m_column, column_all_finite,
-    ensure_coordseq_vertex_capacity,
+    CoordSeq, CoordSeqBuilder, CoordWindow, CoordinateAxes, GeometryErrorKind, HasM, HasZ, MColumn,
+    MOrdinate, Point, Result, SharedSlice, Unmetered, Work, XY, ZOrdinate, admit_m_column,
+    column_all_finite, ensure_coordseq_vertex_capacity,
 };
 
 pub(super) fn columns_all_finite(
@@ -39,15 +39,15 @@ pub(super) fn point_column_all_finite(values: &[f64], work: &mut impl Work) -> R
 
 impl CoordSeq {
     /// Empty sequence with the given axes.
-    pub fn empty(axes: CoordinateAxes) -> Self {
-        // Empty owners use the null representation, while the outer options
-        // preserve present-empty Z/M axes.
+    pub const fn empty(axes: CoordinateAxes) -> Self {
         Self {
             xs: SharedSlice::empty(),
             ys: SharedSlice::empty(),
-            zs: axes.has_z().then(SharedSlice::empty),
-            ms: axes.has_m().then(|| MColumn::Shared(SharedSlice::empty())),
+            zs: SharedSlice::empty(),
+            ms: SharedSlice::empty(),
             range: 0..0,
+            m_start: 0,
+            axes,
         }
     }
 
@@ -172,18 +172,14 @@ impl CoordSeq {
             return Err(GeometryErrorKind::CoordinateLength(xs.len(), zs.len()).into());
         }
         admit_m_column(ms.as_ref(), xs.len(), xs.len())?;
-        // SAFETY: capacity and every column's required length were admitted above.
-        Ok(unsafe { Self::from_shared_columns_unchecked(xs, ys, zs, ms) })
+        Ok(Self::from_admitted_columns(xs, ys, zs, ms))
     }
 
     /// Infallible assembly from already-frozen, validated owners.
     ///
-    /// # Safety
-    ///
-    /// XY/Z lengths are parallel. Shared M length equals XY. Local M covers
-    /// `offset + XY length` without using remaining suffix as a logical length.
-    /// Vertex capacity fits `i32`. Visible length is `0..xs.len()`.
-    pub(crate) unsafe fn from_shared_columns_unchecked(
+    /// Callers must have already admitted parallel XY/Z lengths, M coverage,
+    /// and vertex capacity.
+    pub(crate) fn from_admitted_columns(
         xs: SharedSlice<f64>,
         ys: SharedSlice<f64>,
         zs: Option<SharedSlice<f64>>,
@@ -194,12 +190,17 @@ impl CoordSeq {
         debug_assert!(admit_m_column(ms.as_ref(), xs.len(), xs.len()).is_ok());
         debug_assert!(ensure_coordseq_vertex_capacity(xs.len()).is_ok());
         let range = 0..xs.len() as u32;
+        let axes = CoordinateAxes::new(HasZ(zs.is_some()), HasM(ms.is_some()));
+        let zs = zs.unwrap_or_else(SharedSlice::empty);
+        let (ms, m_start) = ms.map_or_else(|| (SharedSlice::empty(), 0), |col| col.into_parts(0));
         Self {
             xs,
             ys,
             zs,
             ms,
             range,
+            m_start,
+            axes,
         }
     }
 
@@ -219,12 +220,19 @@ impl CoordSeq {
         debug_assert!(window.end() <= xs.len());
         debug_assert!(ensure_coordseq_vertex_capacity(xs.len()).is_ok());
         admit_m_column(ms.as_ref(), xs.len(), window.len())?;
+        let start = window.start() as u32;
+        let axes = CoordinateAxes::new(HasZ(zs.is_some()), HasM(ms.is_some()));
+        let zs = zs.unwrap_or_else(SharedSlice::empty);
+        let (ms, m_start) =
+            ms.map_or_else(|| (SharedSlice::empty(), 0), |col| col.into_parts(start));
         Ok(Self {
             xs,
             ys,
             zs,
             ms,
-            range: window.start() as u32..window.end() as u32,
+            range: start..window.end() as u32,
+            m_start,
+            axes,
         })
     }
 

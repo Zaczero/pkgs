@@ -18,8 +18,23 @@ pub(crate) const SEGMENT_INDEX_MIN_PAIRS: usize = 4096;
 /// Tiny pools cost less to test directly than to stage monotone runs and
 /// sweep their envelopes.
 const SWEEP_MIN_ITEMS: usize = 8;
-const CROSS_LEFT_SIDE: u8 = 1;
-const CROSS_RIGHT_SIDE: u8 = 2;
+
+/// Sweep operand tag: self-joins tag every entry `SelfJoin (0)`; bipartite
+/// sweeps tag `Left (1)` and `Right (2)` so same-operand pairs are rejected by
+/// a single bitwise `(a & b) == 0` test.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum SweepSide {
+    SelfJoin = 0,
+    Left = 1,
+    Right = 2,
+}
+
+impl SweepSide {
+    const fn pairs_with(self, other: Self) -> bool {
+        (self as u8) & (other as u8) == 0
+    }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -123,10 +138,8 @@ struct SweepEntry {
     cross_min: f64,
     cross_max: f64,
     ordinal: u32,
-    /// Bipartite sweeps tag the two operands `1` and `2`, so a pair from one
-    /// operand is `left.side & right.side != 0` and skips before any extent
-    /// compare; a self-join leaves every entry at `0`.
-    side: u8,
+    /// Operand side for self- vs cross-join filtering (`SweepSide::pairs_with`).
+    side: SweepSide,
 }
 
 #[derive(Clone, Copy)]
@@ -407,7 +420,7 @@ fn try_overlapping_bounds_sweep<B, W: Work>(
             cross_min: y_lo,
             cross_max: y_hi,
             ordinal: ordinal as u32,
-            side: 0,
+            side: SweepSide::SelfJoin,
         });
     }
     finish_sweep_entries_with_work(
@@ -448,7 +461,7 @@ fn try_overlapping_bounds_cross_sweep<B, W: Work>(
     entries.reserve(count);
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-    for (side, bounds) in [(CROSS_LEFT_SIDE, left), (CROSS_RIGHT_SIDE, right)] {
+    for (side, bounds) in [(SweepSide::Left, left), (SweepSide::Right, right)] {
         for (ordinal, bound) in bounds.iter().enumerate() {
             // Read the bounds, fold their extents, and publish one entry.
             work.charge_into_error(3)?;
@@ -669,7 +682,7 @@ fn try_candidate_pairs_over_runs<const OBLIQUE: bool, B, W: Work>(
             cross_min: y_lo,
             cross_max: y_hi,
             ordinal: u32_ordinal(ordinal)?,
-            side: 0,
+            side: SweepSide::SelfJoin,
         });
     }
     let projection = if OBLIQUE && runs.len() < SWEEP_BAND_MIN {
@@ -1025,7 +1038,7 @@ fn plain_windows<B, W: Work>(
             if right.sweep_min > left.sweep_max {
                 break;
             }
-            if left.side & right.side == 0
+            if left.side.pairs_with(right.side)
                 && right.cross_min <= left.cross_max
                 && right.cross_max >= left.cross_min
             {
@@ -1120,7 +1133,7 @@ fn banded_windows<B, W: Work>(
                 if right.sweep_min > left.sweep_max {
                     break;
                 }
-                if left.side & right.side == 0
+                if left.side.pairs_with(right.side)
                     && right.cross_min <= left.cross_max
                     && right.cross_max >= left.cross_min
                     && band_of(left.cross_min).max(band_of(right.cross_min)) == band
@@ -1144,13 +1157,16 @@ fn visit_pair<B, W: Work>(
     visit: &mut impl FnMut(usize, usize, &mut W) -> Result<ControlFlow<B>>,
 ) -> Result<ControlFlow<B>> {
     match (left.side, right.side) {
-        (CROSS_LEFT_SIDE, CROSS_RIGHT_SIDE) => {
+        (SweepSide::Left, SweepSide::Right) => {
             return visit(left.ordinal as usize, right.ordinal as usize, work);
         },
-        (CROSS_RIGHT_SIDE, CROSS_LEFT_SIDE) => {
+        (SweepSide::Right, SweepSide::Left) => {
             return visit(right.ordinal as usize, left.ordinal as usize, work);
         },
-        _ => {},
+        (SweepSide::SelfJoin, _)
+        | (_, SweepSide::SelfJoin)
+        | (SweepSide::Left, SweepSide::Left)
+        | (SweepSide::Right, SweepSide::Right) => {},
     }
     let (low, high) = if left.ordinal < right.ordinal {
         (left.ordinal, right.ordinal)
@@ -1172,10 +1188,10 @@ mod window_tests {
         #[case] expected: Vec<(usize, usize)>,
     ) {
         let entries = [
-            (7, CROSS_LEFT_SIDE, [0.0, 2.0], [-2.0, first_cross_max]),
-            (4, CROSS_RIGHT_SIDE, [1.0, 3.0], [0.0, 2.0]),
-            (3, CROSS_LEFT_SIDE, [2.0, 4.0], [-1.0, 1.0]),
-            (5, CROSS_RIGHT_SIDE, [5.0, 6.0], [-4.0, 0.0]),
+            (7, SweepSide::Left, [0.0, 2.0], [-2.0, first_cross_max]),
+            (4, SweepSide::Right, [1.0, 3.0], [0.0, 2.0]),
+            (3, SweepSide::Left, [2.0, 4.0], [-1.0, 1.0]),
+            (5, SweepSide::Right, [5.0, 6.0], [-4.0, 0.0]),
         ]
         .map(
             |(ordinal, side, [sweep_min, sweep_max], [cross_min, cross_max])| SweepEntry {

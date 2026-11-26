@@ -11,7 +11,7 @@ use numpy::{
 };
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyString};
+use pyo3::types::PyString;
 
 use crate::boundary::buffer_endian::{buffer_item_count, try_typed_buffer};
 use crate::py::cells::copy_numeric_ids;
@@ -123,7 +123,7 @@ pub(super) fn parse_h3_index<I: H3Index>(
     if let Some(index) = native(value) {
         return Ok(index);
     }
-    if value.cast_exact::<PyBool>().is_err() && crate::py_index_check(value) {
+    if pyo3_extra::protocol::has_non_bool_index(value) {
         let integer = crate::py_index_object("H3 index id", value)?;
         let id = integer.extract::<u64>().map_err(|_| {
             parse_error(

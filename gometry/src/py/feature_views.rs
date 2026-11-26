@@ -1550,11 +1550,13 @@ pub(crate) fn thaw_feature_value(value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<FeaturePropertyMapping>()?;
-    module.add_class::<FeaturePropertyRows>()?;
-    module.add_class::<FeaturePropertyColumn>()?;
-    module.add_function(wrap_pyfunction!(expose_feature_value, module)?)?;
-    module.add_function(wrap_pyfunction!(thaw_feature_value, module)?)?;
+    pyo3_extra::add_classes!(
+        module;
+        FeaturePropertyMapping,
+        FeaturePropertyRows,
+        FeaturePropertyColumn,
+    );
+    pyo3_extra::add_functions!(module; expose_feature_value, thaw_feature_value);
     let abc = module.py().import("collections.abc")?;
     abc.getattr("Mapping")?
         .call_method1("register", (module.getattr("_FeaturePropertyMapping")?,))?;

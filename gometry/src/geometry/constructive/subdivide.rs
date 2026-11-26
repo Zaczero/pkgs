@@ -280,74 +280,75 @@ fn push_subdivision_members(
     if members.is_empty() {
         return Ok(false);
     }
-    if let Some(polygon_traces) = item.polygon_traces.take() {
-        if !matches!(shape, Shape::MultiPolygon(_)) {
-            return Err(GeometryErrorKind::Invalid(
-                "polygon ring traces were attached to a non-multipart polygon shape".into(),
-            )
-            .into());
-        }
-        let mut traces = polygon_traces.into_iter();
-        let mut member_traces = Vec::with_capacity(members.len());
-        for member in &members {
-            let Shape::Polygon(polygon) = member else {
+    let vertex_cut = item.vertex_cut;
+    match std::mem::replace(&mut item.traces, SubdivisionTraces::None) {
+        SubdivisionTraces::Polygon {
+            traces: polygon_traces,
+            axes,
+        } => {
+            if !matches!(shape, Shape::MultiPolygon(_)) {
                 return Err(GeometryErrorKind::Invalid(
-                    "multipolygon member is not a polygon".into(),
-                )
-                .into());
-            };
-            let ring_count = polygon.rings().count();
-            let ring_traces = traces.by_ref().take(ring_count).collect::<Vec<_>>();
-            if ring_traces.len() != ring_count {
-                return Err(GeometryErrorKind::Invalid(
-                    "polygon ring traces do not match multipart members".into(),
+                    "polygon ring traces were attached to a non-multipart polygon shape".into(),
                 )
                 .into());
             }
-            member_traces.push(ring_traces);
-        }
-        if traces.next().is_some() {
-            return Err(GeometryErrorKind::Invalid(
-                "polygon ring traces contain an unassigned multipart member".into(),
-            )
-            .into());
-        }
-        for (member, polygon_traces) in members.into_iter().zip(member_traces).rev() {
-            work.push(SubdivisionWorkItem::with_polygon_traces(
-                member,
-                polygon_traces,
-                item.vertex_cut,
-                item.trace_axes.unwrap_or_else(|| item.shape.axes()),
-            ));
-        }
-        return Ok(true);
-    }
-    let member_traces = match item.traces.take() {
-        Some(traces) if traces.len() == members.len() => Some(traces),
-        Some(_) => {
-            return Err(GeometryErrorKind::Invalid(
-                "subdivision source traces do not match multipart members".into(),
-            )
-            .into());
+            let mut traces = polygon_traces.into_iter();
+            let mut member_traces = Vec::with_capacity(members.len());
+            for member in &members {
+                let Shape::Polygon(polygon) = member else {
+                    return Err(GeometryErrorKind::Invalid(
+                        "multipolygon member is not a polygon".into(),
+                    )
+                    .into());
+                };
+                let ring_count = polygon.rings().count();
+                let ring_traces = traces.by_ref().take(ring_count).collect::<Vec<_>>();
+                if ring_traces.len() != ring_count {
+                    return Err(GeometryErrorKind::Invalid(
+                        "polygon ring traces do not match multipart members".into(),
+                    )
+                    .into());
+                }
+                member_traces.push(ring_traces);
+            }
+            if traces.next().is_some() {
+                return Err(GeometryErrorKind::Invalid(
+                    "polygon ring traces contain an unassigned multipart member".into(),
+                )
+                .into());
+            }
+            for (member, polygon_traces) in members.into_iter().zip(member_traces).rev() {
+                work.push(SubdivisionWorkItem::with_polygon_traces(
+                    member,
+                    polygon_traces,
+                    vertex_cut,
+                    axes,
+                ));
+            }
         },
-        None => None,
-    };
-    let vertex_cut = item.vertex_cut;
-    if let Some(traces) = member_traces {
-        for (member, trace) in members.into_iter().zip(traces).rev() {
-            work.push(SubdivisionWorkItem::with_traces(
-                member,
-                None,
-                None,
-                vec![trace],
-                vertex_cut,
-                item.trace_axes.unwrap_or_else(|| item.shape.axes()),
-            ));
-        }
-    } else {
-        for member in members.into_iter().rev() {
-            work.push(SubdivisionWorkItem::new(member, vertex_cut));
-        }
+        SubdivisionTraces::Line { traces, axes } => {
+            if traces.len() != members.len() {
+                return Err(GeometryErrorKind::Invalid(
+                    "subdivision source traces do not match multipart members".into(),
+                )
+                .into());
+            }
+            for (member, trace) in members.into_iter().zip(traces).rev() {
+                work.push(SubdivisionWorkItem::with_traces(
+                    member,
+                    None,
+                    None,
+                    vec![trace],
+                    vertex_cut,
+                    axes,
+                ));
+            }
+        },
+        SubdivisionTraces::None => {
+            for member in members.into_iter().rev() {
+                work.push(SubdivisionWorkItem::new(member, vertex_cut));
+            }
+        },
     }
     Ok(true)
 }
@@ -364,15 +365,17 @@ fn stage_line_vertices(
     if line.len() <= max_vertices || max_vertices < 2 {
         return Ok(false);
     }
-    let trace = match item.traces.as_deref() {
-        Some([trace]) => Some(trace),
-        Some(_) => {
-            return Err(GeometryErrorKind::Invalid(
-                "one line-string item has multiple source traces".into(),
-            )
-            .into());
+    let trace_with_axes = match &item.traces {
+        SubdivisionTraces::Line { traces, axes } => match traces.as_slice() {
+            [trace] => Some((trace, *axes)),
+            _ => {
+                return Err(GeometryErrorKind::Invalid(
+                    "one line-string item has multiple source traces".into(),
+                )
+                .into());
+            },
         },
-        None => None,
+        SubdivisionTraces::None | SubdivisionTraces::Polygon { .. } => None,
     };
     let mut start = 0;
     while start < line.len().saturating_sub(1) {
@@ -381,34 +384,25 @@ fn stage_line_vertices(
         let shape = Shape::LineString(LineSeq::row_view(line.as_coords(), window));
         let coordinate_count = Some(end.saturating_sub(start));
         let bounds = shape.bounds();
-        let traces = if let Some(trace) = trace {
+        let traces = if let Some((trace, axes)) = trace_with_axes {
             let mut slices = Vec::with_capacity(end.saturating_sub(start).saturating_sub(1));
             for edge in start..end.saturating_sub(1) {
                 work.charge_into_error(1)?;
                 slices.push((edge, ExactRational::zero(), ExactRational::one()));
             }
-            Some(vec![trace.compose_edges(&slices, work)?])
+            SubdivisionTraces::Line {
+                traces: vec![trace.compose_edges(&slices, work)?],
+                axes,
+            }
         } else {
-            None
+            SubdivisionTraces::None
         };
-        staged.push(match traces {
-            Some(traces) => SubdivisionWorkItem::with_traces(
-                shape,
-                bounds,
-                coordinate_count,
-                traces,
-                item.vertex_cut,
-                item.trace_axes.unwrap_or_else(|| item.shape.axes()),
-            ),
-            None => SubdivisionWorkItem {
-                shape,
-                bounds,
-                coordinate_count,
-                traces: None,
-                polygon_traces: None,
-                trace_axes: None,
-                vertex_cut: item.vertex_cut,
-            },
+        staged.push(SubdivisionWorkItem {
+            shape,
+            bounds,
+            coordinate_count,
+            traces,
+            vertex_cut: item.vertex_cut,
         });
         start = end.saturating_sub(1);
     }
@@ -437,13 +431,39 @@ fn owner_coordinate_count(shape: &Shape, logical_count: Option<usize>) -> usize 
     count
 }
 
+enum SubdivisionTraces {
+    None,
+    Line {
+        traces: Vec<SourceTrace>,
+        axes: crate::geometry::CoordinateAxes,
+    },
+    Polygon {
+        traces: Vec<SourceTrace>,
+        axes: crate::geometry::CoordinateAxes,
+    },
+}
+
+impl SubdivisionTraces {
+    const fn axes(&self) -> Option<crate::geometry::CoordinateAxes> {
+        match self {
+            Self::None => None,
+            Self::Line { axes, .. } | Self::Polygon { axes, .. } => Some(*axes),
+        }
+    }
+
+    fn as_slice(&self) -> Option<&[SourceTrace]> {
+        match self {
+            Self::None => None,
+            Self::Line { traces, .. } | Self::Polygon { traces, .. } => Some(traces),
+        }
+    }
+}
+
 struct SubdivisionWorkItem {
     shape: Shape,
     bounds: Option<Bounds>,
     coordinate_count: Option<usize>,
-    traces: Option<Vec<SourceTrace>>,
-    polygon_traces: Option<Vec<SourceTrace>>,
-    trace_axes: Option<crate::geometry::CoordinateAxes>,
+    traces: SubdivisionTraces,
     vertex_cut: bool,
 }
 
@@ -455,9 +475,7 @@ impl SubdivisionWorkItem {
             shape,
             bounds,
             coordinate_count,
-            traces: None,
-            polygon_traces: None,
-            trace_axes: None,
+            traces: SubdivisionTraces::None,
             vertex_cut,
         }
     }
@@ -468,24 +486,22 @@ impl SubdivisionWorkItem {
         coordinate_count: Option<usize>,
         traces: Vec<SourceTrace>,
         vertex_cut: bool,
-        trace_axes: crate::geometry::CoordinateAxes,
+        axes: crate::geometry::CoordinateAxes,
     ) -> Self {
         Self {
             shape,
             bounds,
             coordinate_count,
-            traces: Some(traces),
-            polygon_traces: None,
-            trace_axes: Some(trace_axes),
+            traces: SubdivisionTraces::Line { traces, axes },
             vertex_cut,
         }
     }
 
     fn with_polygon_traces(
         shape: Shape,
-        polygon_traces: Vec<SourceTrace>,
+        traces: Vec<SourceTrace>,
         vertex_cut: bool,
-        trace_axes: crate::geometry::CoordinateAxes,
+        axes: crate::geometry::CoordinateAxes,
     ) -> Self {
         let bounds = shape.bounds();
         let coordinate_count = ShapeCountQuery::default().coordinate_count(&shape);
@@ -493,9 +509,7 @@ impl SubdivisionWorkItem {
             shape,
             bounds,
             coordinate_count,
-            traces: None,
-            polygon_traces: Some(polygon_traces),
-            trace_axes: Some(trace_axes),
+            traces: SubdivisionTraces::Polygon { traces, axes },
             vertex_cut,
         }
     }
@@ -559,8 +573,7 @@ pub(crate) fn split<M: crate::geometry::ChartMetric>(
                         root_xy_positions_needed,
                     )?;
                     subdivision.ordinary_roots = Some(roots);
-                    item.traces = Some(traces);
-                    item.trace_axes = Some(axes);
+                    item.traces = SubdivisionTraces::Line { traces, axes };
                 },
                 Shape::Polygon(_) | Shape::MultiPolygon(_) => {
                     let (roots, traces) = SubdivisionRootCatalog::from_polygon_shape(
@@ -569,8 +582,7 @@ pub(crate) fn split<M: crate::geometry::ChartMetric>(
                         root_xy_positions_needed,
                     )?;
                     subdivision.ordinary_roots = Some(roots);
-                    item.polygon_traces = Some(traces);
-                    item.trace_axes = Some(axes);
+                    item.traces = SubdivisionTraces::Polygon { traces, axes };
                 },
                 Shape::Point(_)
                 | Shape::MultiPoint(_)
@@ -664,89 +676,53 @@ fn split_with_context<M: crate::geometry::ChartMetric>(
         if let Some(frame) = subdivision.frame {
             partition.set_geographic_frame(frame);
         }
-        let polygon_rooted = item.polygon_traces.is_some() && subdivision.ordinary_roots.is_some();
-        let trace_rooted = item.traces.is_some() && subdivision.ordinary_roots.is_some();
-        let declared_axes = item.trace_axes.unwrap_or_else(|| item.shape.axes());
-        let children = {
-            if polygon_rooted {
-                let roots = subdivision.ordinary_roots.as_ref().ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "ordinary polygon traces have no original root catalog".into(),
-                    )
-                })?;
-                let polygon_traces = item.polygon_traces.as_deref().ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "ordinary polygon root catalog lost its ring traces".into(),
-                    )
-                })?;
-                let mut trace_work = Unmetered;
-                let request = SubdivisionTraceRequest {
-                    source_shape: &item.shape,
-                    source_traces: Some(polygon_traces),
-                    roots,
-                    root_positions: roots.root_xy_positions_needed().then_some(roots),
-                    declared_axes,
-                    strict: drop,
-                    clip_operands: [1, 2],
-                    context,
-                    fallback_inventory: Some(&inventory),
-                    reuse_existing_source_vertices: true,
-                };
-                inventory.subdivision_parts_with_roots(
-                    &partition,
-                    &request,
-                    &mut subdivision.evaluation_states,
-                    budget,
-                    &mut trace_work,
-                )?
-            } else if trace_rooted {
-                let roots = subdivision.ordinary_roots.as_ref().ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "ordinary source traces have no original root catalog".into(),
-                    )
-                })?;
-                let mut trace_work = Unmetered;
-                inventory.subdivision_parts_with_roots(
-                    &partition,
-                    &SubdivisionTraceRequest {
-                        source_shape: &item.shape,
-                        source_traces: item.traces.as_deref(),
-                        roots,
-                        root_positions: roots.root_xy_positions_needed().then_some(roots),
-                        declared_axes,
-                        strict: drop,
-                        clip_operands: [1, 2],
-                        context,
-                        fallback_inventory: Some(&inventory),
-                        reuse_existing_source_vertices: true,
-                    },
-                    &mut subdivision.evaluation_states,
-                    budget,
-                    &mut trace_work,
-                )?
-            } else {
-                let [left, right] = inventory.subdivision_parts(
-                    &partition,
-                    &item.shape,
-                    item.shape.axes(),
-                    drop,
-                    [1, 2],
-                    budget,
-                    context,
-                )?;
-                [
-                    SubdivisionPart {
-                        shape: left,
-                        traces: None,
-                        polygon_traces: None,
-                    },
-                    SubdivisionPart {
-                        shape: right,
-                        traces: None,
-                        polygon_traces: None,
-                    },
-                ]
-            }
+        let trace_axes = item.traces.axes();
+        let declared_axes = trace_axes.unwrap_or_else(|| item.shape.axes());
+        let children = if let (Some(source_traces), Some(roots)) =
+            (item.traces.as_slice(), subdivision.ordinary_roots.as_ref())
+        {
+            let mut trace_work = Unmetered;
+            let request = SubdivisionTraceRequest {
+                source_shape: &item.shape,
+                source_traces: Some(source_traces),
+                roots,
+                root_positions: roots.root_xy_positions_needed().then_some(roots),
+                declared_axes,
+                strict: drop,
+                clip_operands: [1, 2],
+                context,
+                fallback_inventory: Some(&inventory),
+                reuse_existing_source_vertices: true,
+            };
+            inventory.subdivision_parts_with_roots(
+                &partition,
+                &request,
+                &mut subdivision.evaluation_states,
+                budget,
+                &mut trace_work,
+            )?
+        } else {
+            let [left, right] = inventory.subdivision_parts(
+                &partition,
+                &item.shape,
+                item.shape.axes(),
+                drop,
+                [1, 2],
+                budget,
+                context,
+            )?;
+            [
+                SubdivisionPart {
+                    shape: left,
+                    traces: None,
+                    polygon_traces: None,
+                },
+                SubdivisionPart {
+                    shape: right,
+                    traces: None,
+                    polygon_traces: None,
+                },
+            ]
         };
         if children.iter().all(|child| child.shape.is_empty()) {
             // A cut that cannot be represented by the exact arrangement must
@@ -810,13 +786,16 @@ fn split_with_context<M: crate::geometry::ChartMetric>(
             {
                 progressed |= progress;
             }
+            let child_traces = match (child.traces, child.polygon_traces, trace_axes) {
+                (Some(traces), None, Some(axes)) => SubdivisionTraces::Line { traces, axes },
+                (None, Some(traces), Some(axes)) => SubdivisionTraces::Polygon { traces, axes },
+                _ => SubdivisionTraces::None,
+            };
             work.push(SubdivisionWorkItem {
                 shape: child.shape,
                 bounds: child_bounds,
                 coordinate_count: child_coordinate_count,
-                traces: child.traces,
-                polygon_traces: child.polygon_traces,
-                trace_axes: item.trace_axes,
+                traces: child_traces,
                 vertex_cut: !progress,
             });
         }

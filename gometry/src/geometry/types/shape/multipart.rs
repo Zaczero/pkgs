@@ -1,3 +1,4 @@
+use super::collection::NonEmptyVec;
 use super::{
     CoordIter, CoordSeq, CoordSeqBuilder, CoordinateAxes, Coordinates, GeometryErrorKind, HeapSize,
     LineSeq, MultiLineString, MultiMember, MultiPoint, MultiPolygon, Point, Polygon, Result,
@@ -17,7 +18,7 @@ impl<T: crate::HeapSize> crate::HeapSize for MultiMember<T> {
 pub(super) enum MultipartMembers {
     Dense,
     // Contains at least one Empty; Value indices are consecutive encounter order.
-    Sparse(SharedSlice<MultiMember<usize>>),
+    Sparse(NonEmptyVec<MultiMember<usize>>),
 }
 
 impl MultipartMembers {
@@ -50,7 +51,7 @@ impl MultipartMembers {
             }
         }
         let layout = if let Some(indices) = indices {
-            Self::Sparse(SharedSlice::from_vec(indices))
+            Self::Sparse(NonEmptyVec::try_from_vec(indices)?)
         } else if present == 0 {
             return Err(GeometryErrorKind::EmptyGeometrySequence {
                 operation: "geometry payload",

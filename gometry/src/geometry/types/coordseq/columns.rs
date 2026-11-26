@@ -48,18 +48,13 @@ impl Clone for MColumn {
 }
 
 impl MColumn {
-    fn is_shared(&self) -> bool {
-        match self {
-            Self::Shared(owner) | Self::Local { owner, .. } => owner.is_shared(),
-        }
-    }
-
     fn owner(&self) -> SharedSlice<f64> {
         match self {
             Self::Shared(owner) | Self::Local { owner, .. } => owner.clone(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn values(&self, range: Range<usize>) -> &[f64] {
         let window = self.window(range);
         match self {
@@ -78,33 +73,16 @@ impl MColumn {
         }
     }
 
-    pub(super) fn view(&self, window: Range<usize>) -> Self {
+    pub(super) fn into_parts(self, default_start: u32) -> (SharedSlice<f64>, u32) {
         match self {
-            Self::Shared(owner) => Self::Shared(owner.clone()),
-            Self::Local { owner, offset } => Self::Local {
-                owner: owner.clone(),
-                offset: offset.wrapping_add(window.start),
-            },
+            Self::Shared(owner) => (owner, default_start),
+            Self::Local { owner, offset } => (owner, offset as u32),
         }
     }
 
     fn heap_bytes_saturating(&self) -> usize {
         match self {
             Self::Shared(owner) | Self::Local { owner, .. } => owner.shallow_heap_bytes(),
-        }
-    }
-
-    fn logical_heap_bytes(&self, range: Range<usize>) -> usize {
-        let window = self.window(range);
-        match self {
-            Self::Shared(owner) | Self::Local { owner, .. } => owner.logical_heap_bytes(window),
-        }
-    }
-
-    fn is_full_owner(&self, physical_len: usize) -> bool {
-        match self {
-            Self::Shared(owner) => owner.len() == physical_len,
-            Self::Local { owner, offset } => *offset == 0 && owner.len() == physical_len,
         }
     }
 }
@@ -118,7 +96,7 @@ fn local_m_covers(owner: &SharedSlice<f64>, offset: usize, visible: usize) -> Re
         }
         .into());
     };
-    if visible > remaining {
+    if visible > remaining || u32::try_from(offset).is_err() {
         return Err(GeometryErrorKind::CoordinateRange {
             start: offset,
             end: offset.wrapping_add(visible),
@@ -178,15 +156,13 @@ impl CoordSeq {
     }
 
     pub(crate) fn shared_z_key(&self) -> Option<(usize, usize)> {
-        let owner = self.zs.as_ref()?;
         let values = self.zs()?;
-        (owner.is_shared() && !values.is_empty()).then(|| (values.as_ptr().addr(), values.len()))
+        (self.zs.is_shared() && !values.is_empty()).then(|| (values.as_ptr().addr(), values.len()))
     }
 
     pub(crate) fn shared_m_key(&self) -> Option<(usize, usize)> {
-        let owner = self.ms.as_ref()?;
         let values = self.ms()?;
-        (owner.is_shared() && !values.is_empty()).then(|| (values.as_ptr().addr(), values.len()))
+        (self.ms.is_shared() && !values.is_empty()).then(|| (values.as_ptr().addr(), values.len()))
     }
 
     /// Identity of a visible full-ordinate window when any active column is
@@ -196,8 +172,8 @@ impl CoordSeq {
         if self.is_empty()
             || !(self.xs.is_shared()
                 || self.ys.is_shared()
-                || self.zs.as_ref().is_some_and(SharedSlice::is_shared)
-                || self.ms.as_ref().is_some_and(MColumn::is_shared))
+                || self.zs.is_shared()
+                || self.ms.is_shared())
         {
             return None;
         }
@@ -215,8 +191,8 @@ impl CoordSeq {
         self.xs
             .shallow_heap_bytes()
             .saturating_add(self.ys.shallow_heap_bytes())
-            .saturating_add(self.zs.as_ref().map_or(0, SharedSlice::shallow_heap_bytes))
-            .saturating_add(self.ms.as_ref().map_or(0, MColumn::heap_bytes_saturating))
+            .saturating_add(self.zs.shallow_heap_bytes())
+            .saturating_add(self.ms.shallow_heap_bytes())
     }
 
     /// Fixed owner overhead for a logical view into these shared columns.
@@ -232,14 +208,19 @@ impl CoordSeq {
         };
         column(!self.xs.is_empty())
             .saturating_add(column(!self.ys.is_empty()))
-            .saturating_add(column(
-                self.zs.as_ref().is_some_and(|column| !column.is_empty()),
-            ))
-            .saturating_add(column(self.ms.as_ref().is_some_and(
-                |column| match column {
-                    MColumn::Shared(owner) | MColumn::Local { owner, .. } => !owner.is_empty(),
-                },
-            )))
+            .saturating_add(column(!self.zs.is_empty()))
+            .saturating_add(column(!self.ms.is_empty()))
+    }
+
+    fn m_range(&self) -> Range<usize> {
+        let start = self.m_start as usize;
+        start..start.wrapping_add(self.len())
+    }
+
+    fn m_window(&self) -> &[f64] {
+        self.ms
+            .get(self.m_range())
+            .expect("admitted M window fits its owner")
     }
 
     pub(crate) fn logical_heap_bytes_saturating(&self) -> usize {
@@ -247,16 +228,16 @@ impl CoordSeq {
         self.xs
             .logical_heap_bytes(range.clone())
             .saturating_add(self.ys.logical_heap_bytes(range.clone()))
-            .saturating_add(
-                self.zs
-                    .as_ref()
-                    .map_or(0, |column| column.logical_heap_bytes(range.clone())),
-            )
-            .saturating_add(
-                self.ms
-                    .as_ref()
-                    .map_or(0, |column| column.logical_heap_bytes(range)),
-            )
+            .saturating_add(if self.axes.has_z() {
+                self.zs.logical_heap_bytes(range)
+            } else {
+                0
+            })
+            .saturating_add(if self.axes.has_m() {
+                self.ms.logical_heap_bytes(self.m_range())
+            } else {
+                0
+            })
     }
 
     /// Retained bytes for a packed coordinate owner exposing `count` rows.
@@ -266,14 +247,8 @@ impl CoordSeq {
         if count == self.len()
             && self.range.start == 0
             && self.range.end as usize == self.xs.len()
-            && self
-                .zs
-                .as_ref()
-                .is_none_or(|column| column.len() == self.xs.len())
-            && self
-                .ms
-                .as_ref()
-                .is_none_or(|column| column.is_full_owner(self.xs.len()))
+            && (!self.axes.has_z() || self.zs.len() == self.xs.len())
+            && (!self.axes.has_m() || (self.m_start == 0 && self.ms.len() == self.xs.len()))
         {
             self.heap_bytes_saturating()
         } else {
@@ -292,12 +267,23 @@ impl CoordSeq {
     /// The shared column storage + this sequence's windows — the zero-copy
     /// hand-off for buffer-protocol exports (Arrow coordinate buffers).
     pub(crate) fn column_arcs(&self) -> SharedColumns {
+        let window = self.range.start as usize..self.range.end as usize;
+        let ms = self.axes.has_m().then(|| {
+            if self.m_start == self.range.start && self.ms.len() == self.xs.len() {
+                MColumn::Shared(self.ms.clone())
+            } else {
+                MColumn::Local {
+                    owner: self.ms.clone(),
+                    offset: self.m_start as usize,
+                }
+            }
+        });
         SharedColumns {
             xs: self.xs.clone(),
             ys: self.ys.clone(),
-            zs: self.zs.clone(),
-            ms: self.ms.clone(),
-            window: self.range.start as usize..self.range.end as usize,
+            zs: self.axes.has_z().then(|| self.zs.clone()),
+            ms,
+            window,
         }
     }
 
@@ -319,13 +305,11 @@ impl CoordSeq {
     }
 
     pub fn zs(&self) -> Option<&[f64]> {
-        self.zs.as_deref().map(|column| self.window(column))
+        self.axes.has_z().then(|| self.window(&self.zs))
     }
 
     pub fn ms(&self) -> Option<&[f64]> {
-        self.ms
-            .as_ref()
-            .map(|column| column.values(self.range.start as usize..self.range.end as usize))
+        self.axes.has_m().then(|| self.m_window())
     }
 
     /// Whether this sequence's row window spans the whole backing column.
@@ -357,22 +341,18 @@ impl CoordSeq {
     /// The Z column (if present) carried with zero copy on the full-window
     /// common case — for ops that rewrite XY but leave Z untouched.
     pub(crate) fn carried_zs(&self) -> Option<SharedSlice<f64>> {
-        self.zs.as_ref().map(|column| self.carried(column))
+        self.axes.has_z().then(|| self.carried(&self.zs))
     }
 
     /// Carry M into newly computed coordinates, sharing a full owner and
     /// copying only the visible values of a partial owner, like XY/Z carry.
     pub(crate) fn carried_ms(&self) -> Option<MColumn> {
-        self.ms.as_ref().map(|column| {
-            if column.is_full_owner(self.len()) {
-                column.clone()
+        self.axes.has_m().then(|| {
+            if self.m_start == 0 && self.ms.len() == self.len() {
+                MColumn::Shared(self.ms.clone())
             } else {
                 MColumn::Local {
-                    owner: SharedSlice::from_vec(
-                        column
-                            .values(self.range.start as usize..self.range.end as usize)
-                            .to_vec(),
-                    ),
+                    owner: SharedSlice::from_vec(self.m_window().to_vec()),
                     offset: 0,
                 }
             }
@@ -418,7 +398,8 @@ impl CoordSeq {
 /// Compare two columns by bit pattern (so `NaN` is deterministic and
 /// `-0.0`/`0.0` stay distinct), mirroring [`Point`]'s structural identity.
 fn columns_bits_eq(left: &[f64], right: &[f64]) -> bool {
-    bytemuck::cast_slice::<f64, u8>(left) == bytemuck::cast_slice::<f64, u8>(right)
+    use zerocopy::IntoBytes as _;
+    left.as_bytes() == right.as_bytes()
 }
 
 impl PartialEq for CoordSeq {

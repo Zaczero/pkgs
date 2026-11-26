@@ -52,6 +52,17 @@ fn pickle_bytes_like<'py>(
 // pickle; derived engines (spatial indexes, prepared geometries, coverages)
 // are rebuilt instead, like their ecosystem counterparts.
 
+fn extend_f64_le_bytes(out: &mut Vec<u8>, values: &[f64]) {
+    if cfg!(target_endian = "little") {
+        use zerocopy::IntoBytes as _;
+        out.extend_from_slice(values.as_bytes());
+    } else {
+        for &value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
 /// One selected point coordinate column in logical row order.
 fn selected_f64_column_le_bytes(
     values: &[f64],
@@ -62,11 +73,23 @@ fn selected_f64_column_le_bytes(
         .checked_mul(size_of::<f64>())
         .ok_or_else(|| pickle_size_overflow("coordinate byte length overflows usize"))?;
     let mut out = Vec::with_capacity(byte_len);
-    for logical in 0..len {
-        let value = values
-            .get(selection.physical(logical))
-            .expect("pickle row selection is admitted against the coordinate column");
-        out.extend_from_slice(&value.to_le_bytes());
+    match selection {
+        RowSelectionRef::Identity => extend_f64_le_bytes(&mut out, values),
+        RowSelectionRef::Window { start, len } => {
+            let end = start.wrapping_add(len);
+            let slice = values
+                .get(start..end)
+                .expect("pickle row selection is admitted against the coordinate column");
+            extend_f64_le_bytes(&mut out, slice);
+        },
+        RowSelectionRef::Gather(_) => {
+            for logical in 0..len {
+                let value = values
+                    .get(selection.physical(logical))
+                    .expect("pickle row selection is admitted against the coordinate column");
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        },
     }
     Ok(out)
 }
@@ -84,9 +107,7 @@ fn selected_f64_windows_le_bytes(
         let selected = values
             .get(window)
             .expect("pickle CSR windows are admitted against the coordinate column");
-        for &value in selected {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
+        extend_f64_le_bytes(&mut out, selected);
     }
     Ok(out)
 }

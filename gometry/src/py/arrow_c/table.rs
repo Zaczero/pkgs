@@ -401,9 +401,7 @@ fn arrow_stream_reader(
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<OwnedArrowTable>()?;
-    module.add_class::<OwnedArrowStreamReader>()?;
-    module.add_function(wrap_pyfunction!(snapshot_arrow_c, module)?)?;
-    module.add_function(wrap_pyfunction!(arrow_stream_reader, module)?)?;
+    pyo3_extra::add_classes!(module; OwnedArrowTable, OwnedArrowStreamReader);
+    pyo3_extra::add_functions!(module; snapshot_arrow_c, arrow_stream_reader);
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! The Tile cell class and parsing helpers.
 use pyo3::exceptions::PyTypeError;
 use pyo3::pymethods;
-use pyo3::types::{PyAny, PyBool, PyDict, PyTuple};
+use pyo3::types::{PyAny, PyDict, PyTuple};
 
 use crate::Typed;
 use crate::curves::morton_interleave;
@@ -68,7 +68,7 @@ pub(crate) fn tile_arg(cell: &Bound<'_, PyAny>) -> PyResult<Tile> {
     if let Ok(cell) = cell.cast_exact::<PyTile>() {
         return Ok(cell.get().cell);
     }
-    if cell.cast_exact::<PyBool>().is_err() && crate::py_index_check(cell) {
+    if pyo3_extra::protocol::has_non_bool_index(cell) {
         let integer = crate::py_index_object("tile id", cell)?;
         let id = integer.extract::<u64>().map_err(|_| {
             parse_error(

@@ -171,10 +171,7 @@ impl GridKind {
     }
 
     pub(crate) fn id_from_value(self, value: &Bound<'_, PyAny>) -> PyResult<u64> {
-        if self != Self::GeohashCell
-            && value.cast_exact::<PyBool>().is_err()
-            && crate::py_index_check(value)
-        {
+        if self != Self::GeohashCell && pyo3_extra::protocol::has_non_bool_index(value) {
             let integer = crate::py_index_object(self.class_name(), value)?;
             let id = integer.extract::<u64>().map_err(|_| {
                 parse_error(
@@ -198,9 +195,7 @@ impl GridKind {
 }
 
 pub(super) fn is_custom_index_provider(value: &Bound<'_, PyAny>) -> bool {
-    value.cast_exact::<PyBool>().is_err()
-        && value.cast::<PyInt>().is_err()
-        && crate::py_index_check(value)
+    value.cast::<PyInt>().is_err() && pyo3_extra::protocol::has_non_bool_index(value)
 }
 
 /// The id a membership query (`in`, `index`, `count`) names, or `None` when

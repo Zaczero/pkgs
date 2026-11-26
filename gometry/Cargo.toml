@@ -30,7 +30,6 @@ arrow-array = { version = "60.1", default-features = false, features = ["ffi"] }
 arrow-buffer = { version = "60.1", default-features = false }
 arrow-data = { version = "60.1", default-features = false }
 arrow-schema = { version = "60.1", default-features = false, features = ["ffi"] }
-bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
 fast_hilbert = { version = "2.1.0", default-features = false }
 geographiclib-rs = { version = "0.2.7", default-features = false, features = [
   "accurate"
@@ -73,6 +72,7 @@ serde_json = { workspace = true, default-features = false, features = [
 ] }
 smol_str = { version = "0.3.6", default-features = false, features = ["std"] }
 thiserror = { workspace = true, default-features = false, features = ["std"] }
+zerocopy.workspace = true
 zmij = { version = "1.0.21", default-features = false }
 
 [dev-dependencies]

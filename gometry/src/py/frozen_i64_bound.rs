@@ -25,12 +25,20 @@ pub(crate) mod frozen_i64_owner {
 /// could opt into the storage half of the safety claim.
 pub(crate) trait ImmutableI64Owner: frozen_i64_owner::Sealed {}
 
+/// Marker for a frozen owner whose retained `E` slice storage is immutable.
+pub(crate) trait ImmutableSliceOwner<E>: frozen_i64_owner::Sealed {}
+
+impl<T: ImmutableI64Owner> ImmutableSliceOwner<i64> for T {}
+
 /// Production gate used by the owner-derived NumPy view helpers.
 ///
 /// Keeping this call at each helper couples its bound to this module so the
 /// storage seal cannot silently drift. Compile-fail fixtures path-include this
 /// file and prove that the seal and owner-borrowing contract remain required.
 pub(crate) const fn require_immutable_i64_owner<T: ImmutableI64Owner>(_owner: &T) {}
+
+/// Generic counterpart to [`require_immutable_i64_owner`] for sealed slice owners.
+pub(crate) const fn require_immutable_slice_owner<T: ImmutableSliceOwner<E>, E>(_owner: &T) {}
 
 /// Borrow a slice derived from the owner for exactly the owner's lifetime.
 ///

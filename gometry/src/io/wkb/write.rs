@@ -64,6 +64,9 @@ fn write_columns(
     zs: Option<&[f64]>,
     ms: Option<&[f64]>,
 ) {
+    use zerocopy::IntoBytes as _;
+    use zerocopy::byteorder::little_endian::F64 as LeF64;
+
     let count = xs.len();
     debug_assert_eq!(ys.len(), count);
     debug_assert!(zs.is_none_or(|z| z.len() == count));
@@ -80,32 +83,26 @@ fn write_columns(
     match (zs, ms) {
         (None, None) => {
             for (&x, &y) in std::iter::zip(xs, ys) {
-                out.extend_from_slice(&x.to_le_bytes());
-                out.extend_from_slice(&y.to_le_bytes());
+                out.extend_from_slice([LeF64::new(x), LeF64::new(y)].as_bytes());
             }
         },
         (Some(zs), None) => {
             for ((&x, &y), &z) in std::iter::zip(std::iter::zip(xs, ys), zs) {
-                out.extend_from_slice(&x.to_le_bytes());
-                out.extend_from_slice(&y.to_le_bytes());
-                out.extend_from_slice(&z.to_le_bytes());
+                out.extend_from_slice([LeF64::new(x), LeF64::new(y), LeF64::new(z)].as_bytes());
             }
         },
         (None, Some(ms)) => {
             for ((&x, &y), &m) in std::iter::zip(std::iter::zip(xs, ys), ms) {
-                out.extend_from_slice(&x.to_le_bytes());
-                out.extend_from_slice(&y.to_le_bytes());
-                out.extend_from_slice(&m.to_le_bytes());
+                out.extend_from_slice([LeF64::new(x), LeF64::new(y), LeF64::new(m)].as_bytes());
             }
         },
         (Some(zs), Some(ms)) => {
             for (((&x, &y), &z), &m) in
                 std::iter::zip(std::iter::zip(std::iter::zip(xs, ys), zs), ms)
             {
-                out.extend_from_slice(&x.to_le_bytes());
-                out.extend_from_slice(&y.to_le_bytes());
-                out.extend_from_slice(&z.to_le_bytes());
-                out.extend_from_slice(&m.to_le_bytes());
+                out.extend_from_slice(
+                    [LeF64::new(x), LeF64::new(y), LeF64::new(z), LeF64::new(m)].as_bytes(),
+                );
             }
         },
     }

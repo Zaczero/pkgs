@@ -1,6 +1,45 @@
+use zerocopy::byteorder::little_endian::I64 as LeI64;
+use zerocopy::{ByteOrder, FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian, Unaligned};
+
 use super::buffers::{OwnedBuffer, checked_byte_span, snapshot_one_buffer_range};
 use super::layout::NullCount;
 use super::*;
+
+/// 16-byte Arrow BinaryView / StringView descriptor.
+///
+/// For `length <= 12`, `prefix` + `buffer_index` + `offset` hold the inline
+/// payload (with trailing zero padding). For `length > 12`, `prefix` holds the
+/// first four payload bytes and `(buffer_index, offset)` locate the data slice.
+#[derive(Clone, Copy, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+pub(in crate::py::arrow_c) struct BinaryViewDescriptor<O: ByteOrder = LittleEndian> {
+    pub(in crate::py::arrow_c) length: zerocopy::byteorder::I32<O>,
+    pub(in crate::py::arrow_c) prefix: [u8; 4],
+    pub(in crate::py::arrow_c) buffer_index: zerocopy::byteorder::I32<O>,
+    pub(in crate::py::arrow_c) offset: zerocopy::byteorder::I32<O>,
+}
+
+impl<O: ByteOrder> BinaryViewDescriptor<O> {
+    pub(in crate::py::arrow_c) fn slice_from_bytes(bytes: &[u8]) -> &[Self] {
+        let (chunks, _) = bytes.as_chunks::<16>();
+        zerocopy::transmute_ref!(chunks)
+    }
+
+    pub(in crate::py::arrow_c) fn slice_from_bytes_mut(bytes: &mut [u8]) -> &mut [Self] {
+        let (chunks, _) = bytes.as_chunks_mut::<16>();
+        zerocopy::transmute_mut!(chunks)
+    }
+
+    pub(in crate::py::arrow_c) fn inline_bytes(&self, length: usize) -> Option<&[u8]> {
+        self.as_bytes().get(4..4_usize.wrapping_add(length))
+    }
+
+    pub(in crate::py::arrow_c) fn inline_padding_is_zero(self, length: usize) -> bool {
+        self.as_bytes()
+            .get(4_usize.wrapping_add(length)..)
+            .is_some_and(|padding| padding.iter().all(|&byte| byte == 0))
+    }
+}
 
 /// Validate the four-byte BinaryView inline prefix against the selected owned
 /// payload.  The descriptor and data are already copied, so this check never
@@ -18,21 +57,18 @@ pub(super) fn validate_binary_view_prefixes(
         return Ok(());
     };
     let validity_buffer = OwnedBuffer::Bytes(Arc::clone(validity));
-    let (descriptors, _) = views.as_chunks::<16>();
+    let descriptors = BinaryViewDescriptor::<LittleEndian>::slice_from_bytes(views);
     for (row, view) in descriptors.iter().take(array.length).enumerate() {
         if !owned_binary_view_row_is_valid(array, &validity_buffer, row)? {
             continue;
         }
-        let length = i32::from_le_bytes([view[0], view[1], view[2], view[3]]);
-        if length <= 12 {
+        if view.length.get() <= 12 {
             continue;
         }
-        let buffer_index =
-            usize::try_from(i32::from_le_bytes([view[8], view[9], view[10], view[11]]))
-                .map_err(|_| PyTypeError::new_err("Arrow binary-view buffer index is negative"))?;
-        let byte_offset =
-            usize::try_from(i32::from_le_bytes([view[12], view[13], view[14], view[15]]))
-                .map_err(|_| PyTypeError::new_err("Arrow binary-view byte offset is negative"))?;
+        let buffer_index = usize::try_from(view.buffer_index.get())
+            .map_err(|_| PyTypeError::new_err("Arrow binary-view buffer index is negative"))?;
+        let byte_offset = usize::try_from(view.offset.get())
+            .map_err(|_| PyTypeError::new_err("Arrow binary-view byte offset is negative"))?;
         // `views` has already been rebased to the selected data envelope, so
         // the descriptor's offset is directly an index into the owned payload.
         let local = byte_offset;
@@ -49,7 +85,7 @@ pub(super) fn validate_binary_view_prefixes(
                 ));
             },
         };
-        if payload != &view[4..8] {
+        if payload != view.prefix {
             return Err(PyTypeError::new_err(
                 "Arrow binary-view prefix does not match referenced data",
             ));
@@ -70,10 +106,10 @@ fn binary_view_declared_data_size(sizes: &[u8], buffer_index: usize) -> PyResult
         .ok_or_else(|| PyTypeError::new_err("Arrow binary-view variadic-sizes index overflows"))?;
     let bytes = sizes
         .get(byte_offset..end)
-        .ok_or_else(|| PyTypeError::new_err("Arrow binary-view buffer index out of range"))?
-        .first_chunk::<8>()
-        .ok_or_else(|| PyTypeError::new_err("Arrow binary-view variadic size is truncated"))?;
-    usize::try_from(i64::from_le_bytes(*bytes)).map_err(|_| {
+        .ok_or_else(|| PyTypeError::new_err("Arrow binary-view buffer index out of range"))?;
+    let size = LeI64::read_from_bytes(bytes)
+        .map_err(|_| PyTypeError::new_err("Arrow binary-view variadic size is truncated"))?;
+    usize::try_from(size.get()).map_err(|_| {
         PyTypeError::new_err("Arrow binary-view variadic data buffer size is negative or too large")
     })
 }
@@ -101,7 +137,7 @@ pub(super) fn scan_binary_view_data_ranges_owned(
     }
     let sizes_index = array.n_buffers.wrapping_sub(1);
     let mut declared_sizes = HashMap::new();
-    let (descriptors, _) = views.as_chunks::<16>();
+    let descriptors = BinaryViewDescriptor::<LittleEndian>::slice_from_bytes(views);
     if descriptors.len() < array.length {
         return Err(PyTypeError::new_err(
             "Arrow binary-view buffer is shorter than declared",
@@ -111,27 +147,24 @@ pub(super) fn scan_binary_view_data_ranges_owned(
         if !owned_binary_view_row_is_valid(array, validity, row)? {
             continue;
         }
-        let length = i32::from_le_bytes([view[0], view[1], view[2], view[3]]);
-        let length = usize::try_from(length)
+        let length = usize::try_from(view.length.get())
             .map_err(|_| PyTypeError::new_err("Arrow binary-view length is negative"))?;
         if length <= 12 {
-            if view.iter().skip(4).skip(length).any(|&b| b != 0) {
+            if !view.inline_padding_is_zero(length) {
                 return Err(PyTypeError::new_err(
                     "Arrow binary-view inline padding must be zero",
                 ));
             }
             continue;
         }
-        let buffer_index = i32::from_le_bytes([view[8], view[9], view[10], view[11]]);
-        let buffer_index = usize::try_from(buffer_index)
+        let buffer_index = usize::try_from(view.buffer_index.get())
             .map_err(|_| PyTypeError::new_err("Arrow binary-view buffer index is negative"))?;
         if buffer_index >= max_data_buffers {
             return Err(PyTypeError::new_err(
                 "Arrow binary-view buffer index out of range",
             ));
         }
-        let byte_offset = i32::from_le_bytes([view[12], view[13], view[14], view[15]]);
-        let byte_offset = usize::try_from(byte_offset)
+        let byte_offset = usize::try_from(view.offset.get())
             .map_err(|_| PyTypeError::new_err("Arrow binary-view byte offset is negative"))?;
         let span_end = byte_offset
             .checked_add(length)
@@ -192,26 +225,23 @@ pub(super) fn rebase_owned_binary_view_offsets(
         return Ok(views.clone());
     };
     let mut rebased = views.to_vec();
-    let (views, remainder) = rebased.as_chunks_mut::<16>();
-    debug_assert!(remainder.is_empty());
-    for (row, view) in views.iter_mut().enumerate() {
+    debug_assert!(rebased.len().is_multiple_of(16));
+    let descriptors = BinaryViewDescriptor::<LittleEndian>::slice_from_bytes_mut(&mut rebased);
+    for (row, view) in descriptors.iter_mut().enumerate() {
         // Null BinaryView descriptors are explicitly inert: their control
         // bytes may be arbitrary and must neither establish a range nor be
         // parsed/rebased (the same rule as the owned range scan).
         if !owned_binary_view_row_is_valid(array, validity, row)? {
             continue;
         }
-        let length = i32::from_le_bytes([view[0], view[1], view[2], view[3]]);
-        let length = usize::try_from(length)
+        let length = usize::try_from(view.length.get())
             .map_err(|_| PyTypeError::new_err("Arrow binary-view length is negative"))?;
         if length <= 12 {
             continue;
         }
-        let buffer_index = i32::from_le_bytes([view[8], view[9], view[10], view[11]]);
-        let buffer_index = usize::try_from(buffer_index)
+        let buffer_index = usize::try_from(view.buffer_index.get())
             .map_err(|_| PyTypeError::new_err("Arrow binary-view buffer index is negative"))?;
-        let byte_offset = i32::from_le_bytes([view[12], view[13], view[14], view[15]]);
-        let byte_offset = usize::try_from(byte_offset)
+        let byte_offset = usize::try_from(view.offset.get())
             .map_err(|_| PyTypeError::new_err("Arrow binary-view byte offset is negative"))?;
         let range = ranges.get(&buffer_index).ok_or_else(|| {
             PyTypeError::new_err("Arrow binary-view data range is missing for a referenced view")
@@ -221,7 +251,7 @@ pub(super) fn rebase_owned_binary_view_offsets(
             .ok_or_else(|| PyTypeError::new_err("Arrow binary-view data range is invalid"))?;
         let local = i32::try_from(local)
             .map_err(|_| PyTypeError::new_err("Arrow binary-view offset exceeds i32 range"))?;
-        view[12..16].copy_from_slice(&local.to_le_bytes());
+        view.offset.set(local);
     }
     Ok(OwnedBuffer::Bytes(arc_from_vec(rebased)))
 }

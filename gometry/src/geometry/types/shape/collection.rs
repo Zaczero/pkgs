@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{
     CoordinateAxes, Deref, Dimension, GeometryErrorKind, GeometryKind, MAX_NESTING, NonZeroU8,
     Result, Shape, ShapeHeapMemo, SharedSlice, SharedSliceIter,
@@ -35,8 +37,22 @@ impl Shape {
 
 /// A checked nonempty vector used by shape payloads. Empty top-level values
 /// have a typed [`Shape::Empty`] variant instead.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct NonEmptyVec<T>(SharedSlice<T>);
+///
+/// Stores `Arc<Vec<T>>` directly (rather than `SharedSlice`'s `Option<Arc<Vec<T>>>`)
+/// so the null-pointer niche stays available to enclosing enums such as
+/// [`super::MultipartMembers`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::rc_buffer,
+    reason = "nonempty owner is Arc<Vec<T>> so retained capacity remains visible to heap accounting"
+)]
+pub struct NonEmptyVec<T>(Arc<Vec<T>>);
+
+impl<T> Clone for NonEmptyVec<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
 
 impl<T> NonEmptyVec<T> {
     pub(crate) fn try_from_vec(items: Vec<T>) -> Result<Self> {
@@ -46,7 +62,12 @@ impl<T> NonEmptyVec<T> {
             }
             .into());
         }
-        Ok(Self(SharedSlice::from_vec(items)))
+        Ok(Self(Arc::new(items)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -54,11 +75,13 @@ impl<T> NonEmptyVec<T> {
     }
 
     pub(crate) fn is_shared(&self) -> bool {
-        self.0.is_shared()
+        Arc::strong_count(&self.0) > 1
     }
 
     fn shallow_heap_bytes(&self) -> usize {
-        self.0.shallow_heap_bytes()
+        crate::heap_size::ARC_CONTROL_BYTES
+            .saturating_add(std::mem::size_of::<Vec<T>>())
+            .saturating_add(self.0.capacity().saturating_mul(std::mem::size_of::<T>()))
     }
 }
 
@@ -66,7 +89,7 @@ impl<T> std::ops::Deref for NonEmptyVec<T> {
     type Target = [T];
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.0.as_slice()
     }
 }
 
@@ -84,13 +107,18 @@ impl<T: Clone> IntoIterator for NonEmptyVec<T> {
     type IntoIter = SharedSliceIter<T>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter_owned()
+        SharedSlice::from_arc_vec(self.0).iter_owned()
     }
 }
 
 impl<T: crate::HeapSize> crate::HeapSize for NonEmptyVec<T> {
     fn heap_bytes(&self) -> usize {
-        self.0.heap_bytes()
+        self.shallow_heap_bytes().saturating_add(
+            self.0
+                .iter()
+                .map(crate::HeapSize::heap_bytes)
+                .fold(0_usize, usize::saturating_add),
+        )
     }
 }
 

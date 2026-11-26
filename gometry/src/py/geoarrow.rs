@@ -75,12 +75,7 @@ impl GeometryEncoding {
          'geoarrow.wkb' extension array";
 }
 
-/// Result of classifying a geoarrow point-struct field list.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct GeoarrowOrdinateLayout {
-    pub(crate) has_z: bool,
-    pub(crate) has_m: bool,
-}
+use crate::geometry::{CoordinateAxes, HasM, HasZ};
 
 /// Mandatory ordinate/storage classifier for geoarrow coordinate structs.
 ///
@@ -95,7 +90,7 @@ pub(crate) struct GeoarrowOrdinateLayout {
 /// `fields` is `(name, is_float64)` in schema order.
 pub(crate) fn classify_geoarrow_ordinates(
     fields: impl IntoIterator<Item = (impl AsRef<str>, bool)>,
-) -> Result<GeoarrowOrdinateLayout, &'static str> {
+) -> Result<CoordinateAxes, &'static str> {
     let mut n_x = 0_u8;
     let mut n_y = 0_u8;
     let mut n_z = 0_u8;
@@ -124,8 +119,5 @@ pub(crate) fn classify_geoarrow_ordinates(
     if n_z > 1 || n_m > 1 {
         return Err("geoarrow point struct allows at most one z and one m field");
     }
-    Ok(GeoarrowOrdinateLayout {
-        has_z: n_z == 1,
-        has_m: n_m == 1,
-    })
+    Ok(CoordinateAxes::new(HasZ(n_z == 1), HasM(n_m == 1)))
 }
