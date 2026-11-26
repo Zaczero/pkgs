@@ -16,7 +16,7 @@ class _GzipStreamEncoder:
     __slots__ = ('_obj',)
 
     def __init__(self, level: int) -> None:
-        self._obj = zlib.compressobj(level, zlib.DEFLATED, 31)
+        self._obj = zlib.compressobj(level, zlib.DEFLATED, zlib.MAX_WBITS | 16)
 
     def feed(self, data: bytes, flush: bool) -> Iterable[bytes]:
         out = self._obj.compress(data)

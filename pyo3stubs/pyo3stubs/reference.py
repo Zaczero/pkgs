@@ -12,23 +12,27 @@ from typing import Any, Union, cast, get_args, get_origin, get_type_hints
 
 import pyo3stubs
 from pyo3stubs import config as config_module
+from pyo3stubs.doc_structure import parse_doc
 from pyo3stubs.gates import GATES, Status
 
 
 def _parameter_docs(doc: str) -> dict[str, str]:
     """Read field prose from a config class's NumPy-style ``Parameters``."""
-    lines = inspect.cleandoc(doc).splitlines()
-    try:
-        section = lines.index('Parameters')
-    except ValueError:
-        return {}
-    if section + 1 >= len(lines) or not set(lines[section + 1]) <= {'-'}:
+    section_body = next(
+        (
+            section.body
+            for section in parse_doc(doc).sections
+            if section.name == 'Parameters'
+        ),
+        None,
+    )
+    if section_body is None:
         return {}
 
     result: dict[str, str] = {}
     name: str | None = None
     description: list[str] = []
-    for line in lines[section + 2 :]:
+    for line in section_body.splitlines():
         match = re.fullmatch(r'([A-Za-z_]\w*)\s*(?::.*)?', line)
         if match:
             if name is not None:

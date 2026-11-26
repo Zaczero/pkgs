@@ -17,7 +17,7 @@ from httpx_secure._network import protect_client as _protect_client
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from typing import TypeVar
+    from typing import Self, TypeVar
 
     from httpx import Request
 
@@ -56,7 +56,7 @@ class SSRFProtectionError(RequestError):
         *,
         hostname: str,
         port: int,
-    ) -> SSRFProtectionError:
+    ) -> Self:
         return cls(
             f'ip_str must be a valid IP address, got {ip_str!r}',
             hostname=hostname,
@@ -72,7 +72,7 @@ class SSRFProtectionError(RequestError):
         hostname: str,
         ip_addr: _IPAddress,
         port: int,
-    ) -> SSRFProtectionError:
+    ) -> Self:
         return cls(
             f'access denied: IP address {ip_str!r} is not globally reachable',
             hostname=hostname,
@@ -88,7 +88,7 @@ class SSRFProtectionError(RequestError):
         hostname: str,
         ip_addr: _IPAddress,
         port: int,
-    ) -> SSRFProtectionError:
+    ) -> Self:
         return cls(
             f'access denied: IP address {ip_str!r} failed custom validation',
             hostname=hostname,
@@ -105,7 +105,7 @@ class _DeniedAddress:
     port: int
 
     @classmethod
-    def from_exception(cls, error: SSRFProtectionError) -> _DeniedAddress:
+    def from_exception(cls, error: SSRFProtectionError) -> Self:
         return cls(
             message=str(error),
             hostname=error.hostname,

@@ -32,6 +32,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -158,10 +159,14 @@ def _pyright_project(cfg: StubConfig) -> Path:
         if (directory / 'pyrightconfig.json').is_file():
             return directory
         project = directory / 'pyproject.toml'
-        if project.is_file() and '[tool.pyright]' in project.read_text(
-            encoding='utf-8'
-        ):
-            return directory
+        if project.is_file():
+            try:
+                parsed = tomllib.loads(project.read_text(encoding='utf-8'))
+            except (OSError, tomllib.TOMLDecodeError):
+                parsed = {}
+            tool = parsed.get('tool')
+            if isinstance(tool, dict) and 'pyright' in tool:
+                return directory
     return cfg.stub_path.resolve().parent
 
 

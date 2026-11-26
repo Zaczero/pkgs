@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 from benchroom.stats import _median, median_interval  # pyright: ignore[reportPrivateUsage] - shared internal median
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Series:
     """One implementation's measurements of one case.
 
@@ -50,7 +50,7 @@ class Series:
         return median_interval(self.values) if len(self.values) > 1 else None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Summary:
     """One series' calculated values, shared by every presentation."""
 
@@ -62,7 +62,7 @@ class Summary:
     x: float | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Report:
     """Display comparable measurements with shared units and readable labels.
 

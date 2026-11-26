@@ -4,12 +4,30 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from benchroom.stats import OrderInterval, _median, median_order_interval  # pyright: ignore[reportPrivateUsage] - shared internal median
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+
+class Direction(StrEnum):
+    """Whether a paired ratio interval lies strictly above or below unity."""
+
+    ABOVE = 'above'
+    BELOW = 'below'
+    UNRESOLVED = 'unresolved'
+
+
+class StopReason(StrEnum):
+    """Why a prespecified sampling look stopped or requested another look."""
+
+    DIRECTION_RESOLVED = 'direction-resolved'
+    PRECISION_MET = 'precision-met'
+    CONTINUE = 'continue'
+    MAXIMUM_LOOK = 'maximum-look'
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,8 +73,8 @@ class SamplingDecision:
     uncertainty: OrderInterval
     confidence: float
     error_probability: float
-    direction: Literal['above', 'below', 'unresolved']
-    reason: Literal['direction-resolved', 'precision-met', 'continue', 'maximum-look']
+    direction: Direction
+    reason: StopReason
     next_look: int | None
 
     @property
@@ -89,22 +107,28 @@ def assess_ratios(
         ) from error
     error_probability = policy.error_probabilities[look]
     uncertainty = median_order_interval(ratios, error_probability=error_probability)
-    direction: Literal['above', 'below', 'unresolved'] = 'unresolved'
+    direction = Direction.UNRESOLVED
     precise = False
     if uncertainty.interval is not None:
         lower, upper = uncertainty.interval
-        direction = 'above' if lower > 1 else 'below' if upper < 1 else 'unresolved'
+        direction = (
+            Direction.ABOVE
+            if lower > 1
+            else Direction.BELOW
+            if upper < 1
+            else Direction.UNRESOLVED
+        )
         precise = upper / lower <= policy.precision_ratio
-    reason: Literal['direction-resolved', 'precision-met', 'continue', 'maximum-look']
+    reason: StopReason
     next_look = None
-    if direction != 'unresolved':
-        reason = 'direction-resolved'
+    if direction is not Direction.UNRESOLVED:
+        reason = StopReason.DIRECTION_RESOLVED
     elif precise:
-        reason = 'precision-met'
+        reason = StopReason.PRECISION_MET
     elif look == len(policy.looks) - 1:
-        reason = 'maximum-look'
+        reason = StopReason.MAXIMUM_LOOK
     else:
-        reason = 'continue'
+        reason = StopReason.CONTINUE
         next_look = policy.looks[look + 1]
     return SamplingDecision(
         _median(ratios),

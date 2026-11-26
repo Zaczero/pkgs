@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+from enum import StrEnum
 from functools import lru_cache
 
 from starlette.datastructures import MutableHeaders
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Literal
-
     from starlette.types import Message
+
+
+class StartVerdict(StrEnum):
+    SKIP = 'skip'
+    BUFFERED = 'buffered'
+    STREAMING = 'streaming'
+
 
 _SUPPORTED_ENCODINGS = frozenset({'br', 'gzip', 'zstd'})
 _MUTABLE_RESPONSE_HEADERS = frozenset({
@@ -183,7 +189,7 @@ def remove_compress_type(content_type: str) -> None:
 
 def classify_start_message(
     message: Message,
-) -> Literal['skip', 'buffered', 'streaming']:
+) -> StartVerdict:
     """Classify whether a response start should be compressed.
 
     Returns:
@@ -195,7 +201,7 @@ def classify_start_message(
     status: int = message.get('status', 200)
     # 1xx informational, 204 No Content, 205 Reset Content, 304 Not Modified
     if status < 200 or status in (204, 205, 304):
-        return 'skip'
+        return StartVerdict.SKIP
 
     content_type: bytes | None = None
     for name, value in message['headers']:
@@ -204,23 +210,23 @@ def classify_start_message(
             for encoding in value.split(b','):
                 encoding = encoding.strip()
                 if encoding and encoding.lower() != b'identity':
-                    return 'skip'
+                    return StartVerdict.SKIP
         elif name == b'content-type':
             content_type = value
         elif name == b'content-range':
-            return 'skip'
+            return StartVerdict.SKIP
 
     if content_type is None:
-        return 'skip'
+        return StartVerdict.SKIP
 
     basic_content_type = content_type.split(b';', maxsplit=1)[0].strip()
     try:
         media_type = basic_content_type.decode('ascii').lower()
     except UnicodeDecodeError:
-        return 'skip'
+        return StartVerdict.SKIP
 
     if media_type not in _compress_content_types:
-        return 'skip'
+        return StartVerdict.SKIP
     if media_type in _streaming_content_types:
-        return 'streaming'
-    return 'buffered'
+        return StartVerdict.STREAMING
+    return StartVerdict.BUFFERED

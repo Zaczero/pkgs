@@ -23,7 +23,7 @@ import traceback
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from importlib import import_module
 from itertools import repeat
 from typing import TYPE_CHECKING, cast
@@ -46,7 +46,7 @@ def _collector(module: str, name: str = 'collect_errors') -> Collector:
     return collect
 
 
-class Status(Enum):
+class Status(StrEnum):
     """Why a gate produced the result it did."""
 
     OK = 'ok'

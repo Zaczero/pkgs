@@ -7,6 +7,7 @@ from enum import Enum, auto
 from typing import assert_never
 
 from starlette_compress._utils import (
+    StartVerdict,
     classify_start_message,
     mutable_response_headers,
 )
@@ -26,20 +27,20 @@ if TYPE_CHECKING:
     EncoderFactory = Callable[[int], StreamEncoder]
 
 
-class _ResponsePhase(Enum):
+class ResponsePhase(Enum):
     AWAITING_START = auto()
     FORWARDING = auto()
 
 
-@dataclass(slots=True)
-class _PendingStart:
+@dataclass(frozen=True, slots=True)
+class PendingStart:
     """Original response start retained until its body selects an encoding."""
 
     message: Message
     streaming: bool
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _Encoding:
     """Live stream compressor with its response flush policy."""
 
@@ -84,9 +85,7 @@ class CompressionResponder:
         self.create_encoder = create_encoder
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        state: _ResponsePhase | _PendingStart | _Encoding = (
-            _ResponsePhase.AWAITING_START
-        )
+        state: ResponsePhase | PendingStart | _Encoding = ResponsePhase.AWAITING_START
         extensions: dict[str, object] = scope.get('extensions', {})
         pathsend_capable = 'http.response.pathsend' in extensions
 
@@ -104,16 +103,16 @@ class CompressionResponder:
             message_type: str = message['type']
 
             if message_type == 'http.response.start':
-                if state is not _ResponsePhase.AWAITING_START:
+                if state is not ResponsePhase.AWAITING_START:
                     raise RuntimeError('http.response.start has already been received')
 
                 verdict = classify_start_message(message)
-                if verdict == 'skip':
-                    state = _ResponsePhase.FORWARDING
+                if verdict is StartVerdict.SKIP:
+                    state = ResponsePhase.FORWARDING
                     await send(message)
                     return
 
-                streaming = verdict == 'streaming'
+                streaming = verdict is StartVerdict.STREAMING
 
                 # Streaming types without pathsend: commit at start so clients
                 # (e.g. EventSource) see headers before the first body event.
@@ -129,7 +128,7 @@ class CompressionResponder:
                     await send(message)
                     return
 
-                state = _PendingStart(message, streaming)
+                state = PendingStart(message, streaming)
                 return
 
             current = state
@@ -143,13 +142,13 @@ class CompressionResponder:
                 body: bytes = message.get('body', b'')
                 more_body: bool = message.get('more_body', False)
 
-            elif isinstance(current, _PendingStart):
+            elif isinstance(current, PendingStart):
                 start_message = current.message
                 streaming = current.streaming
                 if message_type != 'http.response.body':
                     # pathsend / trailers / unknown: forward original start raw
                     pending = start_message
-                    state = _ResponsePhase.FORWARDING
+                    state = ResponsePhase.FORWARDING
                     await send(pending)
                     await send(message)
                     return
@@ -159,7 +158,7 @@ class CompressionResponder:
 
                 if not streaming and not more_body and len(body) < self.minimum_size:
                     pending = start_message
-                    state = _ResponsePhase.FORWARDING
+                    state = ResponsePhase.FORWARDING
                     await send(pending)
                     await send(message)
                     return
@@ -175,7 +174,7 @@ class CompressionResponder:
                     message['body'] = compressed_body
                     del body
                     pending = start_message
-                    state = _ResponsePhase.FORWARDING
+                    state = ResponsePhase.FORWARDING
                     await send(pending)
                     await send(message)
                     return
@@ -199,7 +198,7 @@ class CompressionResponder:
             else:
                 # Passthrough, finished, or a pre-start extension message.
                 match current:
-                    case _ResponsePhase.AWAITING_START | _ResponsePhase.FORWARDING:
+                    case ResponsePhase.AWAITING_START | ResponsePhase.FORWARDING:
                         await send(message)
                         return
                     case _:
@@ -240,6 +239,6 @@ class CompressionResponder:
                         })
                     final_chunk = chunk
             await send({'type': 'http.response.body', 'body': final_chunk})
-            state = _ResponsePhase.FORWARDING
+            state = ResponsePhase.FORWARDING
 
         await self.app(scope, receive, wrapper)

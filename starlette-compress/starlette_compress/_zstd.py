@@ -4,6 +4,9 @@ from __future__ import annotations
 from compression.zstd import (  # pyright: ignore[reportMissingImports]
     ZstdCompressor,  # pyright: ignore[reportAttributeAccessIssue]
 )
+from compression.zstd import (  # pyright: ignore[reportMissingImports]
+    compress as zstd_compress,  # pyright: ignore[reportAttributeAccessIssue]
+)
 
 from starlette_compress._responder import CompressionResponder
 
@@ -34,10 +37,8 @@ class ZstdResponder(CompressionResponder):
     __slots__ = ()
 
     def __init__(self, app: ASGIApp, minimum_size: int, level: int) -> None:
-        compressor = ZstdCompressor(level)
-
         def oneshot(body: bytes) -> bytes:
-            return compressor.compress(body, ZstdCompressor.FLUSH_FRAME)
+            return zstd_compress(body, level=level)
 
         def create_encoder(content_length: int) -> _ZstdStreamEncoder:
             return _ZstdStreamEncoder(level)

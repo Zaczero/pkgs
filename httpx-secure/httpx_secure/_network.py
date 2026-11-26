@@ -2,13 +2,12 @@ from __future__ import annotations
 
 # This module owns the version-bounded private HTTPX/HTTPcore integration.
 # pyright: reportPrivateUsage=false
-from typing import TYPE_CHECKING, cast
-
 import httpcore
 import httpx
 from anyio import CancelScope, current_time, move_on_after
 from httpcore._backends.auto import AutoBackend
 
+TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from ssl import SSLContext
@@ -141,17 +140,23 @@ def protect_client(client: httpx.AsyncClient, policy: _AddressPolicy) -> None:
                 if not connection.is_idle():
                     raise RuntimeError('cannot protect an active connection')
                 protocol = connection._connection
-                if type(protocol) not in (
-                    httpcore.AsyncHTTP11Connection,
-                    httpcore.AsyncHTTP2Connection,
-                ) or not hasattr(protocol, '_expire_at'):
-                    raise ValueError('unsupported HTTPcore protocol layout')
-                expired.append(
-                    cast(
-                        'httpcore.AsyncHTTP11Connection | httpcore.AsyncHTTP2Connection',
+                if (
+                    not isinstance(
                         protocol,
+                        (
+                            httpcore.AsyncHTTP11Connection,
+                            httpcore.AsyncHTTP2Connection,
+                        ),
                     )
-                )
+                    or type(protocol)
+                    not in (
+                        httpcore.AsyncHTTP11Connection,
+                        httpcore.AsyncHTTP2Connection,
+                    )
+                    or not hasattr(protocol, '_expire_at')
+                ):
+                    raise ValueError('unsupported HTTPcore protocol layout')
+                expired.append(protocol)
             pools[id(pool)] = pool
     except AttributeError as error:
         raise ValueError('unsupported HTTPX/HTTPcore transport layout') from error

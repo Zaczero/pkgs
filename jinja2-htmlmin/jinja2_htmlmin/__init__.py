@@ -105,7 +105,7 @@ def _protect_jinja_syntax(
                     parts = [value]
             else:
                 parts = [value]
-            end_token = f'{token[:-5]}end'
+            end_token = f'{token.removesuffix("begin")}end'
         else:
             raise RuntimeError(f'unexpected Jinja token outside tag: {token}')
 

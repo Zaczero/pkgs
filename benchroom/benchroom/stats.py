@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import itertools
 import math
 import random
@@ -158,10 +159,10 @@ def bootstrap_interval(
         for indexes in itertools.combinations_with_replacement(range(size), size)
     ]
     weighted.sort()
-    total = sum(weight for _, weight in weighted)
+    cumulative = list(itertools.accumulate(weight for _, weight in weighted))
     return (
-        _weighted_percentile(weighted, total, 0.025),
-        _weighted_percentile(weighted, total, 0.975),
+        _weighted_percentile(weighted, cumulative, 0.025),
+        _weighted_percentile(weighted, cumulative, 0.975),
     )
 
 
@@ -215,19 +216,13 @@ def median_interval(values: Sequence[float], *, seed: int = 0) -> tuple[float, f
 
 
 def _weighted_percentile(
-    ordered: list[tuple[float, int]], total: int, fraction: float
+    ordered: list[tuple[float, int]], cumulative: list[int], fraction: float
 ) -> float:
-    position = fraction * (total - 1)
+    position = fraction * (cumulative[-1] - 1)
     lower = math.floor(position)
     remainder = position - lower
-
-    def at(index: int) -> float:
-        seen = 0
-        for value, weight in ordered:
-            seen += weight
-            if index < seen:
-                return value
-        raise AssertionError('percentile index is within the total weight')
-
-    low = at(lower)
-    return low if remainder == 0 else _interpolate(low, at(lower + 1), remainder)
+    low = ordered[bisect.bisect_right(cumulative, lower)][0]
+    if remainder == 0:
+        return low
+    high = ordered[bisect.bisect_right(cumulative, lower + 1)][0]
+    return _interpolate(low, high, remainder)

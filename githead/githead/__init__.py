@@ -43,12 +43,12 @@ def githead(git_dir: PathLike[str] | str = '.git') -> str:
     head_path = dir_path.joinpath('HEAD')
     head = head_path.read_text().strip()
 
-    is_symbolic = head[:5] == 'ref: '
-    if not is_symbolic:
+    ref_target = head.removeprefix('ref: ')
+    if ref_target == head:
         return head
 
     dir_abs = dir_path.resolve()
-    ref_abs = dir_abs.joinpath(head[5:]).resolve()
+    ref_abs = dir_abs.joinpath(ref_target).resolve()
     if not ref_abs.is_relative_to(dir_abs):
         raise ValueError(f'HEAD references outside of {git_dir} directory')
 
