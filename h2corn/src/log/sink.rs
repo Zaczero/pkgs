@@ -1,29 +1,9 @@
-//! Batched stderr sink for access-log lines, used when stderr is a file.
+//! Batched stderr sink for access-log lines, installed only for regular files.
 //!
-//! Writing a line per request costs a `write(2)` behind the process-wide
-//! stderr lock — and, when several workers share one regular file, behind that
-//! file's position lock too. Batching hands the line to a buffer instead, and
-//! one writer thread drains whatever accumulated into a single write.
-//!
-//! Batching emerges from the sink's own latency rather than from a timer: an
-//! idle sink wakes on the first line and writes it immediately, while a busy
-//! one is still writing when the next lines arrive, so they coalesce. There is
-//! nothing to tune.
-//!
-//! **It is installed only for a regular file**, because that is the only sink
-//! where it pays. Measured on this project's benchmark (4 workers, plaintext
-//! GET, paired A/B against the line-at-a-time path):
-//!
-//! | stderr | line-at-a-time | batched |
-//! | --- | --- | --- |
-//! | regular file | 105k RPS | **225k RPS** |
-//! | drained pipe | 233k RPS | 224k RPS |
-//! | `/dev/null` | 233k RPS | 222k RPS |
-//!
-//! A pipe or character device absorbs a small write cheaply, so coordinating a
-//! shared buffer across threads costs more than the syscalls it removes. A
-//! regular file does not, and there batching removes the entire logging
-//! penalty.
+//! Coalescing in one writer thread amortizes the process stderr lock and shared
+//! file-position lock without a timer: idle sinks flush immediately, busy sinks
+//! batch naturally. Pipes and `/dev/null` absorb small writes directly without
+//! cross-thread coordination.
 
 #[cfg(all(test, unix))]
 mod tests {

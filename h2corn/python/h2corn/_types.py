@@ -232,14 +232,8 @@ class HTTPResponseTrailers(TypedDict):
 
 
 class SupportsFileno(Protocol):
-    """An object naming an OS descriptor, per the ASGI specification's
-    "opened file descriptor object".
-
-    Structural on purpose, so an open file and an application's own wrapper
-    both qualify without inheriting anything. Note that satisfying this
-    protocol is necessary but not sufficient: at runtime the descriptor must
-    name a *readable regular file*, so a socket -- which has `fileno()` -- is
-    rejected.
+    """Structural protocol for file-descriptor objects; at runtime the descriptor
+    must name a readable regular file.
     """
 
     def fileno(self) -> int: ...
@@ -260,8 +254,7 @@ class HTTPResponseZeroCopySend(TypedDict):
     descriptor's current position and `count` to the rest of the file.
 
     The descriptor stays yours: this server duplicates it and closes only the
-    duplicate, so closing it as soon as `send()` returns is safe -- and, per the
-    ASGI specification, your responsibility.
+    duplicate, so closing it as soon as `send()` returns is safe.
     """
 
     type: Literal['http.response.zerocopysend']
@@ -274,9 +267,10 @@ class HTTPResponseZeroCopySend(TypedDict):
 class HTTPResponseEarlyHint(TypedDict):
     """An RFC 8297 `103 Early Hints` interim response in [`SendMessage`][h2corn.SendMessage].
 
-    Sent after `http.response.start` and before the final body, as many times
-    as wanted. Each value becomes one `link` field; ordering and duplicates are
-    preserved. Offered only on HTTP/2 -- check `scope["extensions"]`.
+    Sent after `http.response.start` and before the first body message commits
+    final headers (ignored afterwards). Each value becomes one `link` field;
+    ordering and duplicates are preserved. Offered only on HTTP/2 — check
+    `scope["extensions"]`.
     """
 
     type: Literal['http.response.early_hint']

@@ -78,17 +78,14 @@ Start with the **first worker traceback**, not the final backoff message.
 Run your target in the foreground with `--workers 1 --log-format json
 --no-access-log` under the service user.
 
-Fix import, dependency, or lifespan errors before restarting. Increasing restart
-limits will not resolve a deterministic failure. If a worker stops responding
-after serving successfully, inspect its healthcheck log and look for blocking
-application code.
+If a worker stops responding after serving successfully, inspect its
+healthcheck log and look for blocking application code.
 
 ## TLS or ALPN failure
 
 Check the certificate and negotiated protocol on the direct TLS listener:
 
 ```bash
-# Replace example.com with the certificate's hostname.
 openssl s_client -connect 127.0.0.1:8443 -alpn h2 -servername example.com </dev/null
 ```
 
@@ -118,7 +115,7 @@ Windows and some free-threaded combinations lack a usable uvloop package.
 ## systemd notify does not become ready
 
 h2corn sends `READY=1` only after every worker is serving. Check the worker logs
-for startup failures, then inspect the unit (replace `myapp.service`):
+for startup failures, then inspect the unit:
 
 ```bash
 systemctl show myapp.service -p Type -p NotifyAccess -p MainPID -p SubState

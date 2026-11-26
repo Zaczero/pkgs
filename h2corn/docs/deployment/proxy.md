@@ -91,13 +91,7 @@ that read forwarding headers directly, including Django with
 [`--forwarded-allow-ips`](../configuration.md#option-forwarded_allow_ips), is
 rejected at startup.
 
-With `--proxy-headers` disabled, forwarded headers are not trusted.
-
 ## nginx
-
-`example.com`, the certificate paths, `hello:app`, and the loopback proxy peer
-are placeholders. Set them to the deployment's domain, certificate files,
-application import target, and proxy peer address.
 
 [nginx](https://nginx.org/) supports HTTP/2 upstream from **1.29.4**. Set
 [`proxy_http_version 2`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version)

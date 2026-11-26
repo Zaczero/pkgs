@@ -465,32 +465,18 @@ class RequestPolicy:
             matches `/service/` and its descendants, not `/service` itself.
         max_request_body_size: Maximum request-body bytes as an exact integer
             from `0` through `18_446_744_073_709_551_615`. Use `0` to disable
-            the cumulative size limit. Native gRPC requests are rejected with
-            HTTP 415 when `Config.grpc` is disabled and exempt when enabled,
-            unless a matching request policy sets a limit. Connect and
-            gRPC-Web requests use this limit normally.
+            the cumulative size limit. Unmatched native gRPC requests are exempt
+            when `Config.grpc` is enabled; see `Config.grpc`.
         timeout_request_body_idle: Maximum seconds without request-body data.
-            Use `0` to disable the idle timer. Native gRPC requests are rejected
-            with HTTP 415 when `Config.grpc` is disabled and exempt when
-            enabled, unless a matching request policy sets a timeout. Connect
-            and gRPC-Web requests use this timer normally.
+            Use `0` to disable the idle timer. Unmatched native gRPC requests
+            are exempt when `Config.grpc` is enabled; see `Config.grpc`.
         h2_timeout_response_stall: Maximum seconds response bytes may remain
             blocked by HTTP/2 peer flow control. Use `0` to disable the timer.
 
     A matching rule takes precedence over the native gRPC streaming defaults
     and replaces all three global values; it does not inherit individual values
-    from `Config`.
-
-    Native gRPC admission is controlled by `Config.grpc`; when
-    disabled, native gRPC requests receive HTTP 415 even if a path rule matches.
-    When enabled, unmatched native gRPC requests have no request-body size
-    limit or idle timeout, while the HTTP/2 response-stall timeout still
-    follows `Config`.
-
-    Native gRPC is recognized from case-insensitive
-    `application/grpc` and `application/grpc+<valid non-empty subtype>` media
-    types; parameters are ignored. Connect and gRPC-Web media types remain
-    ordinary HTTP.
+    from `Config`. Native gRPC admission is still controlled by `Config.grpc`
+    (when disabled, native gRPC receives HTTP 415 even if a path rule matches).
 
     Construction accepts exact integers or floats for timeout seconds and
     normalizes them to floats. Booleans, non-finite numbers, and negative
@@ -1083,8 +1069,7 @@ class Config:
             'Secondary loops require the built-in asyncio or uvloop factory '
             "(the default 'auto' resolves to one); multiple loop threads are "
             'rejected when embedded in a custom loop.\n\n'
-            'Each loop runs its own ASGI lifespan and state. Composes with workers '
-            '— keep workers x loop_threads at or below the core count.'
+            'Each loop runs its own ASGI lifespan and state. Composes with workers.'
         ),
         env_parse=int,
         converter=_bounded_int('loop_threads', minimum=1),

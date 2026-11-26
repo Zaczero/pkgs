@@ -152,7 +152,7 @@ class _CreatedListener:
 
 @dataclass(slots=True)
 class _BorrowedListener:
-    """A listener handed in through `fd://` — never closed by this process."""
+    """A duplicated `fd://` listener; `release()` closes the duplicate, leaving the caller's fd open."""
 
     socket: socket.socket | None
 
@@ -193,13 +193,7 @@ class _InheritedListener:
             os.close(fd)
 
 
-# Spec writes `type ListenerLease = ...` (PEP 695 / 3.12+); floor is 3.11.
-#
-# `BoundListener` is the half this process holds a `socket` object for, which is
-# everything `bound_sockets` can yield: a listener is either created here or
-# borrowed through `fd://`. An inherited descriptor only reaches a forked
-# worker, which never binds. Keeping the two apart is what lets a caller reach
-# for `.socket` without narrowing something that cannot occur.
+# BoundListener holds a socket; _InheritedListener holds a raw fd transferred from the supervisor.
 BoundListener = _CreatedListener | _BorrowedListener
 ListenerLease = BoundListener | _InheritedListener
 

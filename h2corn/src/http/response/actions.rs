@@ -111,21 +111,8 @@ impl ResponseBytePermit {
         }
     }
 
-    /// Return credit for body bytes that have reached the wire.
-    ///
-    /// A body at or under the connection capacity is charged its own length,
-    /// so this is one credit per byte. An oversized body's charge is clamped
-    /// to the capacity and therefore says nothing about its length: releasing
-    /// it per byte handed the entire charge back after the first `capacity`
-    /// bytes while the rest of the body was still queued, so admitting the
-    /// next body cost only `capacity` bytes of drain while adding a whole body
-    /// to the queue, and the queue grew without bound.
-    ///
-    /// Such a body instead holds its charge until the permit is dropped, which
-    /// happens when the body is fully written or abandoned. That bounds what
-    /// can be queued to one body plus the capacity, for a body of any size --
-    /// deliberately with no arithmetic on the length, so a response measured in
-    /// hundreds of gigabytes is bounded exactly like any other.
+    /// Release per-byte credit for normal bodies; clamped oversized bodies hold
+    /// their full charge until drop so at most one body plus capacity is queued.
     pub(crate) fn release_written(&mut self, len: usize) {
         match &mut self.credit {
             RetainedCredit::WrittenBytes { remaining } => {

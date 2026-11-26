@@ -12,8 +12,7 @@ through this same boundary; see [gRPC and Connect](grpc.md).
 
 ## Extensions
 
-Extensions are advertised per connection under `scope["extensions"]`, and several are offered only
-where they can be delivered:
+Advertised under `scope["extensions"]`:
 
 | Extension | Scope | Offered when |
 | --------- | ----- | ------------ |
@@ -49,9 +48,8 @@ async def app(scope, receive, send):
         })
 ```
 
-The descriptor stays yours. `h2corn` duplicates it and closes only its own copy, so you may close
-yours as soon as `send()` returns, which is what the ASGI specification asks of an application. Your
-file position is never moved.
+h2corn duplicates the descriptor, closes only its copy, and never moves your
+file offset, so you can close yours as soon as `send()` returns.
 
 The range is sized from the descriptor's reported size, so a file whose size is not its length —
 anything under `/proc` or `/sys` — is rejected rather than served as an empty body. Read those and
@@ -59,7 +57,7 @@ send them with `http.response.body`.
 
 Zero-copy is best-effort, and the buffered path is byte-for-byte identical on
 the wire. TLS, Unix sockets, non-Linux platforms, and small ranges use the
-buffered path. On HTTP/1, a segment that is not the entire body — one mixed with
+buffered path. On HTTP/1.1, a segment that is not the entire body — one mixed with
 `http.response.body` or followed by trailers — is also streamed through a
 rolling read rather than `sendfile`.
 
@@ -75,10 +73,8 @@ async def lifespan(scope, receive, send):
     await send({"type": "lifespan.startup.complete"})
 ```
 
-Each request scope then receives a **shallow copy** of that namespace as `scope["state"]`. The
-values are shared — a connection pool stored at startup is the same pool every request sees — but
-the mapping is not: a key a request adds to its own `scope["state"]` is invisible to the lifespan
-namespace and to every other request.
+Each request receives a shallow copy of `scope["state"]`: startup values are
+shared, while keys added during a request stay local to that request.
 
 ## What `send()` raises
 

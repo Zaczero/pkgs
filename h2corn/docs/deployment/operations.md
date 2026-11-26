@@ -171,11 +171,7 @@ sequenceDiagram
 | bind addresses, worker count, resource limits | **Not re-read** | Restart, or use the documented scale signals for worker count only |
 | TLS certificate, key, CA bundle, and ALPN choice | **Not re-read**; the acceptor is prepared once | Replace files atomically, then restart |
 
-Rotate a reverse-proxy certificate at the proxy. For
-direct TLS, atomically replace complete PEM files, run [`--check-config`](../configuration.md#command-check_config), and
-restart h2corn. A failed rolling worker replacement preserves the old worker;
-a full restart follows the service manager's stop/start behavior and may have
-downtime.
+For direct-TLS certificate rotation, see [Direct TLS](tls.md#rotation-and-restart).
 
 ### Shared ports across processes
 
@@ -296,13 +292,10 @@ application route or ingress using the listener's protocol. Kubernetes HTTP
 probes use HTTP/1.1, so a listener started with [`--no-http1`](../configuration.md#option-http1) needs a TCP probe,
 an HTTP/1.1-capable proxy endpoint, or a separate probe listener.
 
-Liveness, readiness, and worker heartbeats have separate meanings:
-
-| Signal | Meaning | Failure action |
-| --- | --- | --- |
-| Liveness | The process can answer the platform's bounded process check. It is not proof that dependencies are healthy. | Restart only after a check that cannot be served without a restart. |
-| Readiness | The application is ready for new traffic, including any dependency policy owned by the app. h2corn's internal readiness waits for listeners, lifespan startup, and every worker, but does not publish a Kubernetes route. | Remove the endpoint from service routing while draining. |
-| Worker heartbeat | The supervisor sees a worker heartbeat within [`timeout_worker_healthcheck`](../configuration.md#option-timeout_worker_healthcheck). | Replace the worker; repeated never-ready failures stop the supervisor. |
+h2corn's internal readiness and worker heartbeats
+([`timeout_worker_healthcheck`](../configuration.md#option-timeout_worker_healthcheck))
+are not exposed as Kubernetes routes; add an application route (for example
+`/healthz`) for probes.
 
 Kubernetes sends `SIGTERM`, removes a ready pod from endpoints asynchronously,
 then waits `terminationGracePeriodSeconds` before `SIGKILL`. The period must
@@ -322,9 +315,6 @@ These notifications do not extend systemd's startup or shutdown timeouts.
 Type=notify
 ExecStart=/srv/app/.venv/bin/h2corn hello:app --bind 127.0.0.1:8000 --workers 4
 ```
-
-The default, `Type=simple`, treats `exec` itself as readiness, so dependent
-units start against a socket on which nothing is accepting yet.
 
 The supervisor sends these notifications only when `NOTIFY_SOCKET` is set.
 
@@ -369,16 +359,8 @@ ReadWritePaths=/var/lib/myapp
 WantedBy=multi-user.target
 ```
 
-Replace `myapp`, `/srv/myapp`, `/etc/myapp`, and
-`myapp.asgi:application` with the service user, virtual environment,
-configuration paths, and import target used by your deployment.
-`ProtectSystem=strict` makes the filesystem read-only except for explicitly
-allowed paths; add each application write path to `ReadWritePaths`.
-
-`ExecReload` reloads Python application workers only. A changed
-TOML, environment file, or certificate still needs a checked replacement and
-`systemctl restart myapp.service` (plus `systemctl daemon-reload` when the unit
-file itself changed).
+`ExecReload` reloads application code only; see
+[What `SIGHUP` reloads](#what-sighup-reloads).
 
 ### Process identity
 

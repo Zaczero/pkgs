@@ -50,17 +50,9 @@ than a hijacked socket. Two practical consequences:
 - The proxy → app hop stays on HTTP/2 the whole time — no
   `Upgrade`/`Connection: keep-alive` interaction with HTTP/1.1.
 
-When the client and proxy use RFC 8441 extended `CONNECT`, WebSocket traffic
-can use the same `h2c` connection as ordinary requests. A proxy can translate a
-client's HTTP/1.1 `Upgrade` only when it supports that conversion. See
-[Behind a reverse proxy](deployment/proxy.md) for the HTTP/1.1 split route and
-the HTTP/2 requirements.
-
 ## Limits and keep-alives
 
-The relevant configuration knobs share a `websocket_*` prefix; full
-descriptions, defaults, and CLI flags live in the
-[WebSocket options](configuration.md#websocket):
+See [WebSocket options](configuration.md#websocket) for defaults and CLI flags:
 
 - [`websocket_max_message_size`](configuration.md#option-websocket_max_message_size) caps a reassembled message, not one
   frame: fragments are accounted as they arrive, and a compressed

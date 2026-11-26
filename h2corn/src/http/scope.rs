@@ -179,29 +179,8 @@ fn cached_dict<'py>(
         .clone())
 }
 
-/// The parameter mapping for an extension that has none.
-///
-/// Every advertised extension but `tls` publishes an empty one, so a request
-/// was allocating one per extension — each a GC-tracked object built to be read
-/// and thrown away. One shared dict serves them all, measured against a control
-/// differing only in this:
-///
-/// - HTTP/1: 37,602 -> 37,377 instructions/request (**-0.585%**, 95% CI
-///   -0.617..-0.552)
-/// - HTTP/2: 51,829 -> 51,443 instructions/request (**-0.712%**, 95% CI
-///   -0.831..-0.586)
-///
-/// HTTP/2 gains more because it advertises more extensions, which is the shape
-/// the mechanism predicts.
-///
-/// They are capability metadata, not application storage: nothing in the ASGI
-/// specification, in Starlette, FastAPI or Django writes to them, and the
-/// convention that *does* involve writing —
-/// `scope["extensions"]["application.private"]` — targets the mapping above,
-/// which stays per-request for exactly that reason. A read-only view would
-/// make a stray write impossible rather than merely unlikely, but `mappingproxy`
-/// costs an indirection on every read and is not a `dict`, which is the wrong
-/// trade for a mapping that is almost never read and never written.
+/// Shared empty dict for parameterless ASGI extensions (read-only capability
+/// metadata; the outer `scope["extensions"]` dict remains per-request).
 fn empty_extension_params(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     static EMPTY: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
     cached_dict(py, &EMPTY, || Ok(PyDict::new(py)))
@@ -211,24 +190,9 @@ fn http_scope_extensions<'py>(
     py: Python<'py>,
     ctx: &RequestContext,
 ) -> PyResult<Bound<'py, PyDict>> {
-    // Deliberately per-request, unlike `asgi`: an application may write its own
-    // namespaced key here (`scope["extensions"]["application.private"]`), and a
-    // shared dict would carry that write into every later request. The
-    // mappings *inside* it are shared, so this costs a dict and its entries,
-    // not a tree of them; remeasure with `bench/instr.py` before quoting a
-    // figure.
-    //
-    // Early hints are HTTP/2 only. RFC 8297 names interoperability and
-    // security risks with HTTP/1 clients that mishandle an interim response,
-    // and a pipelined peer that ignores one desynchronizes -- so the extension
-    // is not offered where it cannot be delivered safely. `zerocopysend` spans
-    // both protocol versions -- unlike early hints it is a body, not an interim
-    // response -- but only on Unix, where the descriptor handling it needs
-    // exists. Advertising it elsewhere would promise a capability the parser is
-    // not even compiled with.
-    //
-    // Conditional entries keep each capability in one place. `dict!` evaluates
-    // conditions once and leaves values in omitted branches unevaluated.
+    // Outer dict is per-request (apps may add namespaced keys); inner param
+    // dicts are shared. Early hints are HTTP/2-only (RFC 8297); zerocopysend
+    // is Unix-only.
     let empty = empty_extension_params(py)?;
     Ok(dict!(py, {
         "http.response.pathsend" => &empty,

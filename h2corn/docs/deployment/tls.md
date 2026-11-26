@@ -4,17 +4,11 @@ description: Terminate TLS in h2corn itself with Rustls, including mutual TLS an
 
 # Direct TLS
 
-`h2corn` can terminate TLS itself instead of relying on a reverse proxy.
+h2corn can terminate TLS itself instead of relying on a reverse proxy.
 This fits single-server deployments, sidecar-fronted services, or any
 environment where running an extra edge process isn't worthwhile.
 
-`hello:app` is the import target from the [Quickstart](../quickstart.md).
-Replace it and the `/etc/ssl/example/` paths with the application's import
-target and certificate files used by the deployment.
-
-Direct TLS is opt-in. Configure a certificate chain and private key
-(typically obtained from [Let's Encrypt](https://letsencrypt.org/) or a
-similar ACME provider):
+Direct TLS is opt-in. Configure a certificate chain and private key:
 
 ```bash
 h2corn hello:app \
@@ -23,15 +17,14 @@ h2corn hello:app \
   --keyfile /etc/ssl/example/privkey.pem
 ```
 
-`h2corn` uses [Rustls](https://github.com/rustls/rustls) with **TLS 1.2
+h2corn uses [Rustls](https://github.com/rustls/rustls) with **TLS 1.2
 and TLS 1.3 only**. ALPN advertises `h2,http/1.1` by default, or only `h2` when
 [`--no-http1`](../configuration.md#option-http1) is set. OpenSSL cipher strings, legacy TLS versions, and encrypted
 private-key files are unsupported. Decrypt key files with operator tooling
 before starting the server.
 
-This exposes an HTTPS listener publicly. Restrict access with your firewall as
-needed, protect the private key, and arrange certificate renewal.
-For edge routing and abuse controls, use a [reverse proxy](proxy.md).
+Direct TLS exposes an HTTPS listener; for edge routing and abuse controls, use
+a [reverse proxy](proxy.md).
 
 ## Mutual TLS (client certificates)
 
@@ -74,10 +67,8 @@ async def app(scope, receive, send):
     suite = tls['cipher_suite']            # e.g. 0x1302
 ```
 
-The key is present only on connections h2corn terminated itself. Behind
-a TLS-terminating proxy there is no `tls` key at all, which is what the
-extension requires — the proxy holds that information, and forwards
-what it chooses to as headers.
+Present only on connections h2corn terminated itself; absent behind a
+TLS-terminating proxy.
 
 `client_cert_chain` is empty unless [`--cert-reqs`](../configuration.md#option-cert_reqs) asked for a
 certificate. When it is not empty, every certificate in it was verified
@@ -93,16 +84,12 @@ shared per connection and read-only. The outer `scope["extensions"]` mapping is 
 may receive application namespaced keys. Copy a known mapping before mutating
 it.
 
-Certificate and key files are read once, while the process is still
-privileged, and every worker reuses what the supervisor read. No worker
-reopens a PEM path after dropping privileges or when it is replaced, so the
-key may stay `root:root` mode `0600`.
-
 ## Rotation and restart
 
 The supervisor reads the certificate chain, private key, and client CA bundle
-once at startup. It does not watch PEM paths, and `SIGHUP` only reloads the
-application.
+once at startup while still privileged, and every worker reuses that material
+(so the key may stay `root:root` mode `0600`). It does not watch PEM paths, and
+`SIGHUP` reloads application code only.
 
 Rotate a direct-TLS certificate by writing complete files beside
 the old ones, setting ownership and permissions, atomically renaming them,
@@ -114,7 +101,6 @@ follows service-manager stop/start behavior and may have downtime. A rolling
 application reload preserves the old worker until its replacement is ready.
 
 When a reverse proxy terminates TLS, rotate and validate the certificate there.
-h2corn sees h2c, so its [`tls` ASGI extension](../api/scopes.md#h2corn.HTTPExtensions.tls) is absent on that hop.
 
 ## Restrictions
 

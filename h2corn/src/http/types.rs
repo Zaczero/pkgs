@@ -1229,7 +1229,6 @@ impl Protocol {
         BytesStr::from_valid_token(bytes).map(Self)
     }
 
-    /// Returns a str representation of the header.
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }

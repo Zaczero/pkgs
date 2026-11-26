@@ -6,8 +6,7 @@ description: Move an ASGI application from Uvicorn, Hypercorn, or Gunicorn to h2
 
 h2corn uses the same `module:app` import target as other ASGI servers.
 The server options, proxy trust, timeouts, and worker lifecycle need their own
-configuration. The examples below use `myapp:app` as the application target
-and bind to loopback.
+configuration.
 
 ## From Uvicorn
 
@@ -66,7 +65,5 @@ or [direct TLS](deployment/tls.md), and account for the complete
 
 ## Framework compatibility {#framework-boundary}
 
-h2corn accepts ASGI 3 callables. Django (`asgi:application`), Litestar, Quart,
-and similar frameworks work when their exported callable meets that contract.
-Application lifespan, WebSockets, and middleware remain part of the integration;
-see [ASGI support](asgi.md) for extensions and server-specific behavior.
+Any ASGI 3 callable works (including Django `asgi:application`, Litestar, and
+Quart); see [ASGI support](asgi.md) for extensions and server-specific behavior.

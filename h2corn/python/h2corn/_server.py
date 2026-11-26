@@ -436,9 +436,8 @@ class Server:
         """
         Wait until this server is accepting connections.
 
-        Resolves once the listeners are live, so a caller that starts
-        `serve()` as a task can await this instead of watching
-        [`addresses`][h2corn.Server.addresses] for one to appear.
+        Resolves once listeners are bound, lifespan startup has completed, and
+        the server is accepting connections.
 
         If startup fails, raises the startup error. Raises `RuntimeError`
         if the server is already shutting down.
@@ -459,8 +458,7 @@ class Server:
             if self._readiness is _Readiness.SERVING:
                 return
             if self._readiness is _Readiness.STOPPING:
-                # Waiting would mean waiting for the lifecycle after this one,
-                # which is not what anyone means by "wait until it starts".
+                # Do not queue waiters for a future lifecycle while stopping.
                 raise RuntimeError('the server is shutting down')
             waiter = loop.create_future()
             self._started_waiters.append(waiter)

@@ -301,14 +301,8 @@ where
     /// channel slot the application can refill at once, so without a bound one
     /// batch could in principle grow while the producer keeps up, holding
     /// every encoded frame in memory and delaying reads, pings and shutdown.
-    /// Whatever is left simply forms the next batch.
-    ///
-    /// Measured caveat: a Python producer could not actually sustain it —
-    /// removing the bound and flooding from an ASGI app did not starve the
-    /// session, because the Rust drain empties the channel faster than
-    /// `await send()` can refill it. The bound is kept as an explicit
-    /// worst-case cap (and to match the HTTP/2 fair-write quantum), not as a
-    /// fix for a demonstrated starvation.
+    /// Whatever is left forms the next batch, matching the HTTP/2 fair-write
+    /// quantum.
     async fn process_outbound_batch(
         &mut self,
         first: Option<AcceptedOutboundEvent>,
@@ -353,14 +347,10 @@ where
         Ok(ControlFlow::Continue(end))
     }
 
-    /// End the session because the application can produce nothing more.
+    /// End the session when the application exits or drops its sender.
     ///
-    /// Its task completing and its sender being dropped are two observations of
-    /// one event, and the `select!` may see either first. Both must end the
-    /// session identically: drain what it queued, surface its result, and send
-    /// the normal close — a path that skipped the close left the client with a
-    /// bare EOF and the session logged as 1005 for roughly half of a
-    /// `send(...); return` app's connections.
+    /// Either event may be observed first in `select!`; both drain queued
+    /// outbound frames, surface the app result, and send a normal close frame.
     async fn finish_after_app(
         &mut self,
     ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {

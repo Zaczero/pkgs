@@ -46,21 +46,17 @@ await server.wait_started()
 # Requests sent after readiness are accepted.
 ```
 
-It resolves once the server is serving, not when the listeners open — those
-can be bound while lifespan startup is still running, and `wait_started()`
-stays pending through that. A failed bind, a failed lifespan startup, or a
-shutdown before readiness raises instead, to everyone waiting at the time.
-Only success is remembered; a wait begun after a failed attempt applies to the
-next `serve()` attempt.
+It waits for both listener binding and lifespan startup. A failed bind, a
+failed lifespan startup, or a shutdown before readiness raises instead, to
+everyone waiting at the time. Only success is remembered; a wait begun after a
+failed attempt applies to the next `serve()` attempt.
 
 Readiness is a fact about the process rather than about one event loop, so a
 `Server` driven from another thread's loop can still be awaited from yours.
 
 ## Binding to any free port
 
-Bind port `0` and read the kernel-assigned address back from
-`Server.addresses` — ideal for test harnesses
-and service discovery:
+Bind port `0` and read the kernel-assigned address back from `Server.addresses`:
 
 ```python title="partial embedding fragment"
 server = Server(app, Config(bind=('127.0.0.1:0',)))

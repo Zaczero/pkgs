@@ -366,13 +366,6 @@ impl HttpSendState {
         Ok(AdmittedHttpOutboundEvent { event, credit })
     }
 
-    /// Admit an event into the shared state under one lock.
-    ///
-    /// The inline-to-streaming transition lives only here. Installing the
-    /// channel and publishing the wakeup that hands its receiver to the
-    /// consumer are one step, so no caller can perform one without the other —
-    /// a blocking send that installed the channel silently and never notified
-    /// left the consumer parked in `wait_ready` with the response half-written.
     /// Whether any further send is already refused, logically or physically.
     ///
     /// Only the malformed-message path asks. A well-formed send learns the same
@@ -383,6 +376,10 @@ impl HttpSendState {
             || matches!(inner.state.mode, HttpSendMode::Closed)
     }
 
+    /// Admit an event into the shared state under one lock.
+    ///
+    /// Owns the inline-to-streaming transition: installing the channel and
+    /// publishing the consumer wakeup happen together under this lock.
     fn admit(&self, event: AdmittedHttpOutboundEvent) -> Admission {
         let mut inner = self.shared.events.lock();
         if matches!(inner.state.phase, HttpSendPhase::Terminal) {

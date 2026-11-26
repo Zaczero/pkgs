@@ -41,9 +41,8 @@ Start the development server:
 h2corn hello:app
 ```
 
-With no address given, h2corn binds [`127.0.0.1:8000`](configuration.md#option-bind) —
-reachable from this machine and nowhere else. Visit <http://127.0.0.1:8000/> in
-your browser. The response is `{"message": "hello from h2corn"}`.
+By default h2corn binds [`127.0.0.1:8000`](configuration.md#option-bind).
+Visiting <http://127.0.0.1:8000/> returns `{"message": "hello from h2corn"}`.
 
 Browsers use HTTP/1.1 here: they require TLS for HTTP/2.
 
@@ -56,13 +55,11 @@ lists HTTP/2 in `curl --version`:
 curl --http2-prior-knowledge --fail http://127.0.0.1:8000/
 ```
 
-`--http2-prior-knowledge` sends the HTTP/2 connection preface straight to
-h2corn with no `Upgrade` handshake, on the same listener the HTTP/1.1 request
-used.
+This uses the same listener as the HTTP/1.1 request above.
 
 ## Hot reload
 
-While iterating locally, add [`--reload`](configuration.md#command-reload) so `h2corn` restarts whenever
+While iterating locally, add [`--reload`](configuration.md#command-reload) so h2corn restarts whenever
 your source files change:
 
 ```bash
@@ -76,10 +73,8 @@ cannot be combined with multiple workers.
 
 ## Application factories
 
-Some applications expose their ASGI object through a factory function
-rather than a module-level attribute. [`--factory`](configuration.md#command-factory)
-makes `h2corn` call the target once on each effective request-serving loop,
-while that loop is running:
+Pass [`--factory`](configuration.md#command-factory) when the target is a
+zero-argument factory; h2corn calls it once on each running request loop:
 
 ```python title="factory.py"
 --8<-- "factory.py"

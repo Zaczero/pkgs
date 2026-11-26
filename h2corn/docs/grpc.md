@@ -37,8 +37,7 @@ Native gRPC admission is opt-in. For the CLI, pass
 h2corn myservice.asgi:app --grpc
 ```
 
-Replace `myservice.asgi:app` with your ASGI application's `module:object`
-import target. For embedded servers, set `Config(grpc=True)` on `Server` or
+For embedded servers, set `Config(grpc=True)` on `Server` or
 `serve`. The [`grpc` configuration reference](configuration.md#option-grpc)
 lists its accepted media types and the other supported input forms.
 
@@ -68,14 +67,6 @@ private `h2c` connection. The
 [proxy guide](deployment/proxy.md) covers that trust boundary and forwarding
 headers; [Direct TLS](deployment/tls.md) covers TLS and ALPN in h2corn.
 
-Forwarded client identity is not trusted just because a request contains
-forwarding headers. Enable
-[`proxy-headers`](configuration.md#option-proxy_headers) only when
-[`forwarded-allow-ips`](configuration.md#option-forwarded_allow_ips) limits
-trust to known proxy peers.
-When a proxy terminates TLS, h2corn sees the cleartext backend connection and
-does not expose that edge connection through its ASGI TLS extension.
-
 ## Request policies and deadlines
 
 With native gRPC enabled, unmatched gRPC requests bypass the ordinary global
@@ -86,10 +77,9 @@ of its values and can set explicit body-size, body-idle, and response-stall
 limits for a service path.
 
 Connect and gRPC-Web requests remain ordinary HTTP and use the global body-size
-and body-idle limits unless a request policy matches. A body-idle timeout is
-not an RPC deadline; it bounds time between request-body data. The HTTP/2
-response-stall timeout bounds flow-control stalls, while the transport write
-timeout bounds pending frame output and flushing. See the canonical entries for
+and body-idle limits unless a request policy matches. A body-idle timeout
+bounds gaps between request-body frames, not the overall RPC deadline. See the
+canonical entries for
 [`max-request-body-size`](configuration.md#option-max_request_body_size),
 [`timeout-request-body-idle`](configuration.md#option-timeout_request_body_idle),
 [`h2-timeout-response-stall`](configuration.md#option-h2_timeout_response_stall),

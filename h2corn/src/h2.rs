@@ -243,15 +243,6 @@ impl<R, W> H2ConnectionState<R, W> {
         }
     }
 
-    /// Validate, account, and deliver one DATA frame.
-    ///
-    /// An ordinary frame touches the stream map once: its window update is
-    /// taken while the entry is already borrowed. Only the frame that ends the
-    /// stream looks again, because whether a window update may still be sent
-    /// depends on state `finish_request_input` has yet to change.
-    ///
-    /// Window updates and terminal actions are returned, never sent while the
-    /// map entry is borrowed.
     /// Give back the connection credit a frame consumed, and report any window
     /// update that releasing it unblocks.
     ///
@@ -268,6 +259,15 @@ impl<R, W> H2ConnectionState<R, W> {
         self.connection_window.take_update(threshold)
     }
 
+    /// Validate, account, and deliver one DATA frame.
+    ///
+    /// An ordinary frame touches the stream map once: its window update is
+    /// taken while the entry is already borrowed. Only the frame that ends the
+    /// stream looks again, because whether a window update may still be sent
+    /// depends on state `finish_request_input` has yet to change.
+    ///
+    /// Window updates and terminal actions are returned, never sent while the
+    /// map entry is borrowed.
     fn receive_data_frame(
         &mut self,
         stream_id: StreamId,
@@ -1476,12 +1476,6 @@ where
                 state.pending_headers = Some(pending);
                 return Ok(());
             }
-            // Abandoning the fragments ends the connection for the same reason
-            // `header_block_too_large` does: the peer's encoder has already
-            // applied this block's dynamic-table insertions, so a decoder that
-            // never sees the bytes is permanently behind it. Resetting only the
-            // stalled stream leaves the connection looking healthy until the
-            // next valid request on it fails to decode.
             state.peer_failure(header_block_abandoned())?;
         },
         RequestInputDeadline::Body(stream_id, _) => {

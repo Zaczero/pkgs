@@ -5,7 +5,7 @@
 #![feature(const_trait_impl)]
 // Derives the response-header variant names in `http::types`.
 #![feature(macro_metavar_expr_concat)]
-// Retained for the WebSocket masking SIMD fast path in
+// Used by SIMD fast paths in `ascii`, `http::header_value`, and
 // `websocket::codec::mask`.
 #![feature(portable_simd)]
 #![feature(temporary_niche_types)]
