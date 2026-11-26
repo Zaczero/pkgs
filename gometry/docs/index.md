@@ -28,7 +28,7 @@ uv add gometry
 <div class="homepage-example" markdown>
 
 Find Paris landmarks within 5 km of the Eiffel Tower. With EPSG:4326 attached,
-[`distance`][gometry.distance] measures geodesic distance in metres.
+[`distance`][gometry.distance] measures geodesic distance in meters.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm

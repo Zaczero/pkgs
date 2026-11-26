@@ -28,8 +28,7 @@ ordinates.
 
 ## Points
 
-Construct a point with [`gm.Point(x, y)`][gometry.Point]; under a geographic CRS, `(x, y)` is
-`(longitude, latitude)` in that CRS's native angular units.
+Construct a point with [`gm.Point(x, y)`][gometry.Point]:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -49,10 +48,9 @@ print("crs:", paris.crs, "coordinate_axes:", paris.coordinate_axes)
 
 ## LineStrings
 
-A [`LineString`][gometry.LineString] is an ordered sequence of vertices. Pass any sequence of
-`(x, y)` pairs or an `(N, 2)` NumPy-style array — gometry copies the coordinates
-once into its Rust geometry representation, so large inputs avoid per-point
-Python object construction.
+Pass any sequence of `(x, y)` pairs or an `(N, 2)` NumPy array to
+[`gm.LineString`][gometry.LineString]; coordinates are copied once into native
+storage without per-point Python objects.
 
 ```python exec="on" source="block" result="text" interactive="off"
 import numpy as np
@@ -78,9 +76,8 @@ print(figure(
 
 ## Polygons
 
-A [`Polygon`][gometry.Polygon] is a **shell** (exterior ring) plus zero or more **holes**
-(interior rings). Rings are closed automatically — you do not need to repeat
-the first vertex at the end, though it is harmless if you do.
+[`gm.Polygon`][gometry.Polygon] takes an exterior ring and optional `holes`.
+Unclosed rings are closed automatically.
 
 ```python exec="on" source="block" result="text" interactive="off"
 import gometry as gm
@@ -430,14 +427,14 @@ print(gm.from_wkt("POINT ZM (1 2 3 7.5)").coordinate_axes)
 [`distance_3d(other)`][gometry.distance_3d] include the vertical component, and [`min_z`][gometry.Geometry.min_z] / [`max_z`][gometry.Geometry.max_z]
 (properties) summarize the Z extent that complements the XY [`bounds`][gometry.Geometry.bounds]. Because a 3D length only makes
 sense when every axis shares one linear unit, these require a **projected** CRS (or no
-CRS); a geographic CRS mixes degrees and metre heights and raises under every `unit=` —
+CRS); a geographic CRS mixes degrees and meter heights and raises under every `unit=` —
 reproject first.
 
 They report the CRS's own linear unit, exactly like their 2D siblings: a US-survey-foot
 CRS gives feet from `length_3d`, as it does from `length`. The free functions
 [`gm.length_3d`][gometry.length_3d] and [`gm.distance_3d`][gometry.distance_3d] take the
 same `unit=` override as [`gm.length`][gometry.length] and
-[`gm.distance`][gometry.distance] when you want SI metres, projected native linear
+[`gm.distance`][gometry.distance] when you want SI meters, projected native linear
 units, or CRS-free raw coordinate units.
 
 On a geometry without Z, accessors and metrics have different results. The

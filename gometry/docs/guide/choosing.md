@@ -130,8 +130,8 @@ print(panels(
 ```
 
 For geographic inputs, `max_area`
-and `min_area` rank rows by ellipsoidal area in square metres, while
-`longest_border` ranks shared borders by ellipsoidal arclength in metres along
+and `min_area` rank rows by ellipsoidal area in square meters, while
+`longest_border` ranks shared borders by ellipsoidal arclength in meters along
 the retained chart-straight edges.
 `gap_width` remains in the CRS's native angular units; it is not converted to
 physical units. Projected and CRS-free inputs keep coordinate-space rankings.

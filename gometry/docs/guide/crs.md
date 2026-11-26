@@ -56,7 +56,7 @@ assert isclose(projected.y, 6_800_125.454, rel_tol=0.0, abs_tol=0.001)
 ```
 
 Both geometries describe the same location. The first stores degrees; the
-second stores metres. Assign a CRS only when it describes the coordinates
+second stores meters. Assign a CRS only when it describes the coordinates
 already present.
 
 ## Operation families
@@ -89,7 +89,7 @@ chart, as described below.
 | **Planar constructive** | [`convex_hull`][gometry.Geometry.convex_hull], [`concave_hull`][gometry.Geometry.concave_hull], [`triangulate`][gometry.Geometry.triangulate], [`voronoi`][gometry.Geometry.voronoi] | Planar or local-projection construction; see [constructive operations](constructive.md#tessellation-triangulate-voronoi-polygonize) for geographic tessellation behavior. |
 
 `buffer`/`offset_curve` are *not* exact geodesic buffers: on a geographic CRS the
-distance is metres, but the produced outline is a local-projection approximation
+distance is meters, but the produced outline is a local-projection approximation
 (see [Across the antimeridian](#across-the-antimeridian)).
 
 ## Frame rules
@@ -143,13 +143,9 @@ those forms. Invalid codes and definitions raise `CRSError`.
 
 ### Changing a CRS label
 
-!!! danger "A wrong CRS label changes the data's meaning"
-    Calling `with_crs(3857)` on lon/lat data would *claim* `(21, 52)` is "21 meters
-    east, 52 meters north" — a point in the Atlantic off the coast of Africa
-    instead of Poland. Replacing one declared CRS with a *different* one raises
-    unless you pass `overwrite=True` (re-tagging is
-    almost always a `to_crs` mistake). Use `with_crs` only to attach the CRS the
-    coordinates were authored in.
+Replacing an existing CRS with a different one via
+[`with_crs`][gometry.Geometry.with_crs] raises `CRSError` unless
+`overwrite=True`.
 
 You can pass any CRS spelling PROJ can resolve to either call — an EPSG integer,
 an `"EPSG:4326"` string, a CRS name, WKT, or PROJJSON. CRS metadata supplied at a
@@ -172,17 +168,8 @@ except Exception as e:
 
 ```
 
-A `crs=` argument on any constructor is a `with_crs`, not a `to_crs`. It attaches
-metadata to the coordinates you supplied — the bounds stay the native coordinates
-you passed:
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-area = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
-print(area.crs, area.bounds)
-
-```
+Passing `crs=` to a constructor attaches metadata without transforming
+coordinates.
 
 !!! tip "Troubleshooting a `CRSMismatchError`"
     Binary operations require both operands to share the same CRS and coordinate
@@ -349,8 +336,8 @@ print(f"bearing: {gm.bearing(paris, london):.1f}°")
 
 ```
 
-`length` measures the chart-edge path in metres; `area` measures the ellipsoidal
-area bounded by those edges in square metres:
+`length` measures the chart-edge path in meters; `area` measures the ellipsoidal
+area bounded by those edges in square meters:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -416,7 +403,7 @@ Hausdorff's planar path is a certified computation rather than an unchecked
 floating-point approximation. By default its relative error is at most
 `1e-9`. Pass a positive, finite scalar `max_error` to replace that default
 with an absolute bound in the final result units. A projected result uses
-native linear units by default or metres with `unit='meters'`, so an absolute bound
+native linear units by default or meters with `unit='meters'`, so an absolute bound
 follows the same choice.
 
 The geographic path uses a fixed radius-scaled
@@ -446,12 +433,6 @@ Degenerate bounds and ordered bounds outside the native ranges retain the
 corner-only, unwrapped construction. The native-range directed-span guarantee
 does not apply on that path. A seam-crossing box must use valid endpoints in
 the frame's native longitude and latitude ranges.
-
-!!! note "Why geodesic and projected answers differ"
-    [Web Mercator](https://epsg.org/crs_3857/WGS-84-Pseudo-Mercator.html) is a
-    display and tile CRS whose scale varies with latitude. A geographic CRS
-    measures on its ellipsoid without first projecting; a projected CRS measures
-    the coordinates in that chosen frame.
 
 #### Bearing and destination — point navigation
 
@@ -484,12 +465,6 @@ print(round(gm.distance(
 ) / 1000))
 
 ```
-
-!!! warning "Argument order: bearing first, then distance"
-    `pt.destination(bearing, distance)` takes the **bearing in degrees first**
-    and the **distance second**, in CRS-natural units (meters for a geographic
-    CRS). Swapping them produces a
-    plausible-but-wrong point with no error.
 
 ### Projected CRS → native linear units
 
@@ -573,17 +548,9 @@ Web Mercator stretches the box away from the equator, more than doubling its
 area at this latitude, while the UTM zone stays within a tenth of a percent of
 the geographic ellipsoidal chart-edge area.
 
-!!! tip "Choose the projection for the job"
-    Local area/length operations use a UTM zone or national grid covering the
-    region. Web Mercator (`EPSG:3857`) is intended for tiles rather than area
-    measurement. Global or trans-continental measurement can remain in a
-    geographic CRS, where `geom.area` / `geom.length` measure ellipsoidal chart
-    edges.
-
 ### CRS-free measurement
 
-With no CRS attached, a geometry is a set of numbers on a flat plane, and measurement
-is in whatever unit those coordinates are in.
+CRS-free geometries use planar math in raw coordinate units:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -760,7 +727,7 @@ print(before_after(
     projected, projected.buffer(500),
     before_caption="projected input", after_caption="buffer(500 m)",
     before_alt="The area is a rectangle in the estimated local metric frame.",
-    after_alt="The 500 metre buffer stands off the rectangle by the same distance on every side.",
+    after_alt="The 500 meter buffer stands off the rectangle by the same distance on every side.",
 ))
 
 ```
@@ -956,11 +923,8 @@ print(trace.coordinate_axes, "| m unchanged:", trace.m)
 
 ```
 
-!!! note "M is application data, not a coordinate"
-    A timestamp or route measure has no datum, so no pipeline reprojects it;
-    `to_crs` carries it through unchanged. Drop measures explicitly with
-    [`with_coordinates(m=None)`][gometry.Geometry.with_coordinates] (or [`force_2d()`][gometry.Geometry.force_2d] to drop both Z and M) before or after the
-    transform.
+Drop M explicitly with [`with_coordinates(m=None)`][gometry.Geometry.with_coordinates]
+(or [`force_2d()`][gometry.Geometry.force_2d]).
 
 ## Coordinate epochs
 
@@ -1076,13 +1040,8 @@ print("gometry reads as (lon, lat):", list(p.coords))
 
 ```
 
-!!! warning "Axis order is always X/Y in gometry"
-    gometry is always X/Y: [`Point(x, y)`][gometry.Point] is `(lon, lat)` for geographic CRSs and
-    `(easting, northing)` for projected ones — there is no axis-order mode switch.
-    If you are porting pyproj code, drop the lat/lon swaps.
-    [`gm.CRS(x).info`][gometry.CRS.info] returns a plain dictionary of PROJ
-    metadata for iterating or serializing raw fields; the typed
-    [`CRS`][gometry.CRS] properties expose the same metadata.
+[`gm.CRS(x).info`][gometry.CRS.info] returns a plain dictionary of PROJ metadata
+for iterating or serializing raw fields.
 
 Round-trip a CRS to the standard text formats with
 [`CRS.to_wkt`][gometry.CRS.to_wkt] ([ISO 19162](https://www.iso.org/standard/76496.html)
@@ -1102,7 +1061,7 @@ print(gm.CRS(4326).to_projjson(as_dict=True)['type'])
 Use [`gm.crs_catalog`][gometry.crs_catalog] to inspect the PROJ CRS database.
 Its optional `name` filter composes with authority, CRS kind, area, deprecation,
 and celestial-body filters. Results are complete `CrsCatalogInfo` records;
-without `limit`, the catalogue returns every matching record.
+without `limit`, the catalog returns every matching record.
 
 ## Raw coordinate transforms
 
@@ -1226,7 +1185,7 @@ row positions, with `False` for missing or empty inputs; an unresolved present
 pair raises.
 
 Geographic Hausdorff searches continuously over points and straight chart edges.
-Its algorithmic gap is `a * (0.01 / 6_378_137)`, about one centimetre for WGS 84.
+Its algorithmic gap is `a * (0.01 / 6_378_137)`, about one centimeter for WGS 84.
 This is a numerical quality target, not a certified error bound. If coordinate
 precision prevents further refinement before that gap closes, the call raises
 `CRSError`.

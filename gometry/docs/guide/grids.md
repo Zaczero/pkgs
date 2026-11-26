@@ -113,13 +113,11 @@ is rejected because it cannot say which frame those numbers occupy.
 
 !!! note "`.center` and `.polygon` are properties; `parent`/`children` step by one by default"
     On both `H3Cell` and `S2Cell`, `.center` and `.polygon` are *properties* (no
-    parentheses) returning a WGS84 [`Geometry`][gometry.Geometry]. For H3 and
-    S2 it is a planar lon/lat chord proxy for display and interoperability, not
-    the spherical cell boundary. `parent()` defaults to one
-    step coarser and `children()` to one step finer; pass a target
-    (`cell.parent(resolution)`, `cell.children(level)`) to jump straight to it. A
-    maximum-depth cell yields an empty `CellArray` from `children()`; a depth-0 cell
-    raises on `parent()`.
+    parentheses) returning a WGS 84 [`Geometry`][gometry.Geometry]. `parent()`
+    defaults to one step coarser and `children()` to one step finer; pass a
+    target (`cell.parent(resolution)`, `cell.children(level)`) to jump straight
+    to it. A maximum-depth cell yields an empty `CellArray` from `children()`; a
+    depth-0 cell raises on `parent()`.
 
 Cell `.area` is reported in square meters using each grid's area model. H3 and
 S2 use an authalic sphere; geohash and tile use the WGS 84 ellipsoidal area of
@@ -131,8 +129,8 @@ their results are not guaranteed to be bit-identical.
 
 ### The geometry behind a cell ID
 
-A cell ID is shorthand for an area on the ground. Scalar cells expose `.polygon`,
-and [`CellArray.polygon`][gometry.CellArray.polygon] returns a whole batch:
+Scalar cells expose `.polygon`, and [`CellArray.polygon`][gometry.CellArray.polygon]
+returns a whole batch:
 
 ```python exec="on" source="block" result="text" interactive="off"
 import gometry as gm
@@ -144,9 +142,7 @@ print('batch:', type(cell.grid_disk(1).polygon).__name__)
 
 ```
 
-For H3 and S2 that polygon is a planar lon/lat chord proxy rather than the
-spherical cell boundary. Adjacency and
-local indexing are cell methods: `neighbors` lists the edge-adjacent ring,
+Adjacency and local indexing are cell methods: `neighbors` lists the edge-adjacent ring,
 [`is_neighbor`][gometry.H3Cell.is_neighbor] tests one candidate, and [`local_ij`][gometry.H3Cell.local_ij]/[`cell_from_local_ij`][gometry.H3Cell.cell_from_local_ij] move through
 the local grid-algebra space around an anchor. Resolution metadata lives in the
 H3-prefixed global family — [`gm.h3_pentagons`][gometry.h3_pentagons] and

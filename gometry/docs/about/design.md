@@ -96,9 +96,6 @@ Their granularity parameters retain the familiar domain names:
 
 ## Equality and comparison {#canonical-entry-points}
 
-The [migration cheatsheet](../migrating/cheatsheet.md) maps familiar Shapely,
-pyproj, H3, S2, and rtree operations to gometry.
-
 For comparisons, choose the meaning you need:
 
 - [`equals`][gometry.equals]: the same occupied point set.

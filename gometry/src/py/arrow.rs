@@ -765,11 +765,7 @@ pub(crate) use axes::accumulate_geometry_axes;
 pub(crate) use export::{array_to_arrow, shapes_to_arrow, shapes_to_wkb_arrow};
 
 /// Build geometries from an Arrow array, table, record batch, reader, or
-/// Arrow-C provider. Protocol callbacks and PyArrow object inspection remain
-/// attached; selected buffers are owned before the decoder is detached.
-/// Arrow null slots become missing rows; typed empty geometries remain typed
-/// empty values. Empty arrays and streams return an empty array while retaining
-/// compatible CRS and epoch metadata when the input provides it.
+/// Arrow-C provider.
 ///
 /// Geographic literal edges are subdivided as needed for the periodic native
 /// chart, with rounded new coordinates and affine wire Z/M interpolation.
@@ -831,12 +827,10 @@ pub(crate) use export::{array_to_arrow, shapes_to_arrow, shapes_to_wkb_arrow};
 ///     If an Arrow C stream schema or batch callback returns a nonzero status
 ///     other than ``ENOMEM``; the callback status is exposed as ``errno``.
 /// MemoryError
-///     If an Arrow C stream callback returns ``ENOMEM``. Native Rust allocator
-///     exhaustion is process-fatal and is not translated into a Python error.
+///     If an Arrow C stream callback returns ``ENOMEM``.
 /// OverflowError
-///     If a nonnegative Arrow buffer byte span cannot fit ``usize`` or the
-///     maximum size of a Rust slice, or accumulated row counts overflow
-///     ``usize``.
+///     If a nonnegative Arrow buffer byte span or accumulated row count
+///     overflows platform pointer width.
 ///
 /// See Also
 /// --------

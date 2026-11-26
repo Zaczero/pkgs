@@ -32,11 +32,9 @@ print("to_crs CRS:", projected.crs)
 
 ```
 
-Use [`with_crs`][gometry.Geometry.with_crs] only when the existing coordinates were
-authored in that CRS. Use [`to_crs`][gometry.Geometry.to_crs] when the coordinates
-must move. The full choice, including Z/M and epochs, is [with_crs vs to_crs](../guide/crs.md#set-crs-vs-to-crs).
-For a bbox prefilter, use [index candidates versus query](../guide/indexing.md#candidates-vs-query);
-for a cell selection, use [exact source membership after a grid cover](../guide/grids.md#exact-membership-with-the-source-geometry).
+For Z/M and epoch behavior, see [with_crs vs to_crs](../guide/crs.md#set-crs-vs-to-crs).
+For a bbox prefilter, see [index candidates versus query](../guide/indexing.md#candidates-vs-query);
+for a cell selection, see [exact source membership after a grid cover](../guide/grids.md#exact-membership-with-the-source-geometry).
 
 ## Three operation families
 

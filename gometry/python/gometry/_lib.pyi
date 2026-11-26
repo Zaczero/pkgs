@@ -1062,25 +1062,13 @@ class Geometry:
     def __str__(self) -> str:
         """Return the geometry's WKT representation."""
     def __sizeof__(self) -> int:
-        """Python's allocation base plus the retained native cost of this geometry
-        for ``sys.getsizeof``.
+        """Retained memory size in bytes for ``sys.getsizeof``.
 
-        Counts the Python object allocation base and the Arc-owned ``ShapeData`` block
-        (including the ``Shape`` payload — coordinate columns **and**
-        container allocations such as multipart ``Vec``s, polygon hole
-        ``Arc``s, and nested collection members), any attached
-        *already-initialized* ``PreparedPlan`` products, and the Arc-owned
-        frame-cache sidecar with any products already built on it. Spilled CRS
-        frame text is included; inline CRS text is already part of the struct.
-        Uninitialized lazy caches are not counted and this method never
-        builds them — so two cold ``__sizeof__`` reads report the same
-        size, and warming (``bounds``, ``prepare``, distance, …) can only
-        increase it. Container geometries therefore scale with part/member
-        count even when members carry no ordinate payload (e.g. empty
-        points in a ``GeometryCollection``).
-
-        ``nbytes`` remains the coordinate-only payload (numpy convention);
-        use ``__sizeof__`` when measuring object retention.
+        Includes the Python object header, coordinate and container storage,
+        CRS metadata, and any already-initialized caches without triggering
+        lazy caches (so calling ``__sizeof__`` does not allocate). Unlike
+        ``nbytes``, which counts only coordinate values, container geometries
+        scale with part count even when members are empty.
 
         Returns
         -------
@@ -1722,9 +1710,7 @@ class Geometry:
 
         force_over : bool, optional
             Keep coordinates on the source side of the antimeridian instead of
-            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-            ``only_best``, this also collapses operation selection to a single
-            candidate, so enumerating surfaces return exactly one operation.
+            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
 
         Returns
         -------
@@ -13837,9 +13823,7 @@ class CRS:
 
         force_over : bool, optional
             Keep coordinates on the source side of the antimeridian instead of
-            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-            ``only_best``, this also collapses operation selection to a single
-            candidate, so enumerating surfaces return exactly one operation.
+            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
 
         Returns
         -------
@@ -21062,9 +21046,7 @@ def polygonize_all(
 
     For geographic input, polygon faces and diagnostic lines use the same
     classification, so an edge of a returned face is not also reported as an
-    invalid ring. A closed polar-cap ring with no leftover linework returns a
-    polygon with empty cut-edge, dangle, and invalid-ring groups. Planar inputs
-    retain their planar diagnostic classification.
+    invalid ring.
 
     `GeometryArray.polygonize()` instead preserves one result group per input
     row, so use this function when different rows' edges should close together.
@@ -21077,9 +21059,7 @@ def polygonize_all(
         pooled linework.
     diagnostics : bool
         Return a `PolygonizeResult` containing the pooled polygons and
-        source-row `Groups` for cut edges, dangles, and invalid rings. The
-        diagnostic result form requires ``diagnostics=True``; the polygon-only
-        form omits the option.
+        source-row `Groups` for cut edges, dangles, and invalid rings.
 
     Returns
     -------
@@ -21198,10 +21178,9 @@ def coverage_clean(
     ``overlap_rule``, and enclosed gaps narrower than ``gap_width`` merge into
     the neighbor with the longest shared border. Both sides of every
     interface come from the same noded linework, so the result is an exact
-    coverage by construction.
-    Geographic cleaning handles full-turn boundaries around a pole even when
-    the inner cap row precedes its surrounding cap. Overlap assignment continues
-    to follow ``overlap_rule``.
+    coverage by construction. Source Z/M ordinates are retained for rows whose
+    emitted nodes have one consistent source value; an unavailable or
+    conflicting axis is dropped for that row.
 
     Parameters
     ----------
@@ -21215,20 +21194,15 @@ def coverage_clean(
         ``snap_to_grid(grid_size=...)``, this operation accepts zero.
 
     gap_width : float, default 0.0
-        Finite non-negative coordinate-space width of gaps to merge (0 keeps
-        gaps). Geographic CRSs use native angular units without conversion to
-        physical units; projected CRSs use native linear units, and CRS-free
-        inputs use raw coordinate units.
+        Finite non-negative width of gaps to merge, in the same coordinate-space
+        units as ``grid_size`` (``0`` keeps gaps).
     overlap_rule : str, default 'longest_border'
         Which row keeps a region covered more than once:
         ``'longest_border'``, ``'max_area'``, ``'min_area'``, or
         ``'min_index'``. Geographic inputs rank rows by ellipsoidal area in
-        square metres and rank shared borders by ellipsoidal arclength in metres
+        square meters and rank shared borders by ellipsoidal arclength in meters
         along retained chart-straight edges. Projected and CRS-free inputs
         retain coordinate-space rankings.
-        Cleaning rebuilds faces from one exact partition. Source Z/M ordinates
-        are retained for rows whose emitted nodes have one consistent source
-        value; an unavailable or conflicting axis is dropped for that row.
 
     Returns
     -------
@@ -22036,11 +22010,7 @@ def from_arrow(
     data: _ArrowInput, *, crs: CrsInput | None = None, epoch: _EpochInput | None = None
 ) -> GeometryArray[Geometry | None]:
     """Build geometries from an Arrow array, table, record batch, reader, or
-    Arrow-C provider. Protocol callbacks and PyArrow object inspection remain
-    attached; selected buffers are owned before the decoder is detached.
-    Arrow null slots become missing rows; typed empty geometries remain typed
-    empty values. Empty arrays and streams return an empty array while retaining
-    compatible CRS and epoch metadata when the input provides it.
+    Arrow-C provider.
 
     Geographic literal edges are subdivided as needed for the periodic native
     chart, with rounded new coordinates and affine wire Z/M interpolation.
@@ -22102,12 +22072,10 @@ def from_arrow(
         If an Arrow C stream schema or batch callback returns a nonzero status
         other than ``ENOMEM``; the callback status is exposed as ``errno``.
     MemoryError
-        If an Arrow C stream callback returns ``ENOMEM``. Native Rust allocator
-        exhaustion is process-fatal and is not translated into a Python error.
+        If an Arrow C stream callback returns ``ENOMEM``.
     OverflowError
-        If a nonnegative Arrow buffer byte span cannot fit ``usize`` or the
-        maximum size of a Rust slice, or accumulated row counts overflow
-        ``usize``.
+        If a nonnegative Arrow buffer byte span or accumulated row count
+        overflows platform pointer width.
 
     See Also
     --------
@@ -22381,7 +22349,7 @@ def from_geojson(
         and no ID. When omitted, this is false.
 
     crs : CRS-like, default 'OGC:CRS84'
-        CRS to attach. `geojson` coordinates are WGS84 by specification, so
+        CRS to attach. GeoJSON coordinates are WGS 84 by specification, so
         the default declares OGC:CRS84 (lon/lat, matching GeoParquet);
         pass ``None`` for a CRS-free geometry or ``crs=4326`` for EPSG:4326.
         Only the WGS84 family (``EPSG:4326``, ``EPSG:4979``, ``OGC:CRS84``,
@@ -22400,7 +22368,7 @@ def from_geojson(
     Raises
     ------
     ParseError
-        If the `geojson` is malformed or an unsupported type, a coordinate
+        If the GeoJSON is malformed or an unsupported type, a coordinate
         sequence mixes axes (XY with XYZ), a coordinate integer is not exactly
         representable as binary64, a ``bbox``, Feature ``properties`` or ``id``
         is malformed, a Python mapping contains non-JSON data, or a legacy
@@ -22502,12 +22470,8 @@ def require(
         operationally equivalent is relabelled to this requested spelling,
         while a conflicting CRS raises ``CRSMismatchError``. When omitted or
         ``None``, no target is required and an existing CRS is preserved.
-        Accepted forms include authority/WKT/PROJ strings, non-boolean
-        integer-like EPSG codes, ``(authority, code)`` pairs, PROJJSON/CF
-        mappings, objects exposing ``to_authority()``, ``to_epsg()``,
-        ``to_wkt()``, or ``to_json()``, and objects whose ``crs`` or ``srs``
-        property contains another accepted form. Coordinate epochs are
-        preserved and revalidated against the resulting CRS.
+        Coordinate epochs are preserved and revalidated against the resulting
+        CRS.
     axes : {'XY', 'XYZ', 'XYM', 'XYZM'}, optional
         If given, require the geometry's coordinate axes to match exactly,
         otherwise raise.
@@ -23089,9 +23053,7 @@ def crs_roundtrip(
 
     force_over : bool, optional
         Keep coordinates on the source side of the antimeridian instead of
-        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-        ``only_best``, this also collapses operation selection to a single
-        candidate, so enumerating surfaces return exactly one operation.
+        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
 
     Returns
     -------
@@ -23550,9 +23512,7 @@ def crs_transform(
 
     force_over : bool, optional
         Keep coordinates on the source side of the antimeridian instead of
-        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-        ``only_best``, this also collapses operation selection to a single
-        candidate, so enumerating surfaces return exactly one operation.
+        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
 
     Returns
     -------
@@ -23689,7 +23649,7 @@ def crs_transform_bounds(
         Batch row order is preserved.
     densify : int, default 21
         Points added per edge before transforming, to track curved edges.
-        Must be a non-boolean, nonnegative integer that fits in ``u32``. For a
+        Must be a non-boolean, nonnegative 32-bit unsigned integer. For a
         non-identity transform it must be at most 10,000; if the target CRS is
         geographic, it must also be at least 2. Identity transforms do not
         sample bounds and skip these transform-specific limits.
@@ -23716,9 +23676,7 @@ def crs_transform_bounds(
 
     force_over : bool, optional
         Keep coordinates on the source side of the antimeridian instead of
-        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-        ``only_best``, this also collapses operation selection to a single
-        candidate, so enumerating surfaces return exactly one operation.
+        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
         Bounds use literal longitude values in this mode: geographic source
         bounds sample the closed numeric segment between west and east, and
         geographic target bounds return numeric longitude extrema rather than
@@ -23743,7 +23701,7 @@ def crs_transform_bounds(
     GeometryError
         If a bounds box does not contain four or six finite values, a batch is
         empty, batch rows have inconsistent dimensions, or ``densify`` is
-        outside the nonnegative ``u32`` range.
+        outside the unsigned 32-bit integer range.
     TypeError
         If ``bounds`` is not iterable or ``densify`` is not an integer index
         value (``bool`` is not accepted).
@@ -25185,7 +25143,6 @@ def s2_cover(
     See Also
     --------
     s2_cells : Build S2 cells from lon/lat columns.
-    s2_cover : Cover with fixed or adaptive levels.
 
     Examples
     --------

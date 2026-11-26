@@ -4,11 +4,10 @@ description: gometry spatial predicates — contains, intersects, touches, cross
 
 # Spatial predicates
 
-Predicates answer **yes/no** questions about how two geometries relate:
-*does this polygon contain that point? do these roads cross?* gometry's
-predicates evaluate topology in X/Y without transforming coordinates or
-measuring distance. Both geometries must carry matching CRS and coordinate-epoch
-metadata; otherwise the operation raises [`CRSMismatchError`][gometry.CRSMismatchError].
+Spatial predicates evaluate X/Y topology between two geometries without
+transforming coordinates or measuring distance. Both operands must share CRS
+and coordinate-epoch metadata; mismatches raise
+[`CRSMismatchError`][gometry.CRSMismatchError].
 
 ## The predicate vocabulary
 
@@ -131,10 +130,10 @@ See [polar rings and full-turn edges](crs.md#polar-rings-and-full-turn-edges).
 
 The [OGC Simple Features](https://www.ogc.org/standard/sfa/) `contains` relation
 requires that no point of the candidate lies outside the container and that
-their interiors share a point. A point exactly on a polygon boundary does not
-share the polygon's interior, so it fails `contains` and can satisfy `covers`.
-A contained polygon can share part of the container boundary as long as their
-interiors also overlap.
+their interiors share a point. A point on a polygon boundary fails `contains`
+and satisfies `covers`; use `covers` for boundary-inclusive membership (tile
+edges, snapped grids, shared borders). A contained polygon can share part of
+the container boundary as long as their interiors also overlap.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -166,11 +165,6 @@ print("properly inside:", gm.contains_properly(region, inner))
 
 ```
 
-!!! tip "`contains` vs `covers`"
-    `covers` includes the whole boundary case: a boundary point can be covered
-    without being contained. Use `covers` when points on tile edges, snapped
-    grids, or shared borders belong to the result.
-
 ## Empty geometry semantics
 
 Operations can yield an **empty** geometry (e.g. the intersection of disjoint
@@ -194,10 +188,6 @@ print("contains empty:", gm.contains(gm.box(0, 0, 1, 1), empty))
 
 ```
 
-Applications that treat emptiness specially can branch on [`geom.is_empty`][gometry.Geometry.is_empty] (for
-example, to skip rows or substitute a sentinel). The empty-input predicate table
-defines the behavior.
-
 ## Predicates ignore Z/M; topology is XY
 
 For truth values, planar predicates evaluate **X/Y topology** and ignore Z/M.
@@ -217,21 +207,13 @@ See [geometry](geometry.md) for the ordinate model.
 
 ## Equality semantics
 
-[`equals`][gometry.equals] is a **topological** test: two geometries are equal
-if they cover the same point set, regardless of vertex order or starting
-point. [`equals_exact`][gometry.equals_exact] is a **coordinate** test: same
-structure with every paired ordinate within `tolerance` (default `0.0`, i.e.
-exact), in the **same order** — pass `tolerance=` for floating-point
-comparison and `include_z`/`include_m` to select ordinates.
-[`equals_identical`][gometry.equals_identical] (and scalar `==`) is full
-**value identity** — kind, vertex order, active Z/M, **and** CRS/epoch — so
-geometries are hashable; a frame difference returns `False` rather than raising.
+gometry separates topological, coordinate, and Python value equality:
 
 | Question | API | Vertex order | Z/M | CRS/epoch mismatch |
 |---|---|---:|---:|---|
-| Same spatial point set? | `gm.equals(a, b)` | Ignored | Ignored by 2D topology | Raises |
-| Same coordinate sequence within a tolerance? | `gm.equals_exact(a, b, tolerance=...)` | Compared | Selected by `include_z`/`include_m` | Raises |
-| Same complete Python value? | `gm.equals_identical(a, b)` / scalar `a == b` | Compared bit-for-bit | Compared | Returns `False` |
+| Same spatial point set? | [`gm.equals(a, b)`][gometry.equals] | Ignored | Ignored by 2D topology | Raises |
+| Same coordinate sequence within `tolerance` (default `0.0`)? | [`gm.equals_exact(a, b, tolerance=...)`][gometry.equals_exact] | Compared | Selected by `include_z`/`include_m` | Raises |
+| Same complete Python value (hashable)? | [`gm.equals_identical(a, b)`][gometry.equals_identical] / scalar `a == b` | Compared bit-for-bit | Compared | Returns `False` |
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -297,14 +279,6 @@ node; `covers(lines, point)` is true for both on-line points. The inverse
 `within` and `covered_by` results follow the same distinction. `touches` is
 true only for the odd-incidence boundary point, while `intersects` is true for
 both on-line points and `disjoint` is true only for the off-line point.
-
-!!! note "Planar computation, strict metadata"
-    Predicates read ordinates as a flat plane and require matching CRS and
-    coordinate-epoch metadata. Reprojection can change vertices, seams, and the
-    realized topology. On a geographic CRS, topology resolves longitude aliases
-    and seam and pole equivalence in the CRS-native frame; seam-crossing input is
-    split into chart pieces before construction. Metric behavior is documented in
-    [CRS, units & measurement](crs.md).
 
 ## See also
 

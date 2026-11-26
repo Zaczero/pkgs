@@ -15,10 +15,10 @@ The top-level namespace holds geometry classes (`Point`, `Polygon`, `box`,
 Specialized functions use searchable family prefixes: ``crs_*`` for coordinate
 reference systems; ``h3_*``, ``s2_*``, ``geohash_*``, and ``tile_*`` for grids;
 and codec-specific ``pluscode_*`` / ``osm_shortlink_*`` names for point codes.
-API placement follows one doctrine: facts are properties, unary geometry work is
-on `Geometry`/`GeometryArray`, binary relationships are free functions, and
- grid factories return `CellArray`/`Groups`; source geometry remains caller-owned,
- and exact membership uses free predicates.
+Facts are properties, unary geometry work lives on ``Geometry``/``GeometryArray``,
+binary relationships are free functions, and grid factories return
+``CellArray``/``Groups``; source geometry remains caller-owned, and exact
+membership uses free predicates.
 
 Examples
 --------

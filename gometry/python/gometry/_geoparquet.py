@@ -234,8 +234,7 @@ def _attributes_table(
     if isinstance(attributes, pa.Table):
         table = attributes
     elif isinstance(attributes, Mapping) or callable(getattr(attributes, 'keys', None)):
-        # Plain dict via keys()+seen (N4); UserDict / keys()-only ducks ok;
-        # non-Arrow columns bound so infinite iterators terminate at row_count+1.
+        # Accept keys()-only mappings and cap non-Arrow iterators at row_count + 1.
         table = pa.table(_normalize_attribute_columns(attributes, row_count))
     else:
         raise TypeError(
@@ -652,20 +651,19 @@ def _decode_geometry_column(
         )
 
     declared = column_metadata['geometry_types']
-    # F6: native storage axes are structural — any declared type whose axes
-    # exceed the physical fields is impossible (e.g. "Point Z" over XY struct).
-    # Must run before the actual ⊆ declared subset test, which a matching base
-    # kind (plain "Point") would otherwise mask. WKB skips (N6).
+    # Native storage axes are structural — any declared type whose axes exceed
+    # the physical fields is impossible (e.g. "Point Z" over XY struct). Must
+    # run before the actual ⊆ declared subset test, which a matching base kind
+    # (plain "Point") would otherwise mask. WKB skips this check.
     _require_native_geometry_types_axes(
         column_name, encoding, declared, storage_has_z, storage_has_m
     )
     actual = _geometry_types(result)
-    # Empty / all-null columns yield no present-row type labels. For *native*
+    # Empty / all-null columns yield no present-row type labels. For native
     # GeoArrow only, axes are structural on the storage type — synthesize
-    # inventory from physical storage so declared-vs-physical mismatches (D19)
-    # still reject. WKB encodes 3D inside the blob; binary storage makes no
-    # XY claim, so leave actual empty and trust the column-level declaration
-    # (GeoParquet 1.1 geometry_types inventory; filtered all-null row groups).
+    # inventory from physical storage so declared-vs-physical mismatches still
+    # reject. WKB encodes 3D inside the blob; binary storage makes no XY claim,
+    # so leave actual empty and trust the column-level declaration.
     if declared and not actual and encoding in GEOARROW_ENCODINGS:
         axes = _axes_token(storage_has_z, storage_has_m)
         actual = sorted({

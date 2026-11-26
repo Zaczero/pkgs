@@ -153,7 +153,7 @@ from gometry._lib import (
 
 
 def mapping_as_dict(value: Any) -> dict[Any, Any]:
-    """Copy a mapping via ``keys()`` + seen-set (keystone).
+    """Copy a mapping via ``keys()`` while rejecting duplicate keys.
 
     Matches ``dict(value)`` key enumeration: iterate ``keys()`` through the
     iterator protocol (accepts ``__iter__`` *and* legacy ``__getitem__``

@@ -4,8 +4,8 @@ description: gometry's security posture for untrusted geometry input, parsing, p
 
 # Security & untrusted input
 
-Security decisions depend on the data format chosen at ingress and the validation
-run before trusting parsed geometry.
+Treat WKB, WKT, GeoJSON, and validated Arrow buffers as untrusted ingress; never
+unpickle untrusted data.
 
 ## Accepted untrusted formats
 

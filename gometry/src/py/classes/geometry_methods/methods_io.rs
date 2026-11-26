@@ -308,25 +308,13 @@ pub fn to_arrow(&self, py: Python<'_>, encoding: ArrowEncoding) -> PyResult<Py<P
         Ok(measure.bytes_pyint(py))
     }
 
-    /// Python's allocation base plus the retained native cost of this geometry
-    /// for ``sys.getsizeof``.
+    /// Retained memory size in bytes for ``sys.getsizeof``.
     ///
-    /// Counts the Python object allocation base and the Arc-owned ``ShapeData`` block
-    /// (including the ``Shape`` payload — coordinate columns **and**
-    /// container allocations such as multipart ``Vec``s, polygon hole
-    /// ``Arc``s, and nested collection members), any attached
-    /// *already-initialized* ``PreparedPlan`` products, and the Arc-owned
-    /// frame-cache sidecar with any products already built on it. Spilled CRS
-    /// frame text is included; inline CRS text is already part of the struct.
-    /// Uninitialized lazy caches are not counted and this method never
-    /// builds them — so two cold ``__sizeof__`` reads report the same
-    /// size, and warming (``bounds``, ``prepare``, distance, …) can only
-    /// increase it. Container geometries therefore scale with part/member
-    /// count even when members carry no ordinate payload (e.g. empty
-    /// points in a ``GeometryCollection``).
-    ///
-    /// ``nbytes`` remains the coordinate-only payload (numpy convention);
-    /// use ``__sizeof__`` when measuring object retention.
+    /// Includes the Python object header, coordinate and container storage,
+    /// CRS metadata, and any already-initialized caches without triggering
+    /// lazy caches (so calling ``__sizeof__`` does not allocate). Unlike
+    /// ``nbytes``, which counts only coordinate values, container geometries
+    /// scale with part count even when members are empty.
     ///
     /// Returns
     /// -------

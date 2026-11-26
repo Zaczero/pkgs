@@ -194,9 +194,7 @@ pub(crate) fn crs_operations<'py>(
 ///
 /// force_over : bool, optional
 ///     Keep coordinates on the source side of the antimeridian instead of
-///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-///     ``only_best``, this also collapses operation selection to a single
-///     candidate, so enumerating surfaces return exactly one operation.
+///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
 ///
 /// Returns
 /// -------
@@ -489,7 +487,7 @@ pub(crate) fn coordinates_to_py(
 ///     Batch row order is preserved.
 /// densify : int, default 21
 ///     Points added per edge before transforming, to track curved edges.
-///     Must be a non-boolean, nonnegative integer that fits in ``u32``. For a
+///     Must be a non-boolean, nonnegative 32-bit unsigned integer. For a
 ///     non-identity transform it must be at most 10,000; if the target CRS is
 ///     geographic, it must also be at least 2. Identity transforms do not
 ///     sample bounds and skip these transform-specific limits.
@@ -516,9 +514,7 @@ pub(crate) fn coordinates_to_py(
 ///
 /// force_over : bool, optional
 ///     Keep coordinates on the source side of the antimeridian instead of
-///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-///     ``only_best``, this also collapses operation selection to a single
-///     candidate, so enumerating surfaces return exactly one operation.
+///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
 ///     Bounds use literal longitude values in this mode: geographic source
 ///     bounds sample the closed numeric segment between west and east, and
 ///     geographic target bounds return numeric longitude extrema rather than
@@ -543,7 +539,7 @@ pub(crate) fn coordinates_to_py(
 /// GeometryError
 ///     If a bounds box does not contain four or six finite values, a batch is
 ///     empty, batch rows have inconsistent dimensions, or ``densify`` is
-///     outside the nonnegative ``u32`` range.
+///     outside the unsigned 32-bit integer range.
 /// TypeError
 ///     If ``bounds`` is not iterable or ``densify`` is not an integer index
 ///     value (``bool`` is not accepted).
@@ -849,9 +845,7 @@ fn classify_bounds_shape(
 ///
 /// force_over : bool, optional
 ///     Keep coordinates on the source side of the antimeridian instead of
-///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-///     ``only_best``, this also collapses operation selection to a single
-///     candidate, so enumerating surfaces return exactly one operation.
+///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
 ///
 /// Returns
 /// -------

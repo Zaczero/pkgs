@@ -150,12 +150,7 @@ else:
     raise AssertionError("NumPy accepted a read-only array as its output")
 ```
 
-Integer-array selection preserves known NumPy rank in its result type: a
-zero-dimensional integer array selects one row, while a one-dimensional integer
-array selects a container; selectors with rank greater than one raise
-`TypeError`. An ndarray annotation with a variable-length tuple of integer
-dimensions gives a scalar-or-container result; when NumPy erases the shape to
-`Any`, annotate the rank for a narrower result. See
+For integer-array indexing rank and typing rules, see
 [array indexing](../guide/arrays.md#indexing-slicing-and-element-types).
 
 ## Cell arrays
@@ -191,22 +186,7 @@ Scattered-data interpolation (IDW, kriging, natural-neighbor) and coordinate
 clustering (k-means, DBSCAN, hierarchical) live in SciPy, scikit-gstat, and
 scikit-learn; gometry supplies their coordinate input.
 Pull a `float64` matrix with `np.asarray(geom.coords, dtype=np.float64)`
-(or use per-axis `.coords.x`/`.y`) and pass it straight in. Project to a metric CRS
-first when planar XY is wrong for geographic data:
-
-Install scikit-learn for the clustering example:
-
-=== "uv"
-
-    ```bash
-    uv add scikit-learn
-    ```
-
-=== "pip"
-
-    ```bash
-    python -m pip install scikit-learn
-    ```
+(or use per-axis `.coords.x`/`.y`) and pass it straight in. Project to a metric CRS first when planar XY is wrong for geographic data:
 
 ```python exec="on" source="block" result="text"
 import numpy as np
@@ -220,9 +200,6 @@ xy = np.asarray(pts.to_crs(pts.estimate_local_crs()).coords, dtype=np.float64)  
 labels = KMeans(n_clusters=2, n_init=10, random_state=0).fit_predict(xy)
 print("labels:", labels.tolist())
 ```
-
-The same pattern feeds SciPy's `cKDTree`, `cdist`, and interpolators — the ndarray
-is the shared input format.
 
 ## Python Array API compatibility
 

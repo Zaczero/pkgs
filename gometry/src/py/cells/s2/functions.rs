@@ -364,7 +364,6 @@ impl GridDissolver for S2Dissolver {
 /// See Also
 /// --------
 /// s2_cells : Build S2 cells from lon/lat columns.
-/// s2_cover : Cover with fixed or adaptive levels.
 ///
 /// Examples
 /// --------

@@ -41,9 +41,7 @@ impl PyCrs {
     ///
     /// force_over : bool, optional
     ///     Keep coordinates on the source side of the antimeridian instead of
-    ///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-    ///     ``only_best``, this also collapses operation selection to a single
-    ///     candidate, so enumerating surfaces return exactly one operation.
+    ///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
     ///
     /// Returns
     /// -------

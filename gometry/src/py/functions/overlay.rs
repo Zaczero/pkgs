@@ -456,9 +456,7 @@ pub(crate) fn coverage_union_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> P
 ///
 /// For geographic input, polygon faces and diagnostic lines use the same
 /// classification, so an edge of a returned face is not also reported as an
-/// invalid ring. A closed polar-cap ring with no leftover linework returns a
-/// polygon with empty cut-edge, dangle, and invalid-ring groups. Planar inputs
-/// retain their planar diagnostic classification.
+/// invalid ring.
 ///
 /// `GeometryArray.polygonize()` instead preserves one result group per input
 /// row, so use this function when different rows' edges should close together.
@@ -471,9 +469,7 @@ pub(crate) fn coverage_union_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> P
 ///     pooled linework.
 /// diagnostics : bool
 ///     Return a `PolygonizeResult` containing the pooled polygons and
-///     source-row `Groups` for cut edges, dangles, and invalid rings. The
-///     diagnostic result form requires ``diagnostics=True``; the polygon-only
-///     form omits the option.
+///     source-row `Groups` for cut edges, dangles, and invalid rings.
 ///
 /// Returns
 /// -------
@@ -945,10 +941,9 @@ pub(crate) fn coverage_simplify(
 /// ``overlap_rule``, and enclosed gaps narrower than ``gap_width`` merge into
 /// the neighbor with the longest shared border. Both sides of every
 /// interface come from the same noded linework, so the result is an exact
-/// coverage by construction.
-/// Geographic cleaning handles full-turn boundaries around a pole even when
-/// the inner cap row precedes its surrounding cap. Overlap assignment continues
-/// to follow ``overlap_rule``.
+/// coverage by construction. Source Z/M ordinates are retained for rows whose
+/// emitted nodes have one consistent source value; an unavailable or
+/// conflicting axis is dropped for that row.
 ///
 /// Parameters
 /// ----------
@@ -962,20 +957,15 @@ pub(crate) fn coverage_simplify(
 ///     ``snap_to_grid(grid_size=...)``, this operation accepts zero.
 ///
 /// gap_width : float, default 0.0
-///     Finite non-negative coordinate-space width of gaps to merge (0 keeps
-///     gaps). Geographic CRSs use native angular units without conversion to
-///     physical units; projected CRSs use native linear units, and CRS-free
-///     inputs use raw coordinate units.
+///     Finite non-negative width of gaps to merge, in the same coordinate-space
+///     units as ``grid_size`` (``0`` keeps gaps).
 /// overlap_rule : str, default 'longest_border'
 ///     Which row keeps a region covered more than once:
 ///     ``'longest_border'``, ``'max_area'``, ``'min_area'``, or
 ///     ``'min_index'``. Geographic inputs rank rows by ellipsoidal area in
-///     square metres and rank shared borders by ellipsoidal arclength in metres
+///     square meters and rank shared borders by ellipsoidal arclength in meters
 ///     along retained chart-straight edges. Projected and CRS-free inputs
 ///     retain coordinate-space rankings.
-///     Cleaning rebuilds faces from one exact partition. Source Z/M ordinates
-///     are retained for rows whose emitted nodes have one consistent source
-///     value; an unavailable or conflicting axis is dropped for that row.
 ///
 /// Returns
 /// -------

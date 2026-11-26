@@ -109,7 +109,7 @@ fn geometry_document_into_py(
 ///     and no ID. When omitted, this is false.
 ///
 /// crs : CRS-like, default 'OGC:CRS84'
-///     CRS to attach. `geojson` coordinates are WGS84 by specification, so
+///     CRS to attach. GeoJSON coordinates are WGS 84 by specification, so
 ///     the default declares OGC:CRS84 (lon/lat, matching GeoParquet);
 ///     pass ``None`` for a CRS-free geometry or ``crs=4326`` for EPSG:4326.
 ///     Only the WGS84 family (``EPSG:4326``, ``EPSG:4979``, ``OGC:CRS84``,
@@ -128,7 +128,7 @@ fn geometry_document_into_py(
 /// Raises
 /// ------
 /// ParseError
-///     If the `geojson` is malformed or an unsupported type, a coordinate
+///     If the GeoJSON is malformed or an unsupported type, a coordinate
 ///     sequence mixes axes (XY with XYZ), a coordinate integer is not exactly
 ///     representable as binary64, a ``bbox``, Feature ``properties`` or ``id``
 ///     is malformed, a Python mapping contains non-JSON data, or a legacy

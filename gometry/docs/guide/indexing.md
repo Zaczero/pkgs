@@ -220,29 +220,9 @@ index for one-shot queries.
 
 ## Measure candidate selectivity
 
-Compare the number of bounding-box candidates with the exact result for the
-same query and predicate:
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-q = gm.box(0.0, 0.0, 1.0, 1.0)
-geoms = gm.GeometryArray([
-    gm.box(0.2, 0.2, 0.8, 0.8),
-    gm.Polygon([(0.5, 2.0), (2.0, 2.0), (2.0, 0.5)]),
-    gm.box(0.9, 0.9, 1.6, 1.6),
-    gm.box(3.0, 3.0, 4.0, 4.0),
-])
-idx = gm.SpatialIndex(geoms)
-
-candidate_count = len(idx.candidates(q))
-refined_count = len(idx.query(q, predicate="intersects"))
-print(f"candidates: {candidate_count} → refined intersects: {refined_count}")
-
-```
-
-A large candidate count relative to the refined count means the envelopes are
-not selective; large sparse multipolygons are a common cause.
+Compare `len(idx.candidates(q))` with `len(idx.query(q, predicate=...))` to
+measure envelope selectivity; large sparse multipolygons are a common cause of
+high false-positive ratios.
 
 ## Joins: many-to-many done right
 
@@ -267,20 +247,10 @@ for li, ri in zip(left, right, strict=True):
 
 ```
 
-`join` refines to exact predicates. Use `distance=`/`unit=` for a
-`predicate="dwithin"` join. For a direct index query, compare
-`len(idx.candidates(q))` with `len(idx.query(q, predicate=...))` to measure the
-candidate superset and its exact refinement. Geographic `dwithin` refinement
-raises `CRSError` if the point-edge search exhausts its budget without proving
-the threshold result.
-
-!!! note "Many-to-many query cost"
-    The brute-force `for a in polys: for b in points: if gm.contains(a, b)` pattern is
-    O(N·M). `gm.join` builds and queries
-    an index in Rust, then refines candidates exactly. Its cost is driven by
-    bounding-box selectivity and candidate count; worst-case overlap can still
-    approach O(N·M). Vectorized predicates reject mismatched non-scalar lengths;
-    `join` returns the many-to-many result.
+Use `distance=`/`unit=` for `predicate="dwithin"` joins; geographic `dwithin`
+refinement raises `CRSError` if the point-edge search exhausts its budget
+without proving the threshold. Join cost depends on bounding-box selectivity;
+heavily overlapping envelopes can approach O(N·M).
 
 ## Insert and remove
 

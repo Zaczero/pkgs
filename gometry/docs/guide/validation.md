@@ -4,9 +4,6 @@ description: Validate and repair gometry geometries, enforce CRS and axes contra
 
 # Validation & repair
 
-Real-world geometry includes self-intersections, disconnected interiors,
-non-finite coordinates, missing CRS metadata, and excess coordinate precision.
-
 ## Construction validates structure, not topology
 
 Constructors reject *structurally* malformed input immediately. Non-finite
@@ -37,11 +34,10 @@ print("built:", bowtie.geometry_type, "| valid:", bowtie.validate().valid)
 
 ```
 
-Constructors and parsers can admit structurally valid but topologically invalid
-geometry. Foreign data can arrive through [`gm.from_wkt`][gometry.from_wkt],
-[`gm.from_wkb`][gometry.from_wkb], or [`gm.from_geojson`][gometry.from_geojson].
-Either way, you **detect** invalidity with
-[`validate()`][gometry.Geometry.validate] and **fix** it with [`repair()`][gometry.Geometry.repair].
+Parsers ([`gm.from_wkt`][gometry.from_wkt], [`gm.from_wkb`][gometry.from_wkb],
+[`gm.from_geojson`][gometry.from_geojson]) follow the same rule: detect
+topological invalidity with [`validate()`][gometry.Geometry.validate] and fix
+it with [`repair()`][gometry.Geometry.repair].
 
 Cosmetic noise that does *not* change the shape is, by contrast, **valid**: a
 repeated consecutive vertex does not itself invalidate a line with at least two
@@ -127,11 +123,8 @@ print("valid:", polygon.is_valid)
 
 ```
 
-!!! note "Validation reports and boundary errors"
-    `validate()` returns a report without raising. `require()` raises the
-    matching domain exception when its validity, CRS, or axes contract fails.
-    `is_simple` and `is_ring` answer narrower topological questions; neither is
-    a general structural check or a replacement for polygon validity.
+`is_simple` and `is_ring` answer narrower topological questions; neither
+replaces polygon validity.
 
 ## Fixing: `repair`
 
@@ -227,10 +220,7 @@ and rejects a conflicting frame with [`CRSMismatchError`][gometry.CRSMismatchErr
 When `crs` is omitted or `None`, an existing CRS is preserved. Coordinate
 epochs are preserved and revalidated against the resulting CRS.
 
-The `crs=` parameter uses the `CrsInput` contract documented by
-[`CRS`][gometry.CRS]. Accepted forms include an EPSG integer, an authority,
-WKT, or PROJ string, an `(authority, code)` pair, a PROJJSON or CF mapping,
-and an object exposing `to_wkt()`, such as `gometry.CRS` or `pyproj.CRS`.
+The `crs=` parameter accepts any [CRS input](crs.md#crs-inputs).
 Conflicting legacy CRS metadata in GeoJSON raises [`ParseError`][gometry.ParseError];
 native geometries and EWKT/EWKB embedded SRIDs raise
 [`CRSMismatchError`][gometry.CRSMismatchError].
@@ -364,10 +354,7 @@ print(result.geometry_type, "valid:", result.validate().valid)
 ```
 
 Parse failures ([`ParseError`][gometry.ParseError]) stay separate from geometric invalidity
-(`InvalidGeometryError` / repair). The detect → repair → assert flow keeps invalid
-geometry from ever reaching your [predicates](predicates.md),
-[overlays](constructive.md), or [measurements](crs.md), where it would otherwise
-produce unexpected answers. See [Security](../about/security.md) for parsing
+(`InvalidGeometryError` / repair). See [Security](../about/security.md) for parsing
 and resource limits.
 
 Crossing a geographic longitude seam (±180° for EPSG:4326) does not itself make

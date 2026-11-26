@@ -198,8 +198,8 @@ def to_geopandas(
 
     Parameters
     ----------
-    geometry_array : GeometryArray
-        Source geometries.
+    geometry_array : GeometryArray or Features
+        Source geometries or aligned features.
     drop_epoch : bool, default False
         Allow encoding an epoch-bearing array even though Shapely/geopandas
         WKB storage cannot represent coordinate epoch metadata. When false,
@@ -207,8 +207,9 @@ def to_geopandas(
 
     Returns
     -------
-    GeoSeries
-        Shapely geometries with CRS taken from the array metadata.
+    GeoSeries or GeoDataFrame
+        ``GeoSeries`` for a ``GeometryArray``, or ``GeoDataFrame`` for
+        ``Features``, with CRS taken from the array metadata.
 
     Raises
     ------
@@ -216,6 +217,8 @@ def to_geopandas(
         If geopandas is not installed.
     GeometryError
         If the array carries a coordinate epoch and ``drop_epoch`` is false.
+    ValueError
+        If the geometry or feature ID column name conflicts with another column.
     """
     try:
         import geopandas as gpd

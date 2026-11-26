@@ -217,11 +217,6 @@ print(panels(
 
 ```
 
-!!! note "Overlay guards your CRS"
-    Overlay and [`union_all`][gometry.union_all] reject inputs with
-    **conflicting** CRS metadata. Reproject both operands to a common CRS first —
-    see the [CRS, units & measurement](crs.md).
-
 ### Output coordinates
 
 For overlays, which pieces exist and how they touch are decided from the exact
@@ -355,7 +350,7 @@ and simple lineal components remain simple. A
 [`GeometryCollection`][gometry.GeometryCollection] is checked child by child;
 relationships between separate children can change.
 
-Tolerance defaults to metres for geographic data, native linear units for a
+Tolerance defaults to meters for geographic data, native linear units for a
 projected CRS, and raw coordinate units without a CRS. Use `unit='planar'` for
 native chart units, or `unit='meters'` to convert a projected CRS's linear units.
 Geographic simplification conservatively converts the tolerance using the
@@ -531,11 +526,6 @@ print(panels(
 ))
 
 ```
-
-!!! tip "`centroid` can land outside the shape"
-    For a C-shaped or ring polygon the center of mass may fall in a hole or
-    outside the geometry entirely. [`point_on_surface`][gometry.Geometry.point_on_surface]
-    returns a representative point guaranteed to lie in the interior.
 
 [`minimum_width`][gometry.Geometry.minimum_width] measures the narrowest strip
 enclosing the complete convex hull. It is not minimum clearance, and it is not

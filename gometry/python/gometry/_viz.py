@@ -107,7 +107,7 @@ def _attribute_table(
     from gometry._lib import _ArrowColumn
 
     if isinstance(attributes, Mapping) or callable(getattr(attributes, 'keys', None)):
-        # Shared keys()+seen copier (N4): keys()-only ducks + repeated-key reject.
+        # Accept keys()-only mappings and reject repeated keys.
         columns = mapping_as_dict(attributes)
         if geometry_name in columns:
             raise GeometryError(
@@ -277,7 +277,8 @@ def explore(
     ModuleNotFoundError
         If lonboard is not installed.
     TypeError
-        If ``values`` is not a ``Geometry`` or ``GeometryArray``.
+        If ``values`` is not a ``Geometry``, ``GeometryArray``, or ``Features``,
+        or if ``attributes`` is supplied with ``Features``.
     GeometryError
         If the input is empty, CRS-free, or lacks finite bounds.
     """

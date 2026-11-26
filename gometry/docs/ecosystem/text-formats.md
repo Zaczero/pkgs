@@ -69,7 +69,7 @@ print('from EWKB crs:', gm.from_wkb(ewkb).crs)
 
     Pass `crs="OGC:CRS84"` at decode to restore the alias when the embedded SRID
     is exactly 4326 (a genuine SRID/CRS conflict still raises). Epoch never rides
-    either WKB flavour.
+    either WKB flavor.
 
 ### The database boundary
 
@@ -140,17 +140,17 @@ print("EWKT:", pz.to_wkt(include_srid=True))
 print("parse:", gm.from_wkt("POINT ZM (1 2 3 4)").coordinate_axes)
 ```
 
-!!! note "WKT is for humans, not throughput"
-    Use WKT for debugging, logs, and copy-paste. For high-volume storage prefer
-    WKB/EWKB or GeoArrow — parsing decimal text is far slower than reading packed
-    binary.
-
 ## GeoJSON
 
 [GeoJSON](https://datatracker.ietf.org/doc/html/rfc7946) (RFC 7946) defines
 positions as `[lon, lat]` with an optional third altitude element. It has **no place
-for M or coordinate epoch metadata**. [`to_geojson`][gometry.Geometry.to_geojson]
-and `__geo_interface__` raise when those values cannot be represented.
+for M or coordinate epoch metadata**: [`to_geojson`][gometry.Geometry.to_geojson]
+and `__geo_interface__` raise on M, and epoch metadata must be explicitly dropped
+with `drop_epoch=True` (clear M with
+[`with_coordinates(m=None)`][gometry.Geometry.with_coordinates] or
+[`force_2d()`][gometry.Geometry.force_2d], and epoch with
+[`with_epoch(None)`][gometry.Geometry.with_epoch]). For lossless M/epoch
+interchange, use GeoArrow extension metadata.
 
 GeoJSON uses OGC:CRS84 longitude/latitude order and carries no source CRS label.
 A tagged geometry must already be in the WGS 84 geographic family; serialization
@@ -202,15 +202,6 @@ try:
 except gm.InvalidGeometryError as e:
     print("M ordinate raises on to_geojson:", type(e).__name__)
 ```
-
-!!! warning "GeoJSON cannot carry M or epoch"
-    `to_geojson` and `__geo_interface__` raise on M; epoch metadata must be
-    explicitly dropped with `drop_epoch=True`. Clear M with [`with_coordinates(m=None)`][gometry.Geometry.with_coordinates] or
-    [`force_2d()`][gometry.Geometry.force_2d], and
-    epoch with [`with_epoch(None)`][gometry.Geometry.with_epoch] only when that loss is intended. WKB/EWKB
-    preserves M but not epoch. For lossless M/epoch interchange, use gometry's
-    GeoArrow extension metadata with gometry or an extension-aware consumer;
-    standard GeoArrow metadata alone does not carry epoch.
 
 ## `__geo_interface__`
 
@@ -304,12 +295,6 @@ epoch, and M constraints as
 suitable for `json.dumps` **only when every property value is JSON-serializable**
 (strings, numbers, bools, `None`, and nested lists/dicts of those) — arbitrary
 Python objects in `properties` raise `TypeError` at dump time.
-
-`to_geojson` honors
-the WGS84 contract on the way out too: reproject with [`to_crs(4326)`][gometry.Geometry.to_crs] first if your
-geometry is in another frame.
-For CRS-free geometry, the same contract assumes that the stored coordinates
-already are WGS84 longitude/latitude.
 
 Pass one mapping to broadcast shared metadata across every row (each feature gets
 an independent outer dictionary), or pass an aligned iterable of mappings/`None`.

@@ -25,9 +25,7 @@ for supported runtimes and platforms.
 
 ## 1. A station
 
-Create a [`Point`][gometry.Point] for a station from its
-longitude and latitude, and tag it with a CRS so gometry knows the coordinates are
-degrees on the WGS 84 ellipsoid (EPSG:4326):
+Create a [`Point`][gometry.Point] in WGS 84 (EPSG:4326):
 
 ```python exec="on" source="block" result="text" session="catchment"
 import gometry as gm
@@ -43,8 +41,7 @@ print(station)
 
 ## 2. A proximity radius
 
-A buffer models straight-line proximity, not travel time or route distance. On a
-[geographic CRS](../guide/crs.md), [`buffer(500)`][gometry.Geometry.buffer] uses a local-projection radial
+On a [geographic CRS](../guide/crs.md), [`buffer(500)`][gometry.Geometry.buffer] uses a local-projection radial
 distance of 500 meters rather than 500 degrees; `unit='planar'` instead uses
 native angular units as Cartesian coordinates:
 
@@ -90,11 +87,10 @@ print(figure(
 
 ## 4. Which blocks are in reach?
 
-Build a spatial index over the blocks, then ask which ones [`intersects`][gometry.intersects]
-the service area. The index runs a bounding-box prefilter and then an exact
-geometry test; [`query`][gometry.SpatialIndex.query] returns row indices for intersecting geometries rather
-than candidate envelopes, while [`SpatialIndex.candidates`][gometry.SpatialIndex.candidates]
-returns prefilter row indices:
+Build a [`SpatialIndex`][gometry.SpatialIndex] over the blocks and query with
+`predicate='intersects'`. [`query`][gometry.SpatialIndex.query] runs a
+bounding-box prefilter followed by exact refinement (use
+[`candidates`][gometry.SpatialIndex.candidates] for prefilter row indices only):
 
 ```python exec="on" source="block" result="text" session="catchment"
 idx = gm.SpatialIndex(blocks)
