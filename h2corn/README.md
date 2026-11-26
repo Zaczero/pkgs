@@ -42,8 +42,8 @@
 ## Install
 
 h2corn supports CPython 3.11 and newer. See
-[Python compatibility and wheels](docs/compatibility.md) for supported standard
-and free-threaded builds.
+[Python compatibility and wheels](https://h2corn.monicz.dev/compatibility/) for
+supported standard and free-threaded builds.
 
 ```bash
 pip install h2corn

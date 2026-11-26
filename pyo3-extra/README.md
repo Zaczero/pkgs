@@ -48,9 +48,15 @@ These static caches follow PyO3's single-interpreter extension model.
 - `iter::optional_len` distinguishes absent length from exceptions raised by
   length providers. Acquire the iterator first; use the length to reserve
   storage without limiting consumption.
-- `protocol` admits and invokes Python's integer-index protocol without replacing
-  provider exceptions with application-specific errors.
-- `types` supplies sequence-pattern initialization and concise module registration.
+- `protocol` admits and invokes Python's integer-index protocol
+  (`has_non_bool_index`, `non_bool_index`) without replacing provider
+  exceptions with application-specific errors, and probes PEP 3118 buffer
+  support (`supports_buffer`) without acquiring a view.
+- `types` supplies exact-first downcasting (`cast_exact_first`), runtime GIL
+  inspection (`runtime_gil_enabled`), contextvars capture
+  (`copy_current_context`), sequence-pattern initialization
+  (`initialize_sequence`), and concise module registration (`add_classes!`,
+  `add_functions!`).
 
 Domain-specific validation, error messages and conversion policies belong to
 the consuming package.

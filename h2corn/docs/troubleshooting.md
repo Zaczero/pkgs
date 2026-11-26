@@ -38,8 +38,7 @@ If the app sees the proxy address, check all three settings:
 - [`--forwarded-allow-ips`](configuration.md#option-forwarded_allow_ips) must
   contain the proxy's source IP or Unix-socket peer.
 - [`--forwarded-fields`](configuration.md#option-forwarded_fields) selects
-  the fields. It defaults to `for,proto`; select `forwarded` separately for
-  the RFC 7239 dialect.
+  the fields; select `forwarded` separately for the RFC 7239 dialect.
 
 Compare the actual upstream headers and peer address with those settings.
 Do not use `*` unless every route to the listener is trusted. See

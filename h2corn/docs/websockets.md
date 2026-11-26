@@ -64,8 +64,8 @@ descriptions, defaults, and CLI flags live in the
 
 - [`websocket_max_message_size`](configuration.md#option-websocket_max_message_size) caps a reassembled message, not one
   frame: fragments are accounted as they arrive, and a compressed
-  message is measured after decompression. The default is 16 MiB; set it
-  to `0` to remove the cap entirely.
+  message is measured after decompression. Set it to `0` to remove the
+  cap entirely.
 - [`websocket_per_message_deflate`](configuration.md#option-websocket_per_message_deflate) controls whether the server accepts
   the [permessage-deflate](https://datatracker.ietf.org/doc/html/rfc7692)
   compression extension when a client offers it.

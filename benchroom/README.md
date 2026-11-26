@@ -156,11 +156,11 @@ between requests. Label the population the plot actually shows.
   goal. Its `confidence` property is the across-look coverage lower bound.
 - `benchroom.sampling.assess_ratios(ratios, block_ids=..., policy=...)` returns
   a `SamplingDecision`: ordinary median estimate, `OrderInterval` uncertainty,
-  confidence, current error allocation, direction (`above`, `below`, or
-  `unresolved`), stop reason, and `next_look`. `complete` means no further blocks
-  are requested. Ratios must be finite and positive; IDs must be distinct and
-  match the observation count. Invalid inputs or an unlisted look raise
-  `ValueError`.
+  confidence, current error allocation, `direction` (`Direction` `StrEnum`:
+  `above`, `below`, or `unresolved`), `reason` (`StopReason` `StrEnum`), and
+  `next_look`. `complete` means no further blocks are requested. Ratios must be
+  finite and positive; IDs must be distinct and match the observation count.
+  Invalid inputs or an unlisted look raise `ValueError`.
 - `benchroom.sampling.rates_are_stable(previous, current, tolerance=0.10)`
   checks relative agreement of finite positive calibration rates.
 - `benchroom.sampling.next_batch_size(iterations, elapsed_seconds,
@@ -170,6 +170,9 @@ between requests. Label the population the plot actually shows.
   optional_seconds=..., reserve_seconds=0)` admits optional work only after
   protecting required collection and finishing costs. Costs must be finite and
   nonnegative; negative remaining time returns false.
+- `benchroom.plot.curves(series, ...)` and `benchroom.plot.distribution(series,
+  ...)` draw scaling/percentile curves and empirical CDFs; `benchroom.plot.save`
+  writes figures and `benchroom.plot.theme` exposes the shared light/dark theme.
 
 Matplotlib loads only when drawing a figure; statistics and Markdown tables
 do not import the plotting stack.

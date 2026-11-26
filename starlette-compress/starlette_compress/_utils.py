@@ -59,8 +59,8 @@ def _accepts_encoding_quality(params: list[str]) -> bool:
 def parse_accept_encoding(accept_encoding: str) -> frozenset[str]:
     """Parse the accept encoding header and return a set of supported encodings.
 
-    >>> _parse_accept_encoding('br;q=1.0, gzip;q=0.8, *;q=0.1')
-    {'br', 'gzip', 'zstd'}
+    >>> sorted(parse_accept_encoding('br;q=1.0, gzip;q=0.8, *;q=0.1'))
+    ['br', 'gzip', 'zstd']
     """
     accepted: set[str] = set()
     rejected: set[str] = set()

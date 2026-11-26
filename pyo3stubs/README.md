@@ -90,8 +90,6 @@ Configure `surface`, `duality`, and `tokens` with the corresponding record
 classes. Their accepted values and defaults are listed under their field
 headings in the [configuration reference](REFERENCE.md).
 
-`validity` and `stubtest` use mypy.
-
 ## CLI
 
 ```bash
@@ -103,10 +101,11 @@ uv run pyo3stubs --help
 ```
 
 `check-all` runs gates concurrently and reports every outcome in registry order.
-A disabled, inactive, or `nothing to check` result is visible but does not change its exit
-status; a collector crash is reported as a violation, and the remaining gates
-still run. `reference` prints the configuration and gate reference to standard
-output.
+Among the default gates, `validity` and `stubtest` invoke `mypy`, and `pyright`
+invokes Pyright (Node.js). A disabled, inactive, or `nothing to check` result is
+visible but does not change its exit status; a collector crash is reported as a
+violation, and the remaining gates still run. `reference` prints the
+configuration and gate reference to standard output.
 
 <a id="operator-loop"></a>
 
