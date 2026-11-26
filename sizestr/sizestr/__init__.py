@@ -1,6 +1,6 @@
 from math import frexp, isfinite
 
-__version__ = '2.0.0'
+__version__ = '2.0.1'
 
 _UNITS = tuple(
     (1024**exponent, suffix)

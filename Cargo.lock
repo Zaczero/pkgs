@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "blurhash_rs"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "pyo3",
  "thiserror",
@@ -699,7 +699,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gometry"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ahash",
  "approx",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "h2corn"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anstream",
  "atoi_simd",
@@ -1067,7 +1067,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lrucache_rs"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "hashbrown",
  "parking_lot 0.13.0",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "osm_shortlink"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "pyo3",
  "thiserror",
@@ -1316,7 +1316,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "polyline_rs"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "pyo3",
  "pyo3-extra",
@@ -1948,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "totp_rs"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "hmac",
  "pyo3",
@@ -2256,7 +2256,7 @@ checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 
 [[package]]
 name = "zid"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "pyo3",
  "rstest",

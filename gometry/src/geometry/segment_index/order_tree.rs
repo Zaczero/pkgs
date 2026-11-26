@@ -70,6 +70,8 @@ struct OrderNode<T> {
     height: std::num::NonZeroU8,
 }
 
+const _: () = assert!(size_of::<Option<OrderNode<u32>>>() <= 64);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Option<OrderNode<u32>>>() == 64);
 
 /// An index-backed AVL sequence. Geometry is supplied by each search; no

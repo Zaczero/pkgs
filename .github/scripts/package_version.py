@@ -354,6 +354,17 @@ def command_check_api(args: argparse.Namespace) -> None:
             and change.obj.name == '__version__'
         ):
             continue
+        if (
+            isinstance(change, griffe.ParameterChangedDefaultBreakage)
+            and isinstance(change.old_value, griffe.Parameter)
+            and isinstance(change.new_value, griffe.Parameter)
+            and isinstance(change.old_value.default, griffe.ExprCall)
+            and change.old_value.default.function.name == 'cast'
+            and len(change.old_value.default.arguments) == 2
+            and str(change.old_value.default.arguments[1])
+            == str(change.new_value.default)
+        ):
+            continue
         if isinstance(change, griffe.AttributeChangedValueBreakage) and (
             isinstance(change.old_value, griffe.ExprCall)
             or isinstance(change.new_value, griffe.ExprCall)
