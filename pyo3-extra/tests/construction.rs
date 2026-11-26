@@ -216,6 +216,26 @@ fn failed_dictionary_construction_releases_previous_values() {
         assert!(error.value(py).is(&expected));
         py.import("gc")?.call_method0("collect")?;
         assert!(weak.call0()?.is_none());
+
+        let cond_payload = py.eval(c"type('Payload', (), {})()", None, None)?;
+        let cond_weak = py
+            .import("weakref")?
+            .getattr("ref")?
+            .call1((&cond_payload,))?;
+        let cond_failure = pyo3::exceptions::PyValueError::new_err("conditional sentinel");
+        let cond_expected = cond_failure.value(py).clone();
+        let cond_result = (move || -> PyResult<Bound<'_, pyo3::types::PyDict>> {
+            Ok(dict!(py, {
+                "first" => cond_payload,
+                if true => {
+                    "second" => FailingValue(cond_failure),
+                },
+            }))
+        })();
+        let cond_error = cond_result.expect_err("conditional expression fails");
+        assert!(cond_error.value(py).is(&cond_expected));
+        py.import("gc")?.call_method0("collect")?;
+        assert!(cond_weak.call0()?.is_none());
         Ok(())
     })
     .unwrap();

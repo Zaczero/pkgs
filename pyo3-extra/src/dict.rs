@@ -1,11 +1,131 @@
 //! Dictionary composition with reusable literal keys.
 
+use std::mem::MaybeUninit;
+
+use pyo3::types::{PyAny, PyDict};
+use pyo3::{Borrowed, Bound, PyResult, Python};
+
+enum EntryValue<'py> {
+    Borrowed(Borrowed<'py, 'py, PyAny>),
+    Owned(Bound<'py, PyAny>),
+}
+
+impl<'py> EntryValue<'py> {
+    #[inline]
+    fn as_borrowed(&self) -> Borrowed<'_, 'py, PyAny> {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value.as_borrowed(),
+        }
+    }
+}
+
+/// Stack-backed accumulator for conditional [`dict!`] expansions.
+///
+/// Collects live key/value entries on the stack up to the macro's compile-time
+/// upper bound `N`, then materializes the dictionary in one presized
+/// [`PyDict::from_borrowed_items`] call so conditional scopes and ASGI events
+/// avoid hash-table growth and rehashing.
+#[doc(hidden)]
+pub struct DictEntryBuf<'py, const N: usize> {
+    keys: [MaybeUninit<Borrowed<'py, 'py, PyAny>>; N],
+    values: [MaybeUninit<EntryValue<'py>>; N],
+    len: usize,
+}
+
+impl<'py, const N: usize> DictEntryBuf<'py, N> {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            keys: [const { MaybeUninit::uninit() }; N],
+            values: [const { MaybeUninit::uninit() }; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push_borrowed(
+        &mut self,
+        key: Borrowed<'py, 'py, PyAny>,
+        value: Borrowed<'py, 'py, PyAny>,
+    ) {
+        let index = self.len;
+        debug_assert!(
+            index < N,
+            "dict entry buffer capacity covers all macro arms"
+        );
+        if let (Some(key_slot), Some(value_slot)) =
+            (self.keys.get_mut(index), self.values.get_mut(index))
+        {
+            key_slot.write(key);
+            value_slot.write(EntryValue::Borrowed(value));
+            self.len = index.wrapping_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn push_owned(&mut self, key: Borrowed<'py, 'py, PyAny>, value: Bound<'py, PyAny>) {
+        let index = self.len;
+        debug_assert!(
+            index < N,
+            "dict entry buffer capacity covers all macro arms"
+        );
+        if let (Some(key_slot), Some(value_slot)) =
+            (self.keys.get_mut(index), self.values.get_mut(index))
+        {
+            key_slot.write(key);
+            value_slot.write(EntryValue::Owned(value));
+            self.len = index.wrapping_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn into_dict(self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let len = self.len;
+        // SAFETY: `keys[..len]` were initialized by `push_*`.
+        let keys = unsafe {
+            std::slice::from_raw_parts(self.keys.as_ptr().cast::<Borrowed<'_, 'py, PyAny>>(), len)
+        };
+        let mut borrowed_values = [const { MaybeUninit::<Borrowed<'_, 'py, PyAny>>::uninit() }; N];
+        for (dst, src) in borrowed_values.iter_mut().zip(self.values.iter()).take(len) {
+            // SAFETY: `src` is within `0..len` and therefore initialized.
+            dst.write(unsafe { src.assume_init_ref() }.as_borrowed());
+        }
+        // SAFETY: `borrowed_values[..len]` were initialized in the loop above.
+        let values = unsafe {
+            std::slice::from_raw_parts(
+                borrowed_values.as_ptr().cast::<Borrowed<'_, 'py, PyAny>>(),
+                len,
+            )
+        };
+        PyDict::from_borrowed_items(py, keys, values)
+    }
+}
+
+impl<const N: usize> Default for DictEntryBuf<'_, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Drop for DictEntryBuf<'_, N> {
+    fn drop(&mut self) {
+        for slot in self.values.iter_mut().take(self.len) {
+            // SAFETY: `values[..self.len]` were initialized by `push_*`.
+            unsafe {
+                slot.assume_init_drop();
+            }
+        }
+    }
+}
+
 /// Construct a dictionary with cached literal keys and optional fields.
 ///
 /// Dynamic expressions run once. False conditional branches do not evaluate
-/// their values. Errors propagate through the caller's `PyResult`. Unconditional
-/// fields use PyO3's borrowed bulk constructor; conditional fields are inserted
-/// incrementally so branch-local values need no longer-lived temporary storage.
+/// their values. Errors propagate through the caller's `PyResult`. Both
+/// unconditional and conditional forms construct the dictionary in one presized
+/// [`PyDict::from_borrowed_items`] call without intermediate table growth.
 #[macro_export]
 macro_rules! dict {
     ($py:expr, { $($items:tt)* }) => {{
@@ -13,7 +133,7 @@ macro_rules! dict {
         $crate::dict!(@bulk __py; [$($items)*]; []; []; []; $($items)*)
     }};
     // Accumulate syntax, not values: encountering a conditional selects the
-    // incremental path without evaluating any expression twice.
+    // stack-buffered bulk path without evaluating any expression twice.
     // Fresh hygienic bindings avoid numeric tuple indices or caller feature gates.
     (@bulk $py:ident; [$($original:tt)*]; [$($keys:literal,)*]; [$($values:expr,)*]; [$($bindings:ident,)*];) => {{
         // A match retains expression temporaries and borrowed conversion outputs
@@ -61,10 +181,30 @@ macro_rules! dict {
     };
     (@bulk $py:ident; [$($original:tt)*]; [$($keys:literal,)*]; [$($values:expr,)*]; [$($bindings:ident,)*];
         if $($rest:tt)*) => {{
-        let __dict = $crate::pyo3::types::PyDict::new($py);
-        $crate::dict!(@push __dict, $py; $($original)*);
-        __dict
+        const __DICT_CAP: usize = $crate::dict!(@count $($original)*);
+        let mut __buf = $crate::dict::DictEntryBuf::<__DICT_CAP>::new();
+        $crate::dict!(@push __buf, $py; $($original)*);
+        __buf.into_dict($py)?
     }};
+    (@count) => { 0_usize };
+    (@count $key:literal => true $(, $($rest:tt)*)?) => {
+        1_usize + $crate::dict!(@count $($($rest)*)?)
+    };
+    (@count $key:literal => false $(, $($rest:tt)*)?) => {
+        1_usize + $crate::dict!(@count $($($rest)*)?)
+    };
+    (@count $key:literal => $value:literal $(, $($rest:tt)*)?) => {
+        1_usize + $crate::dict!(@count $($($rest)*)?)
+    };
+    (@count $key:literal => $value:expr $(, $($rest:tt)*)?) => {
+        1_usize + $crate::dict!(@count $($($rest)*)?)
+    };
+    (@count if let $pattern:pat = $value:expr => { $($body:tt)* } $(, $($rest:tt)*)?) => {
+        $crate::dict!(@count $($body)*) + $crate::dict!(@count $($($rest)*)?)
+    };
+    (@count if $condition:expr => { $($body:tt)* } $(, $($rest:tt)*)?) => {
+        $crate::dict!(@count $($body)*) + $crate::dict!(@count $($($rest)*)?)
+    };
     (@literal $py:ident; $value:literal) => {{
         static CACHED: $crate::pyo3::sync::PyOnceLock<
             $crate::pyo3::Py<$crate::pyo3::types::PyAny>,
@@ -76,34 +216,47 @@ macro_rules! dict {
             .bind($py)
             .as_borrowed()
     }};
-    (@push $dict:ident, $py:ident;) => {};
-    (@push $dict:ident, $py:ident; $key:literal => true $(, $($rest:tt)*)?) => {{
-        $crate::pyo3::types::PyDictMethods::set_item(&$dict, $crate::pyo3::intern!($py, $key), true)?;
-        $crate::dict!(@push $dict, $py; $($($rest)*)?);
+    (@push $buf:ident, $py:ident;) => {};
+    (@push $buf:ident, $py:ident; $key:literal => true $(, $($rest:tt)*)?) => {{
+        $buf.push_borrowed(
+            $crate::pyo3::BoundObject::into_any($crate::pyo3::intern!($py, $key).as_borrowed()),
+            $crate::pyo3::BoundObject::into_any($crate::pyo3::types::PyBool::new($py, true)),
+        );
+        $crate::dict!(@push $buf, $py; $($($rest)*)?);
     }};
-    (@push $dict:ident, $py:ident; $key:literal => false $(, $($rest:tt)*)?) => {{
-        $crate::pyo3::types::PyDictMethods::set_item(&$dict, $crate::pyo3::intern!($py, $key), false)?;
-        $crate::dict!(@push $dict, $py; $($($rest)*)?);
+    (@push $buf:ident, $py:ident; $key:literal => false $(, $($rest:tt)*)?) => {{
+        $buf.push_borrowed(
+            $crate::pyo3::BoundObject::into_any($crate::pyo3::intern!($py, $key).as_borrowed()),
+            $crate::pyo3::BoundObject::into_any($crate::pyo3::types::PyBool::new($py, false)),
+        );
+        $crate::dict!(@push $buf, $py; $($($rest)*)?);
     }};
-    (@push $dict:ident, $py:ident; $key:literal => $value:literal $(, $($rest:tt)*)?) => {{
-        let value = $crate::dict!(@literal $py; $value);
-        $crate::pyo3::types::PyDictMethods::set_item(&$dict, $crate::pyo3::intern!($py, $key), value)?;
-        $crate::dict!(@push $dict, $py; $($($rest)*)?);
+    (@push $buf:ident, $py:ident; $key:literal => $value:literal $(, $($rest:tt)*)?) => {{
+        let __value = $crate::dict!(@literal $py; $value);
+        $buf.push_borrowed(
+            $crate::pyo3::BoundObject::into_any($crate::pyo3::intern!($py, $key).as_borrowed()),
+            __value,
+        );
+        $crate::dict!(@push $buf, $py; $($($rest)*)?);
     }};
-    (@push $dict:ident, $py:ident; $key:literal => $value:expr $(, $($rest:tt)*)?) => {{
-        $crate::pyo3::types::PyDictMethods::set_item(&$dict, $crate::pyo3::intern!($py, $key), $value)?;
-        $crate::dict!(@push $dict, $py; $($($rest)*)?);
+    (@push $buf:ident, $py:ident; $key:literal => $value:expr $(, $($rest:tt)*)?) => {{
+        let __value = $crate::pyo3::IntoPyObjectExt::into_bound_py_any($value, $py)?;
+        $buf.push_owned(
+            $crate::pyo3::BoundObject::into_any($crate::pyo3::intern!($py, $key).as_borrowed()),
+            __value,
+        );
+        $crate::dict!(@push $buf, $py; $($($rest)*)?);
     }};
-    (@push $dict:ident, $py:ident; if let $pattern:pat = $value:expr => { $($body:tt)* } $(, $($rest:tt)*)?) => {{
+    (@push $buf:ident, $py:ident; if let $pattern:pat = $value:expr => { $($body:tt)* } $(, $($rest:tt)*)?) => {{
         if let $pattern = $value {
-            $crate::dict!(@push $dict, $py; $($body)*);
+            $crate::dict!(@push $buf, $py; $($body)*);
         }
-        $crate::dict!(@push $dict, $py; $($($rest)*)?);
+        $crate::dict!(@push $buf, $py; $($($rest)*)?);
     }};
-    (@push $dict:ident, $py:ident; if $condition:expr => { $($body:tt)* } $(, $($rest:tt)*)?) => {{
+    (@push $buf:ident, $py:ident; if $condition:expr => { $($body:tt)* } $(, $($rest:tt)*)?) => {{
         if $condition {
-            $crate::dict!(@push $dict, $py; $($body)*);
+            $crate::dict!(@push $buf, $py; $($body)*);
         }
-        $crate::dict!(@push $dict, $py; $($($rest)*)?);
+        $crate::dict!(@push $buf, $py; $($($rest)*)?);
     }};
 }
