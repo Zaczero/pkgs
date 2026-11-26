@@ -87,7 +87,6 @@ strict = [
   "starlette_compress/_responder.py",
   "starlette_compress/_utils.py",
 ]
-typeCheckingMode = "standard"
 
 [tool.ruff]
 extend = "../ruff.toml"

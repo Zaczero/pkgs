@@ -5,12 +5,6 @@ preview = true
 extend-exclude = ["vendor", "h2corn/examples/grpc/gen"]
 force-exclude = true
 
-[per-file-target-version]
-".github/scripts/**" = "py311"
-"gometry/**" = "py311"
-"h2corn/**" = "py311"
-"pyo3stubs/**" = "py311"
-
 [lint]
 allowed-confusables = ["µ"]
 ignore = [

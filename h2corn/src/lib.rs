@@ -55,13 +55,8 @@ use pyo3::prelude::*;
 #[pyo3(name = "_lib")]
 fn init_lib_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(h2corn_pgo_collect)]
-    {
-        m.add_function(wrap_pyfunction!(pgo::begin, m)?)?;
-        m.add_function(wrap_pyfunction!(pgo::finish, m)?)?;
-    }
+    pyo3_extra::add_functions!(m; pgo::begin, pgo::finish);
     m.add_class::<pyapi::PreparedTls>()?;
-    m.add_function(wrap_pyfunction!(pyapi::prepare_tls, m)?)?;
-    m.add_function(wrap_pyfunction!(pyapi::emit_banner, m)?)?;
-    m.add_function(wrap_pyfunction!(pyapi::serve_fds, m)?)?;
+    pyo3_extra::add_functions!(m; pyapi::prepare_tls, pyapi::emit_banner, pyapi::serve_fds);
     Ok(())
 }

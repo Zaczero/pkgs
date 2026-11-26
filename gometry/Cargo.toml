@@ -20,7 +20,6 @@ include = [
 
 [lib]
 crate-type = ["cdylib"]
-name = "gometry"
 
 [dependencies]
 ahash = { version = "0.8.12", default-features = false, features = [
@@ -57,6 +56,7 @@ pyo3 = { workspace = true, default-features = false, features = [
   "macros",
   "multiple-pymethods"
 ] }
+pyo3-extra.workspace = true
 rstar = { version = "0.13.0", default-features = false }
 serde = { workspace = true, default-features = false, features = ["std", "derive"] }
 # `float_roundtrip`: correctly-rounded binary64 parse so GeoJSON text→f64→text

@@ -6,7 +6,6 @@ publish.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
-name = "lrucache_rs"
 
 [dependencies]
 hashbrown = { version = "0.17.1", default-features = false, features = [
@@ -15,7 +14,6 @@ hashbrown = { version = "0.17.1", default-features = false, features = [
 parking_lot.workspace = true
 pyo3 = { workspace = true, features = ["parking_lot"] }
 thiserror.workspace = true
-
 
 [lints]
 workspace = true

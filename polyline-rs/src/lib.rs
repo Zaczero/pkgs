@@ -95,9 +95,6 @@ fn decode_latlon<'py>(
 #[pymodule]
 #[pyo3(name = "_lib")]
 fn lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(encode_lonlat, m)?)?;
-    m.add_function(wrap_pyfunction!(encode_latlon, m)?)?;
-    m.add_function(wrap_pyfunction!(decode_lonlat, m)?)?;
-    m.add_function(wrap_pyfunction!(decode_latlon, m)?)?;
+    pyo3_extra::add_functions!(m; encode_lonlat, encode_latlon, decode_lonlat, decode_latlon);
     Ok(())
 }

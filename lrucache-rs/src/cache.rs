@@ -19,7 +19,14 @@ impl From<CacheError> for PyErr {
 }
 
 /// Native storage for the public LRU mapping.
-#[pyclass(frozen, subclass, mapping, module = "lrucache_rs._lib", name = "Cache")]
+#[pyclass(
+    frozen,
+    immutable_type,
+    subclass,
+    mapping,
+    module = "lrucache_rs._lib",
+    name = "Cache"
+)]
 pub(crate) struct LRUCache {
     inner: Mutex<Store>,
     references: Py<PyList>,

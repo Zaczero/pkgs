@@ -1,10 +1,9 @@
 [package]
 name = "gometry-libtiff-sys"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 links = "tiff"
-build = "build.rs"
-publish = false
+publish.workspace = true
 license-file = "LICENSE.md"
 description = "Statically linked libtiff for gometry's bundled PROJ"
 repository = "https://github.com/Zaczero/pkgs/tree/main/native/libtiff-sys"
@@ -16,8 +15,8 @@ submodules = true
 libz-sys = { version = "1.1.29", default-features = false, features = ["static", "stock-zlib"] }
 
 [build-dependencies]
-cmake = { path = "../../vendor/cmake-rs/cmake", version = "0.1.58" }
-cmake-flags = { path = "../cmake-flags" }
+cmake.workspace = true
+cmake-flags.workspace = true
 
 [lints]
 workspace = true

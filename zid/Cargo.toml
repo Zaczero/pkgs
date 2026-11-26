@@ -6,7 +6,6 @@ publish.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
-name = "zid"
 
 [dependencies]
 pyo3.workspace = true

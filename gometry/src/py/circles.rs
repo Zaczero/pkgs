@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use pyo3::IntoPyObjectExt as _;
 use pyo3::prelude::*;
+use pyo3_extra::types::initialize_sequence;
 
 use crate::broadcast::BulkElement;
 use crate::crs::frame::Frame;
@@ -15,7 +16,6 @@ use crate::py::numpy::{bool_array, float64_array};
 use crate::py::row::{
     RowContainer, RowGetItemContainer, RowIterState, array_getitem, slice_row_indices,
 };
-use crate::py::support::initialize_sequence_type;
 use crate::{PyGeometry, Typed};
 
 type CirclePickleArgs = (Py<pyo3::types::PyBytes>, Option<String>, Option<f64>);
@@ -765,8 +765,7 @@ impl PyCircleArrayIter {
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(unpickle_circle_v1, module)?)?;
-    module.add_function(wrap_pyfunction!(unpickle_circle_array_v1, module)?)?;
+    crate::add_functions!(module; unpickle_circle_v1, unpickle_circle_array_v1);
     crate::add_classes!(module; PyCircle, PyCircleArray, PyCircleArrayIter);
-    initialize_sequence_type::<PyCircleArray>(module)
+    initialize_sequence::<PyCircleArray>(module)
 }

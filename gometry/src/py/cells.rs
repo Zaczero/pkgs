@@ -5,10 +5,10 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
+use pyo3_extra::types::initialize_sequence;
 
 use crate::geometry::{Point, Shape};
 use crate::py::errors::{GeometryError, integer_parameter_error, parse_error};
-use crate::py::support::initialize_sequence_type;
 use crate::py::vectors::Groups;
 use crate::{
     H3_MAX_RESOLUTION, PyCoordinates, PyGeometry, PyGeometryArray, PyGeometryParts, Typed,
@@ -190,12 +190,12 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     tiles::register(m)?;
     crate::add_functions!(m; array::_unpickle_cell_array_v1);
     crate::add_classes!(m; PyCellArray, PyCellArrayIter);
-    initialize_sequence_type::<PyGeometryArray>(m)?;
-    initialize_sequence_type::<PyCellArray>(m)?;
-    initialize_sequence_type::<Groups>(m)?;
-    initialize_sequence_type::<PyGeometryParts>(m)?;
-    initialize_sequence_type::<PyCoordinates>(m)?;
-    initialize_sequence_type::<PyH3VertexArray>(m)?;
-    initialize_sequence_type::<PyH3EdgeArray>(m)?;
+    initialize_sequence::<PyGeometryArray>(m)?;
+    initialize_sequence::<PyCellArray>(m)?;
+    initialize_sequence::<Groups>(m)?;
+    initialize_sequence::<PyGeometryParts>(m)?;
+    initialize_sequence::<PyCoordinates>(m)?;
+    initialize_sequence::<PyH3VertexArray>(m)?;
+    initialize_sequence::<PyH3EdgeArray>(m)?;
     Ok(())
 }

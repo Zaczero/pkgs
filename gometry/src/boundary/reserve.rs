@@ -5,9 +5,11 @@
 //! checks. Provider exceptions propagate and native allocator exhaustion aborts.
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PySequence, PyString};
+pub(crate) use pyo3_extra::iter::{
+    has_iter_protocol, iter_or_none as py_iter_or_none, optional_len,
+};
 
 use crate::boundary::buffer_endian::{buffer_item_count, get_untyped_buffer};
 
@@ -42,45 +44,6 @@ pub(crate) fn py_iter_or_error<'py>(
     error: impl FnOnce() -> PyErr,
 ) -> PyResult<Bound<'py, PyIterator>> {
     py_iter_or_none(value)?.ok_or_else(error)
-}
-
-/// Whether the type supplies Python's iterator or legacy sequence protocol.
-///
-/// Instance attributes named ``__iter__`` and ``__getitem__`` do not
-/// participate in implicit special-method lookup.
-pub(crate) fn has_iter_protocol(value: &Bound<'_, PyAny>) -> bool {
-    type_has_slot(value, ffi::Py_tp_iter) || type_has_slot(value, ffi::Py_sq_item)
-}
-
-/// Acquire a Python iterator, returning `None` only when the value has neither
-/// the iterator nor legacy sequence protocol. Errors raised by a supplied
-/// protocol are returned unchanged.
-pub(crate) fn py_iter_or_none<'py>(
-    value: &Bound<'py, PyAny>,
-) -> PyResult<Option<Bound<'py, PyIterator>>> {
-    if has_iter_protocol(value) {
-        value.try_iter().map(Some)
-    } else {
-        Ok(None)
-    }
-}
-
-fn type_has_slot(value: &Bound<'_, PyAny>, slot: std::ffi::c_int) -> bool {
-    let ty = value.get_type_ptr();
-    // SAFETY: `ty` is the live borrowed type pointer of `value`, and `slot`
-    // is one of the public, supported slot identifiers used by the callers below.
-    unsafe { !ffi::PyType_GetSlot(ty, slot).is_null() }
-}
-
-/// Read Python's size only when the type supplies a length slot.
-///
-/// Missing length is normal for a one-shot iterator. Calling `len()` after
-/// classification preserves the provider's descriptor behavior and exception.
-pub(crate) fn optional_len(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
-    if !type_has_slot(value, ffi::Py_mp_length) && !type_has_slot(value, ffi::Py_sq_length) {
-        return Ok(None);
-    }
-    value.len().map(Some)
 }
 
 /// Reserve from Python's exact length contract without limiting iteration.

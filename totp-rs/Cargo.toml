@@ -6,7 +6,6 @@ publish.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
-name = "totp_rs"
 
 [dependencies]
 hmac = "0.13.0"
@@ -15,7 +14,6 @@ sha1 = "0.11.0"
 sha2.workspace = true
 subtle = "2.6.1"
 thiserror.workspace = true
-
 
 [lints]
 workspace = true

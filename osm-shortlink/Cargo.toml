@@ -6,12 +6,10 @@ publish.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
-name = "osm_shortlink"
 
 [dependencies]
 pyo3.workspace = true
 thiserror.workspace = true
-
 
 [lints]
 workspace = true

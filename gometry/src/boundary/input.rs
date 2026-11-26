@@ -5,7 +5,6 @@
 //! the crate root so every module reaches them through `use super::*`.
 use numpy::PyUntypedArray;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError};
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
 
@@ -43,7 +42,7 @@ pub(crate) fn py_u64_if_index(name: &str, value: &Bound<'_, PyAny>) -> PyResult<
     if !py_index_check(value) {
         return Ok(None);
     }
-    let integer = call_py_number_index(value)?;
+    let integer = pyo3_extra::protocol::index(value)?;
     integer.extract::<u64>().map(Some).map_err(|_| {
         GeometryError::new_err(format!("{name} must be a non-negative 64-bit integer"))
     })
@@ -98,15 +97,7 @@ pub(crate) fn strict_i128(value: &Bound<'_, PyAny>) -> PyResult<i128> {
         .map_err(|_| GeometryError::new_err("integer is too large"))
 }
 
-/// Whether Python's numeric index slot is present on the value's type.
-///
-/// This is deliberately a type-slot query rather than an attribute lookup:
-/// an instance-only ``__index__`` attribute is not part of Python's index
-/// protocol and must not be invoked or used for classification.
-pub(crate) fn py_index_check(value: &Bound<'_, PyAny>) -> bool {
-    // SAFETY: `value` is a live Python object while its `Bound` is held.
-    unsafe { ffi::PyIndex_Check(value.as_ptr()) != 0 }
-}
+pub(crate) use pyo3_extra::protocol::has_index as py_index_check;
 
 /// Admit Python's integer protocol (`__index__`) once, rejecting the special
 /// ``bool`` subtype before conversion. NumPy integer scalars therefore follow
@@ -117,19 +108,10 @@ pub(crate) fn py_index_object<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     reject_masked_array(value)?;
-    if value.cast_exact::<PyBool>().is_ok() {
+    if value.cast_exact::<PyBool>().is_ok() || !py_index_check(value) {
         return Err(PyTypeError::new_err(format!("{name} must be an integer")));
     }
-    if !py_index_check(value) {
-        return Err(PyTypeError::new_err(format!("{name} must be an integer")));
-    }
-    call_py_number_index(value)
-}
-
-fn call_py_number_index<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: `PyNumber_Index` borrows `value`, returns a new reference on
-    // success, and sets the active Python exception on failure.
-    unsafe { Bound::from_owned_ptr_or_err(value.py(), ffi::PyNumber_Index(value.as_ptr())) }
+    pyo3_extra::protocol::index(value)
 }
 
 /// Try the public float-like scalar protocol without treating provider

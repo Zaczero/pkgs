@@ -195,7 +195,6 @@ include = ["python/gometry"]
 extraPaths = ["python"]
 pythonPlatform = "All"
 pythonVersion = "3.11"
-typeCheckingMode = "standard"
 # `_lib` is a compiled extension; its `.pyi` stub is the source for type checking.
 reportMissingModuleSource = "none"
 reportUnnecessaryCast = "error"
@@ -262,6 +261,7 @@ cache-keys = [
   { file = "native/**/VERSION" },
   { file = "native/source_roots.txt" },
   { file = "../native/**/*" },
+  { file = "../pyo3-extra/**/*" },
   { file = "../vendor/**/*" },
   { file = "../patches/**/*" },
   { file = "python/gometry/**/*.py" },

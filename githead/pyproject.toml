@@ -27,7 +27,6 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Typing :: Typed",
 ]
-dependencies = []
 dynamic = ["version"]
 
 [project.urls]

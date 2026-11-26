@@ -99,3 +99,57 @@ broken_len = BrokenLength()
     })
     .expect("optional length preserves providers");
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn iter_admission_uses_type_slots_and_preserves_provider_errors() {
+    Python::initialize();
+    Python::attach(|py| -> PyResult<()> {
+        let locals = pyo3::types::PyDict::new(py);
+        py.run(
+            c"
+class InstanceOnly:
+    def __init__(self):
+        self.__iter__ = lambda: iter((1,))
+        self.__getitem__ = lambda idx: 1
+instance_only = InstanceOnly()
+
+class LegacySeq:
+    def __getitem__(self, idx):
+        if idx == 2:
+            raise IndexError
+        return idx + 10
+legacy = LegacySeq()
+
+iter_error = RuntimeError('iter sentinel')
+class BrokenIter:
+    def __iter__(self):
+        raise iter_error
+broken = BrokenIter()
+",
+            Some(&locals),
+            Some(&locals),
+        )?;
+
+        let instance_only = locals.get_item("instance_only")?.expect("instance_only");
+        assert!(!py_iter::has_iter_protocol(&instance_only));
+        assert!(py_iter::iter_or_none(&instance_only)?.is_none());
+
+        let legacy = locals.get_item("legacy")?.expect("legacy");
+        assert!(py_iter::has_iter_protocol(&legacy));
+        let items: Vec<i64> = py_iter::iter_or_none(&legacy)?
+            .expect("legacy sequence iterates")
+            .map(|item| item?.extract())
+            .collect::<PyResult<_>>()?;
+        assert_eq!(items, [10, 11]);
+
+        let broken = locals.get_item("broken")?.expect("broken");
+        let Err(error) = py_iter::iter_or_none(&broken) else {
+            panic!("iterator provider error must propagate");
+        };
+        let sentinel = locals.get_item("iter_error")?.expect("iter_error");
+        assert_eq!(error.value(py).as_ptr(), sentinel.as_ptr());
+        Ok(())
+    })
+    .expect("iter admission preserves providers");
+}
