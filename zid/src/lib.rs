@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #![feature(likely_unlikely)]
 #![feature(random)]
 

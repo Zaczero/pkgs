@@ -159,16 +159,14 @@ impl<T: SlotValue, Guard> TaskSlot<T, Guard> {
     pub(crate) const fn wait(self: Arc<Self>, shard: Shard) -> SlotFuture<T, Guard> {
         SlotFuture {
             slot: self,
-            shard,
-            completed: false,
+            shard: Some(shard),
         }
     }
 }
 
 pub(crate) struct SlotFuture<T: SlotValue, Guard = ()> {
     slot: Arc<TaskSlot<T, Guard>>,
-    shard: Shard,
-    completed: bool,
+    shard: Option<Shard>,
 }
 
 impl<T: SlotValue, Guard> Future for SlotFuture<T, Guard> {
@@ -209,7 +207,7 @@ impl<T: SlotValue, Guard> Future for SlotFuture<T, Guard> {
             }
         };
         if poll.is_ready() {
-            self.completed = true;
+            self.shard = None;
         }
         poll
     }
@@ -217,17 +215,17 @@ impl<T: SlotValue, Guard> Future for SlotFuture<T, Guard> {
 
 impl<T: SlotValue, Guard> Drop for SlotFuture<T, Guard> {
     fn drop(&mut self) {
-        if self.completed {
+        let Some(shard) = self.shard.take() else {
             return;
-        }
+        };
         match self.slot.abandon() {
             SlotAbandonment::Unresolved(Some(task)) => {
-                self.shard.push(super::PumpEvent::CancelTask { task });
+                shard.push(super::PumpEvent::CancelTask { task });
             },
             SlotAbandonment::Unresolved(None)
             | SlotAbandonment::Settled
             | SlotAbandonment::AlreadyAbandoned => {},
-            SlotAbandonment::Completed(value) => value.report_unaccepted(&self.shard),
+            SlotAbandonment::Completed(value) => value.report_unaccepted(&shard),
         }
     }
 }

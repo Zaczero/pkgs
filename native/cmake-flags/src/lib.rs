@@ -1,5 +1,7 @@
 //! Compiler flags shared by the workspace's CMake-built native dependencies.
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};

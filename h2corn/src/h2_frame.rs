@@ -1,3 +1,4 @@
+use core::num::niche_types::U32NotAllOnes;
 use std::fmt;
 use std::num::NonZeroU32;
 
@@ -18,9 +19,9 @@ pub(crate) const MAX_FRAME_SIZE_UPPER_BOUND: usize = 0x00FF_FFFF;
 pub(crate) const MAX_FLOW_CONTROL_WINDOW: u32 = (1 << 31) - 1;
 pub(crate) const CONNECTION_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub(crate) const STREAM_ID_MASK: u32 = 0x7FFF_FFFF;
-pub(crate) const FRAME_HEADER_LEN: usize = 9;
+pub(crate) const FRAME_HEADER_LEN: usize = size_of::<WireFrameHeader>();
 pub(crate) const GOAWAY_FIXED_PAYLOAD_LEN: usize = 8;
-pub(crate) const GOAWAY_FRAME_PREFIX_LEN: usize = FRAME_HEADER_LEN + GOAWAY_FIXED_PAYLOAD_LEN;
+pub(crate) const GOAWAY_FRAME_PREFIX_LEN: usize = size_of::<WireGoawayPrefix>();
 pub(crate) const SETTING_ENTRY_LEN: usize = size_of::<WireSetting>();
 /// One wire entry per field of [`Settings`]. `Settings::wire_entries` is typed by
 /// this *and* destructures `Settings`, so neither the bound nor a new field
@@ -57,7 +58,7 @@ impl From<H2CornError> for FrameReadError {
 /// or a narrowing of one, which is why the encoder below has no runtime check
 /// and no panic path at all.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct FramePayloadLen(u32);
+pub(crate) struct FramePayloadLen(U32NotAllOnes);
 
 impl FramePayloadLen {
     /// Build from a runtime length, rejecting anything the wire cannot carry.
@@ -65,7 +66,9 @@ impl FramePayloadLen {
         if len > MAX_FRAME_SIZE_UPPER_BOUND {
             return None;
         }
-        Some(Self(len as u32))
+        Some(Self(
+            U32NotAllOnes::new(len as u32).expect("24-bit frame length is below u32::MAX"),
+        ))
     }
 
     /// Build from a constant. An over-long constant fails the build.
@@ -74,25 +77,25 @@ impl FramePayloadLen {
             len <= MAX_FRAME_SIZE_UPPER_BOUND,
             "frame payload constant exceeds the HTTP/2 length field"
         );
-        Self(len as u32)
+        Self(U32NotAllOnes::new(len as u32).expect("24-bit frame length is below u32::MAX"))
     }
 
     /// Narrow to `other` when that is smaller. A valid length can only stay
     /// valid, so clamping chains need no further checks.
     pub(crate) const fn min_usize(self, other: usize) -> Self {
-        if other < self.0 as usize {
-            Self(other as u32)
+        if other < self.as_usize() {
+            Self(U32NotAllOnes::new(other as u32).expect("narrowed frame length is below u32::MAX"))
         } else {
             self
         }
     }
 
     pub(crate) const fn get(self) -> u32 {
-        self.0
+        self.0.as_inner()
     }
 
     pub(crate) const fn as_usize(self) -> usize {
-        self.0 as usize
+        self.0.as_inner() as usize
     }
 }
 
@@ -303,6 +306,42 @@ impl HandledFrameKind {
     }
 }
 
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct WireFrameHeader {
+    length: [u8; 3],
+    frame_type: u8,
+    flags: u8,
+    stream_id: U32,
+}
+
+impl WireFrameHeader {
+    pub(crate) const fn encode(header: FrameHeader, payload_len: FramePayloadLen) -> Self {
+        let [_, b0, b1, b2] = payload_len.get().to_be_bytes();
+        Self {
+            length: [b0, b1, b2],
+            frame_type: header.frame_type.bits(),
+            flags: header.flags.bits(),
+            stream_id: U32::new(match header.stream_id {
+                Some(id) => id.get(),
+                None => 0,
+            }),
+        }
+    }
+
+    pub(crate) const fn has_end_stream(self) -> bool {
+        self.flags & FrameFlags::END_STREAM.bits() != 0
+    }
+}
+
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+#[repr(C)]
+struct WireGoawayPrefix {
+    header: WireFrameHeader,
+    last_stream_id: U32,
+    error_code: U32,
+}
+
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 #[repr(C)]
 struct WireSetting {
@@ -400,7 +439,7 @@ impl Settings {
 /// once here, at the wire boundary, so nothing downstream re-clamps it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PeerSettings {
-    pub header_table_size: Option<usize>,
+    pub header_table_size: Option<u32>,
     pub initial_window_size: Option<u32>,
     pub max_frame_size: Option<FramePayloadLen>,
 }
@@ -425,7 +464,7 @@ impl TryFrom<Settings> for PeerSettings {
             .transpose()?;
 
         Ok(Self {
-            header_table_size: settings.header_table_size.map(|value| value as usize),
+            header_table_size: settings.header_table_size,
             initial_window_size: settings.initial_window_size,
             max_frame_size,
         })
@@ -526,16 +565,15 @@ where
         max_frame_size: usize,
     ) -> Result<Option<FrameRead>, FrameReadError> {
         self.discard_rejected_payload().await?;
-        let Some(header) = self.read_chunk::<FRAME_HEADER_LEN>().await? else {
+        let Some(header_bytes) = self.read_chunk::<FRAME_HEADER_LEN>().await? else {
             if self.buffer.is_empty() {
                 return Ok(None);
             }
             return Err(H2CornError::from(H2Error::FrameHeaderClosed).into());
         };
-        let payload_len = decode_u24([header[0], header[1], header[2]]);
-        let stream_id = StreamId::new(
-            u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & STREAM_ID_MASK,
-        );
+        let header: &WireFrameHeader = zerocopy::transmute_ref!(header_bytes);
+        let payload_len = decode_u24(header.length);
+        let stream_id = StreamId::new(header.stream_id.get() & STREAM_ID_MASK);
         if payload_len > max_frame_size {
             return Err(H2CornError::from(H2Error::frame_length_exceeds_peer_max(
                 payload_len,
@@ -544,8 +582,8 @@ where
             .into());
         }
 
-        let frame_type = FrameType::new(header[3]);
-        let flags = FrameFlags::new(header[4]);
+        let frame_type = FrameType::new(header.frame_type);
+        let flags = FrameFlags::new(header.flags);
         if let Err(violation) = validate_declared_payload_length(frame_type, flags, payload_len) {
             self.buffer.advance(FRAME_HEADER_LEN);
             self.discard_payload_len = payload_len;
@@ -675,20 +713,11 @@ const fn decode_u24(bytes: [u8; 3]) -> usize {
     ((b0 as usize) << 16) | ((b1 as usize) << 8) | (b2 as usize)
 }
 
-pub(crate) fn encode_frame_header(header: FrameHeader, payload_len: FramePayloadLen) -> [u8; 9] {
-    let len = payload_len.get().to_be_bytes();
-    let stream_id = header.stream_id.map_or(0, StreamId::get).to_be_bytes();
-    [
-        len[1],
-        len[2],
-        len[3],
-        header.frame_type.bits(),
-        header.flags.bits(),
-        stream_id[0],
-        stream_id[1],
-        stream_id[2],
-        stream_id[3],
-    ]
+pub(crate) const fn encode_frame_header(
+    header: FrameHeader,
+    payload_len: FramePayloadLen,
+) -> [u8; FRAME_HEADER_LEN] {
+    zerocopy::transmute!(WireFrameHeader::encode(header, payload_len))
 }
 
 /// Append a frame whose payload has a fixed size, so its length is validated
@@ -791,6 +820,28 @@ pub(crate) fn append_rst_stream(dst: &mut BytesMut, stream_id: StreamId, error_c
     );
 }
 
+pub(crate) const fn encode_goaway_frame(
+    last_stream_id: Option<StreamId>,
+    error_code: ErrorCode,
+) -> [u8; GOAWAY_FRAME_PREFIX_LEN] {
+    let prefix = WireGoawayPrefix {
+        header: WireFrameHeader::encode(
+            FrameHeader {
+                frame_type: FrameType::GOAWAY,
+                flags: FrameFlags::EMPTY,
+                stream_id: None,
+            },
+            const { FramePayloadLen::constant(GOAWAY_FIXED_PAYLOAD_LEN) },
+        ),
+        last_stream_id: U32::new(match last_stream_id {
+            Some(id) => id.get(),
+            None => 0,
+        }),
+        error_code: U32::new(error_code.0),
+    };
+    zerocopy::transmute!(prefix)
+}
+
 pub(crate) fn append_goaway(
     dst: &mut BytesMut,
     last_stream_id: Option<StreamId>,
@@ -810,16 +861,19 @@ pub(crate) fn append_goaway(
             .checked_add(debug.len())
             .expect("bounded GOAWAY frame extent fits usize"),
     );
-    dst.extend_from_slice(&encode_frame_header(
-        FrameHeader {
-            frame_type: FrameType::GOAWAY,
-            flags: FrameFlags::EMPTY,
-            stream_id: None,
-        },
-        payload_len,
-    ));
-    dst.extend_from_slice(&last_stream_id.map_or(0, StreamId::get).to_be_bytes());
-    dst.extend_from_slice(&error_code.to_be_bytes());
+    let prefix = WireGoawayPrefix {
+        header: WireFrameHeader::encode(
+            FrameHeader {
+                frame_type: FrameType::GOAWAY,
+                flags: FrameFlags::EMPTY,
+                stream_id: None,
+            },
+            payload_len,
+        ),
+        last_stream_id: U32::new(last_stream_id.map_or(0, StreamId::get)),
+        error_code: U32::new(error_code.0),
+    };
+    dst.extend_from_slice(prefix.as_bytes());
     dst.extend_from_slice(debug);
 }
 

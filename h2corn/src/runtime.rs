@@ -143,7 +143,11 @@ impl Default for ConnectionScopeCache {
 
 pub(crate) struct RuntimeLimits {
     concurrency: Option<Arc<Semaphore>>,
-    max_requests: Option<NonZeroU64>,
+    request_limit: Option<RequestLimit>,
+}
+
+struct RequestLimit {
+    max_requests: NonZeroU64,
     completed_tasks: AtomicU64,
     /// Taken exactly once, by whichever request completion crosses
     /// `max_requests`. `None` afterwards, which is also the "already retired"
@@ -172,21 +176,24 @@ impl RuntimeLimits {
             concurrency: config
                 .limit_concurrency
                 .map(|limit| Arc::new(Semaphore::new(limit.get()))),
-            max_requests: config.max_requests,
-            completed_tasks: AtomicU64::new(0),
-            retirement: Mutex::new(retire_trigger.map(|trigger| WorkerRetirement {
-                shard: Arc::downgrade(shard),
-                trigger,
-            })),
+            request_limit: config.max_requests.map(|max_requests| RequestLimit {
+                max_requests,
+                completed_tasks: AtomicU64::new(0),
+                retirement: Mutex::new(retire_trigger.map(|trigger| WorkerRetirement {
+                    shard: Arc::downgrade(shard),
+                    trigger,
+                })),
+            }),
         })
     }
 
     fn on_task_complete(&self) {
-        let Some(limit) = self.max_requests else {
+        let Some(limit) = &self.request_limit else {
             return;
         };
-        if self.completed_tasks.fetch_add(1, Ordering::Relaxed)
+        if limit.completed_tasks.fetch_add(1, Ordering::Relaxed)
             < limit
+                .max_requests
                 .get()
                 .checked_sub(1)
                 .expect("request limit is positive")
@@ -195,7 +202,7 @@ impl RuntimeLimits {
         }
         // Past the threshold every completion takes this lock once and finds
         // it empty; the retiring completion is the only one that does work.
-        let Some(retirement) = self.retirement.lock().take() else {
+        let Some(retirement) = limit.retirement.lock().take() else {
             return;
         };
         // This drop can land on any tokio thread, so the Python call goes
@@ -898,7 +905,7 @@ pub(crate) fn try_acquire_request_admission(app: &AppRuntime) -> Option<RequestA
     };
     Some(RequestAdmission {
         permit,
-        completion: RequestCompletion(limits.max_requests.map(|_| Arc::clone(limits))),
+        completion: RequestCompletion(limits.request_limit.as_ref().map(|_| Arc::clone(limits))),
         settlement: RequestSettlement::default(),
     })
 }
@@ -1144,9 +1151,11 @@ mod tests {
         let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
         let limits = Arc::new(RuntimeLimits {
             concurrency: Some(Arc::clone(&semaphore)),
-            max_requests: NonZeroU64::new(2),
-            completed_tasks: AtomicU64::new(0),
-            retirement: parking_lot::Mutex::new(None),
+            request_limit: Some(super::RequestLimit {
+                max_requests: NonZeroU64::new(2).unwrap(),
+                completed_tasks: AtomicU64::new(0),
+                retirement: parking_lot::Mutex::new(None),
+            }),
         });
         let admission = RequestAdmission {
             permit: Some(permit),
@@ -1156,7 +1165,15 @@ mod tests {
         assert_eq!(semaphore.available_permits(), 0);
         drop(admission);
         assert_eq!(semaphore.available_permits(), 1);
-        assert_eq!(limits.completed_tasks.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            limits
+                .request_limit
+                .as_ref()
+                .unwrap()
+                .completed_tasks
+                .load(Ordering::Relaxed),
+            1
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

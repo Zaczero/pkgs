@@ -276,17 +276,7 @@ pub(crate) fn own_serve_fds(
             Ok(fd)
         })
         .transpose()?;
-    let duplicate = |fd: i32| {
-        // SAFETY: fcntl accepts an arbitrary raw descriptor number and reports
-        // EBADF without constructing a typed borrow of the caller's descriptor.
-        let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if duplicated < 0 {
-            Err(OwnFdsError::Io(io::Error::last_os_error()))
-        } else {
-            // SAFETY: fcntl returned a fresh descriptor owned by this call.
-            Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
-        }
-    };
+    let duplicate = |fd: i32| dup_raw_fd_cloexec(fd).map_err(OwnFdsError::Io);
     let fds = validated
         .into_iter()
         .map(duplicate)
@@ -294,6 +284,25 @@ pub(crate) fn own_serve_fds(
         .into_boxed_slice();
     let quiesce_fd = quiesce_fd.map(duplicate).transpose()?;
     Ok((fds, quiesce_fd))
+}
+
+/// Duplicate an arbitrary integer file descriptor with `FD_CLOEXEC` atomically.
+///
+/// Every typed `rustix`/`std` entry point requires a `BorrowedFd` first, whose
+/// safety contract cannot be honoured for an unvalidated caller-chosen integer.
+/// Raw `fcntl(F_DUPFD_CLOEXEC)` accepts any integer, answers `EBADF` when it
+/// does not name an open file, and returns a fresh uniquely-owned descriptor.
+#[cfg(unix)]
+pub(crate) fn dup_raw_fd_cloexec(raw: i32) -> io::Result<OwnedFd> {
+    // SAFETY: `fcntl` accepts an arbitrary raw descriptor number and reports
+    // EBADF without constructing a typed borrow of the caller's descriptor.
+    let duplicated = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicated < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: `fcntl` returned a fresh descriptor uniquely owned by this call.
+        Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
+    }
 }
 
 #[cfg(windows)]
@@ -423,16 +432,6 @@ fn adopt_unix_listener(fd: ListenerFd) -> io::Result<UnixListener> {
     UnixListener::from_std(listener)
 }
 
-#[cfg(windows)]
-fn adopt_tcp_listener(fd: ListenerFd) -> io::Result<TcpListener> {
-    let listener = StdTcpListener::from(fd);
-    // See `adopt_unix_listener`: a backstop for a requirement that is ours to
-    // establish, not the caller's to have satisfied.
-    listener.set_nonblocking(true)?;
-    TcpListener::from_std(listener)
-}
-
-#[cfg(unix)]
 fn adopt_tcp_listener(fd: ListenerFd) -> io::Result<TcpListener> {
     let listener = StdTcpListener::from(fd);
     // See `adopt_unix_listener`: a backstop for a requirement that is ours to
@@ -978,9 +977,8 @@ async fn write_invalid_h2_preface_goaway<W>(writer: &mut W) -> Result<(), H2Corn
 where
     W: AsyncWrite + Unpin,
 {
-    let mut frame = bytes::BytesMut::with_capacity(h2_frame::GOAWAY_FRAME_PREFIX_LEN);
-    h2_frame::append_goaway(&mut frame, None, ErrorCode::PROTOCOL_ERROR, b"");
-    writer.write_all(frame.as_ref()).await?;
+    let frame = h2_frame::encode_goaway_frame(None, ErrorCode::PROTOCOL_ERROR);
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }

@@ -143,32 +143,32 @@ struct Doorbell {
 #[cfg(unix)]
 impl Doorbell {
     fn new() -> RustixResult<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            use rustix::event::{EventfdFlags, eventfd};
-            let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
-            Ok(Self { fd })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // Apple platforms have no `pipe2`, so rustix offers no
-            // `pipe_with` there: set CLOEXEC/NONBLOCK with explicit fcntls
-            // (startup-only, once per shard).
-            let (read, write) = rustix::pipe::pipe()?;
-            for fd in [&read, &write] {
-                rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
-                rustix::fs::fcntl_setfl(fd, rustix::fs::OFlags::NONBLOCK)?;
-            }
-            Ok(Self { read, write })
+        std::cfg_select! {
+            target_os = "linux" => {
+                use rustix::event::{EventfdFlags, eventfd};
+                let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+                Ok(Self { fd })
+            },
+            _ => {
+                // Apple platforms have no `pipe2`, so rustix offers no
+                // `pipe_with` there: set CLOEXEC/NONBLOCK with explicit fcntls
+                // (startup-only, once per shard).
+                let (read, write) = rustix::pipe::pipe()?;
+                for fd in [&read, &write] {
+                    rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
+                    rustix::fs::fcntl_setfl(fd, rustix::fs::OFlags::NONBLOCK)?;
+                }
+                Ok(Self { read, write })
+            },
         }
     }
 
     /// The fd the event loop watches with `add_reader`.
     fn reader_fd(&self) -> RawFd {
-        #[cfg(target_os = "linux")]
-        return self.fd.as_raw_fd();
-        #[cfg(not(target_os = "linux"))]
-        return self.read.as_raw_fd();
+        std::cfg_select! {
+            target_os = "linux" => self.fd.as_raw_fd(),
+            _ => self.read.as_raw_fd(),
+        }
     }
 
     /// Ring from any thread with a plain `write(2)`. A full counter/pipe
@@ -179,25 +179,29 @@ impl Doorbell {
     /// will not ring again, and an interrupted write that never delivered its
     /// byte would leave the queue with nothing to wake the pump.
     fn ring(&self) {
-        #[cfg(target_os = "linux")]
-        let _write_result = retry_on_intr(|| write(&self.fd, &1_u64.to_ne_bytes()));
-        #[cfg(not(target_os = "linux"))]
-        let _write_result = retry_on_intr(|| write(&self.write, &[1_u8]));
+        std::cfg_select! {
+            target_os = "linux" => {
+                let _write_result = retry_on_intr(|| write(&self.fd, &1_u64.to_ne_bytes()));
+            },
+            _ => {
+                let _write_result = retry_on_intr(|| write(&self.write, &[1_u8]));
+            },
+        }
     }
 
     /// Drain pending wakeups; called by the pump before processing. The
     /// `armed` flag coalesces rings, so one read clears everything on Linux
     /// (eventfd counter) and a short loop suffices on the pipe path.
     fn drain(&self) {
-        #[cfg(target_os = "linux")]
-        {
-            let mut buf = [0_u8; 8];
-            let _read_result = read(&self.fd, &mut buf);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let mut buf = [0_u8; 64];
-            while matches!(read(&self.read, &mut buf), Ok(n) if n == buf.len()) {}
+        std::cfg_select! {
+            target_os = "linux" => {
+                let mut buf = [0_u8; 8];
+                let _read_result = read(&self.fd, &mut buf);
+            },
+            _ => {
+                let mut buf = [0_u8; 64];
+                while matches!(read(&self.read, &mut buf), Ok(n) if n == buf.len()) {}
+            },
         }
     }
 }
@@ -551,16 +555,20 @@ impl ShardHandle {
     }
 
     fn ring(&self) {
-        #[cfg(unix)]
-        self.doorbell.ring();
-        // A closed loop raises from `call_soon_threadsafe`: same benign
-        // teardown case as a POSIX loop that stopped reading the fd.
-        #[cfg(windows)]
-        Python::attach(|py| {
-            if let Err(error) = self.schedule_pump(py, &self.call_soon_threadsafe) {
-                error.write_unraisable(py, Some(self.call_soon_threadsafe.bind(py)));
-            }
-        });
+        std::cfg_select! {
+            unix => {
+                self.doorbell.ring();
+            },
+            windows => {
+                // A closed loop raises from `call_soon_threadsafe`: same benign
+                // teardown case as a POSIX loop that stopped reading the fd.
+                Python::attach(|py| {
+                    if let Err(error) = self.schedule_pump(py, &self.call_soon_threadsafe) {
+                        error.write_unraisable(py, Some(self.call_soon_threadsafe.bind(py)));
+                    }
+                });
+            },
+        }
     }
 
     /// Drain pending doorbell wakeups; called by the pump before processing.
@@ -641,17 +649,19 @@ impl ShardHandle {
     /// Unregister the POSIX doorbell. Pump-only: event-loop reader ownership
     /// is loop-affine even on free-threaded Python.
     pub(crate) fn detach(&self, py: Python<'_>) {
-        #[cfg(unix)]
-        {
-            if let Err(error) = self.event_loop.bind(py).call_method1(
-                pyo3::intern!(py, "remove_reader"),
-                (self.doorbell.reader_fd(),),
-            ) {
-                error.write_unraisable(py, Some(self.event_loop.bind(py)));
-            }
+        std::cfg_select! {
+            unix => {
+                if let Err(error) = self.event_loop.bind(py).call_method1(
+                    pyo3::intern!(py, "remove_reader"),
+                    (self.doorbell.reader_fd(),),
+                ) {
+                    error.write_unraisable(py, Some(self.event_loop.bind(py)));
+                }
+            },
+            windows => {
+                let _ = py;
+            },
         }
-        #[cfg(windows)]
-        let _ = py;
     }
 
     pub(super) fn stop_loop(&self, py: Python<'_>) {
@@ -679,8 +689,7 @@ impl ShardHandle {
 /// A loop shard running on its own Python thread (free-threaded builds).
 pub(crate) struct ShardThread {
     log_format: crate::config::LogFormat,
-    shard: Option<Shard>,
-    join: Option<JoinHandle<()>>,
+    running: Option<(Shard, JoinHandle<()>)>,
 }
 
 // Safety: the spawned thread owns its captures and returns only (). Its join
@@ -689,7 +698,11 @@ unsafe impl pyo3::marker::Ungil for ShardThread where Shard: pyo3::marker::Ungil
 
 impl ShardThread {
     pub(crate) const fn shard(&self) -> &Shard {
-        self.shard.as_ref().expect("live shard thread has a handle")
+        &self
+            .running
+            .as_ref()
+            .expect("live shard thread has a handle")
+            .0
     }
 
     /// Stop the shard's loop and join its thread.
@@ -698,16 +711,15 @@ impl ShardThread {
     }
 
     fn shutdown_inner(&mut self) -> Result<(), String> {
-        if let Some(shard) = self.shard.take() {
-            shard.push(PumpEvent::StopLoop);
-            // The loop thread retains its own handle until after `loop.close()`.
-            // Drop this cross-thread owner before joining so Python caches and the
-            // doorbell are finally destroyed on their owning loop thread.
-            drop(shard);
-        }
-        self.join.take().map_or(Ok(()), |join| {
-            join.join().map_err(|panic| panic_message(panic.as_ref()))
-        })
+        let Some((shard, join)) = self.running.take() else {
+            return Ok(());
+        };
+        shard.push(PumpEvent::StopLoop);
+        // The loop thread retains its own handle until after `loop.close()`.
+        // Drop this cross-thread owner before joining so Python caches and the
+        // doorbell are finally destroyed on their owning loop thread.
+        drop(shard);
+        join.join().map_err(|panic| panic_message(panic.as_ref()))
     }
 }
 
@@ -797,8 +809,7 @@ pub(crate) fn spawn_shard_thread(
     match initialized {
         Ok(Ok(shard)) => Ok(ShardThread {
             log_format,
-            shard: Some(shard),
-            join: Some(join),
+            running: Some((shard, join)),
         }),
         Ok(Err(err)) | Err(err) => {
             if let Err(panic) = join.join() {
@@ -962,12 +973,10 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             pyo3::Python::initialize();
             pyo3::Python::attach(|py| {
-                let shard = super::ShardHandle::test_stub(py);
                 let join = std::thread::spawn(|| panic!("injected shard thread panic"));
                 let detail = super::ShardThread {
                     log_format: crate::config::LogFormat::Text,
-                    shard: Some(shard),
-                    join: Some(join),
+                    running: Some((super::ShardHandle::test_stub(py), join)),
                 }
                 .shutdown()
                 .expect_err("thread panic must be returned to the shutdown owner");

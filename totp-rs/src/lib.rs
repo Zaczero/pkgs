@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #![feature(ascii_char)]
 #![feature(likely_unlikely)]
 #![feature(const_index)]

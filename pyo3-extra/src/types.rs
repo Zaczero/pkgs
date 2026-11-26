@@ -1,6 +1,56 @@
-//! Native heap-type initialization and module registration.
+//! Native heap-type initialization, fast exact casts, and module registration.
 
-use pyo3::types::PyTypeMethods as _;
+use pyo3::prelude::*;
+use pyo3::{CastError, PyTypeCheck, PyTypeInfo};
+
+/// Downcast a Python object by trying an O(1) exact-type pointer check before
+/// falling back to subclass-aware `cast`.
+#[inline]
+pub fn cast_exact_first<'a, 'py, T>(
+    value: &'a Bound<'py, PyAny>,
+) -> Result<&'a Bound<'py, T>, CastError<'a, 'py>>
+where
+    T: PyTypeInfo + PyTypeCheck,
+{
+    value.cast_exact::<T>().or_else(|_| value.cast::<T>())
+}
+
+/// Whether the running interpreter currently enforces the GIL.
+///
+/// On GIL-enabled builds this is unconditionally `Ok(true)` with no Python
+/// call; on free-threaded (`Py_GIL_DISABLED`) builds it queries
+/// `sys._is_gil_enabled()`.
+#[cfg_attr(
+    not(Py_GIL_DISABLED),
+    expect(
+        clippy::missing_const_for_fn,
+        clippy::unnecessary_wraps,
+        reason = "free-threaded builds query sys._is_gil_enabled() fallibly at runtime"
+    )
+)]
+pub fn runtime_gil_enabled(py: Python<'_>) -> PyResult<bool> {
+    std::cfg_select! {
+        Py_GIL_DISABLED => py
+            .import("sys")?
+            .getattr(pyo3::intern!(py, "_is_gil_enabled"))?
+            .call0()?
+            .extract(),
+        _ => {
+            let _ = py;
+            Ok(true)
+        },
+    }
+}
+
+/// Snapshot the current Python `contextvars.Context` via CPython's C API.
+#[inline]
+pub fn copy_current_context(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    // SAFETY: `py` witnesses interpreter attachment; `PyContext_CopyCurrent`
+    // returns a new reference to the copied `Context` or null with an exception set.
+    let ptr = unsafe { pyo3::ffi::PyContext_CopyCurrent() };
+    // SAFETY: `ptr` is an owned reference on success and null on error.
+    unsafe { Bound::from_owned_ptr_or_err(py, ptr) }.map(Bound::unbind)
+}
 
 /// Register sequence-pattern support before freezing the native type.
 #[cfg_attr(
@@ -58,4 +108,68 @@ macro_rules! add_functions {
     ($m:ident; $($function:path),+ $(,)?) => {
         $($m.add_function($crate::pyo3::wrap_pyfunction!($function, $m)?)?;)+
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use pyo3::prelude::*;
+    use pyo3::types::{PyDict, PyInt, PyString};
+
+    use super::{cast_exact_first, copy_current_context, runtime_gil_enabled};
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn copy_current_context_returns_context_object() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = copy_current_context(py).unwrap();
+            assert_eq!(ctx.bind(py).get_type().name().unwrap(), "Context");
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn cast_exact_first_handles_exact_subclass_and_mismatch() {
+        Python::initialize();
+        Python::attach(|py| {
+            let exact = 42_i64.into_pyobject(py).unwrap().into_any();
+            assert_eq!(
+                cast_exact_first::<PyInt>(&exact)
+                    .unwrap()
+                    .extract::<i64>()
+                    .unwrap(),
+                42
+            );
+
+            let globals = PyDict::new(py);
+            let code = CString::new("class MyInt(int): pass\nval = MyInt(7)").unwrap();
+            py.run(&code, Some(&globals), None).unwrap();
+            let sub = globals.get_item("val").unwrap().unwrap();
+            assert_eq!(
+                cast_exact_first::<PyInt>(&sub)
+                    .unwrap()
+                    .extract::<i64>()
+                    .unwrap(),
+                7
+            );
+
+            let text = PyString::new(py, "nope").into_any();
+            cast_exact_first::<PyInt>(&text).unwrap_err();
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn runtime_gil_enabled_returns_bool() {
+        Python::initialize();
+        Python::attach(|py| {
+            let enabled = runtime_gil_enabled(py).unwrap();
+            #[cfg(not(Py_GIL_DISABLED))]
+            assert!(enabled);
+            #[cfg(Py_GIL_DISABLED)]
+            let _ = enabled;
+        });
+    }
 }

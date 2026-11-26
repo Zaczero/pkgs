@@ -32,7 +32,7 @@ def _address() -> str | None:
     if not address:
         return None
     if address.startswith('@'):
-        return '\0' + address[1:]
+        return '\0' + address.removeprefix('@')
     # Anything else must be an absolute filesystem path. A relative one would
     # resolve against a working directory this process may have changed, so it
     # names nothing dependable.

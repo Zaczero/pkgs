@@ -29,15 +29,16 @@ pub(super) fn parse_chunk_size(line: &[u8]) -> Result<usize, H2CornError> {
     if !has_digit {
         return Http1Error::InvalidChunkSize.err();
     }
-    remaining = skip_ows(remaining);
+    remaining = ascii::trim_ows_start(remaining);
     while !remaining.is_empty() {
         let Some(extension) = remaining.strip_prefix(b";") else {
             return Http1Error::InvalidChunkSize.err();
         };
-        remaining = token_suffix(skip_ows(extension)).ok_or(Http1Error::InvalidChunkSize)?;
-        remaining = skip_ows(remaining);
+        remaining =
+            token_suffix(ascii::trim_ows_start(extension)).ok_or(Http1Error::InvalidChunkSize)?;
+        remaining = ascii::trim_ows_start(remaining);
         if let Some(value) = remaining.strip_prefix(b"=") {
-            remaining = skip_ows(value);
+            remaining = ascii::trim_ows_start(value);
             if let Some(mut quoted) = remaining.strip_prefix(b"\"") {
                 loop {
                     let Some((&byte, rest)) = quoted.split_first() else {
@@ -67,17 +68,10 @@ pub(super) fn parse_chunk_size(line: &[u8]) -> Result<usize, H2CornError> {
             } else {
                 remaining = token_suffix(remaining).ok_or(Http1Error::InvalidChunkSize)?;
             }
-            remaining = skip_ows(remaining);
+            remaining = ascii::trim_ows_start(remaining);
         }
     }
     Ok(value)
-}
-
-const fn skip_ows(mut input: &[u8]) -> &[u8] {
-    while let [b' ' | b'\t', rest @ ..] = input {
-        input = rest;
-    }
-    input
 }
 
 /// Consume one nonempty HTTP token, retaining its already bounded suffix.

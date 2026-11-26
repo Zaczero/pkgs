@@ -3,6 +3,7 @@
 use bytes::{BufMut as _, Bytes, BytesMut};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
+use crate::ascii::trim_ows_start;
 use crate::error::WebSocketProtocolError;
 use crate::http::header::protocol_token_is_valid;
 
@@ -331,7 +332,7 @@ impl ExtensionParameterValue<'_> {
 /// valid offer from the same header value.
 pub(crate) fn offers_compatible_permessage_deflate(mut value: &[u8]) -> bool {
     'offers: while !value.is_empty() {
-        skip_bws(&mut value);
+        value = trim_ows_start(value);
         let Some(name) = read_token(&mut value) else {
             if !skip_malformed_offer(&mut value) {
                 return false;
@@ -340,10 +341,10 @@ pub(crate) fn offers_compatible_permessage_deflate(mut value: &[u8]) -> bool {
         };
         let target = name.eq_ignore_ascii_case(PERMESSAGE_DEFLATE);
         let mut compatible = target;
-        let mut seen = 0_u8;
+        let mut seen = SeenParams::empty();
 
         loop {
-            skip_bws(&mut value);
+            value = trim_ows_start(value);
             match value.first() {
                 Some(b';') => value = value.strip_prefix(b";").expect("semicolon prefix"),
                 Some(b',') | None => break,
@@ -354,17 +355,16 @@ pub(crate) fn offers_compatible_permessage_deflate(mut value: &[u8]) -> bool {
                     continue 'offers;
                 },
             }
-            skip_bws(&mut value);
+            value = trim_ows_start(value);
             let Some(parameter) = read_token(&mut value) else {
                 if !skip_malformed_offer(&mut value) {
                     return false;
                 }
                 continue 'offers;
             };
-            skip_bws(&mut value);
+            value = trim_ows_start(value);
             let parameter_value = if let Some(rest) = value.strip_prefix(b"=") {
-                value = rest;
-                skip_bws(&mut value);
+                value = trim_ows_start(rest);
                 let parsed_value = if value.first() == Some(&b'"') {
                     read_quoted_string(&mut value).map(ExtensionParameterValue::Quoted)
                 } else {
@@ -384,21 +384,30 @@ pub(crate) fn offers_compatible_permessage_deflate(mut value: &[u8]) -> bool {
             if !target {
                 continue;
             }
-            let (bit, valid) = if parameter.eq_ignore_ascii_case(b"client_no_context_takeover") {
-                (1, parameter_value.is_none())
+            let (flag, valid) = if parameter.eq_ignore_ascii_case(b"client_no_context_takeover") {
+                (
+                    SeenParams::CLIENT_NO_CONTEXT_TAKEOVER,
+                    parameter_value.is_none(),
+                )
             } else if parameter.eq_ignore_ascii_case(b"server_no_context_takeover") {
-                (2, parameter_value.is_none())
+                (
+                    SeenParams::SERVER_NO_CONTEXT_TAKEOVER,
+                    parameter_value.is_none(),
+                )
             } else if parameter.eq_ignore_ascii_case(b"client_max_window_bits") {
-                (4, parameter_value.is_none_or(valid_window_bits))
+                (
+                    SeenParams::CLIENT_MAX_WINDOW_BITS,
+                    parameter_value.is_none_or(valid_window_bits),
+                )
             } else if parameter.eq_ignore_ascii_case(b"server_max_window_bits") {
-                (8, false)
+                (SeenParams::SERVER_MAX_WINDOW_BITS, false)
             } else {
-                (16, false)
+                (SeenParams::UNKNOWN, false)
             };
-            if seen & bit != 0 || !valid {
+            if seen.contains(flag) || !valid {
                 compatible = false;
             }
-            seen |= bit;
+            seen.insert(flag);
         }
         if target && compatible {
             return true;
@@ -410,6 +419,17 @@ pub(crate) fn offers_compatible_permessage_deflate(mut value: &[u8]) -> bool {
         return false;
     }
     false
+}
+
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct SeenParams: u8 {
+        const CLIENT_NO_CONTEXT_TAKEOVER = 1 << 0;
+        const SERVER_NO_CONTEXT_TAKEOVER = 1 << 1;
+        const CLIENT_MAX_WINDOW_BITS = 1 << 2;
+        const SERVER_MAX_WINDOW_BITS = 1 << 3;
+        const UNKNOWN = 1 << 4;
+    }
 }
 
 fn valid_window_bits(value: ExtensionParameterValue<'_>) -> bool {
@@ -457,14 +477,6 @@ const fn skip_malformed_offer(value: &mut &[u8]) -> bool {
         }
     }
     false
-}
-
-fn skip_bws(value: &mut &[u8]) {
-    let end = value
-        .iter()
-        .position(|byte| !matches!(*byte, b' ' | b'\t'))
-        .unwrap_or(value.len());
-    *value = value.split_at(end).1;
 }
 
 fn read_token<'a>(value: &mut &'a [u8]) -> Option<&'a [u8]> {

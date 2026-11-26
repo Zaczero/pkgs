@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use anstream::{AutoStream, ColorChoice};
 use http::Method;
 use owo_colors::{OwoColorize as _, Style};
-use smallvec::SmallVec;
 
 use crate::config::{BindTarget, LogFormat, ServerConfig};
 use crate::http::digits;
@@ -168,8 +167,6 @@ pub(crate) enum AccessLogBuf {
     Spilled(Vec<u8>),
 }
 
-type ClientLabelBuf = SmallVec<[u8; MAX_IPV6_CLIENT.len()]>;
-
 impl AccessLogBuf {
     const fn new() -> Self {
         Self::Inline {
@@ -213,11 +210,12 @@ impl AccessLogBuf {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Inline { bytes, len } => {
+                let initialized = bytes
+                    .get(..usize::from(*len))
+                    .expect("inline access log length fits its fixed buffer");
                 // SAFETY: `len` is bounded by the inline capacity and append
                 // advances it only after initializing the preceding byte range.
-                unsafe {
-                    std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), usize::from(*len))
-                }
+                unsafe { initialized.assume_init_ref() }
             },
             Self::Spilled(bytes) => bytes,
         }
@@ -286,68 +284,60 @@ where
     }
 }
 
-struct ClientLabel(ClientLabelBuf);
-
-impl ClientLabel {
-    fn build(ctx: &RequestContext) -> Self {
-        // Formatting this costs a scope-view resolution and a `core::fmt` pass
-        // over `IpAddr::Display`, per request. The socket peer does not change
-        // for the life of the connection, so the label is built once -- but
-        // only when trusted proxy headers cannot name a different client per
-        // request, which is both the default and the benchmarked shape.
-        if ctx.connection.info.proxy_headers_trusted {
-            return Self(Self::format(ctx));
+fn format_client_label(ctx: &RequestContext) -> String {
+    let mut label = String::with_capacity(MAX_IPV6_CLIENT.len());
+    append_log_client(&mut label, ctx);
+    // Column alignment is a property of the human-readable line. JSON must
+    // carry the label verbatim: a forwarded host can legitimately end in a
+    // space, so padding here and trimming there would silently rewrite
+    // peer-supplied content.
+    if ctx.connection.config.log_format != LogFormat::Json && !label.starts_with('[') {
+        while label.len() < IPV4_CLIENT_WIDTH {
+            label.push(' ');
         }
-        let cached = ctx
-            .connection
-            .client_label(|| Box::from(Self::format_str(ctx)));
-        Self(ClientLabelBuf::from_slice(cached.as_bytes()))
     }
-
-    fn format(ctx: &RequestContext) -> ClientLabelBuf {
-        let mut label = ClientLabelBuf::new();
-        append_log_client(&mut label, ctx);
-        // Column alignment is a property of the human-readable line. JSON must
-        // carry the label verbatim: a forwarded host can legitimately end in a
-        // space, so padding here and trimming there would silently rewrite
-        // peer-supplied content.
-        if ctx.connection.config.log_format != LogFormat::Json && label.first() != Some(&b'[') {
-            label.resize(IPV4_CLIENT_WIDTH.max(label.len()), b' ');
-        }
-        label
-    }
-
-    fn format_str(ctx: &RequestContext) -> String {
-        let label = Self::format(ctx);
-        // SAFETY: `format` writes only valid UTF-8 plus ASCII padding.
-        unsafe { str::from_utf8_unchecked(label.as_slice()) }.to_owned()
-    }
-
-    fn as_str(&self) -> &str {
-        // SAFETY: `ClientLabel::build` only writes valid UTF-8 strings or
-        // ASCII punctuation and padding. `Escaped` also emits valid UTF-8.
-        unsafe { str::from_utf8_unchecked(self.0.as_slice()) }
-    }
+    label
 }
 
 struct ActiveAccessLog {
-    // Keep server settlement waiting until this request has emitted its last line.
-    _connection: Arc<ConnectionShared>,
+    // Keep server settlement waiting until this request has emitted its last line,
+    // and borrow the connection-cached client label without copying per request.
+    connection: Arc<ConnectionShared>,
     request: AccessLogRequest,
-    client_label: ClientLabel,
+    /// Per-request label only when trusted proxy headers can vary the client per request;
+    /// `None` borrows `connection.client_label` directly with zero copy.
+    per_request_client_label: Option<String>,
     started_at: Instant,
     format: LogFormat,
 }
 
 impl ActiveAccessLog {
     fn new(ctx: &RequestContext) -> Self {
+        let per_request_client_label = if ctx.connection.info.proxy_headers_trusted {
+            Some(format_client_label(ctx))
+        } else {
+            let _ = ctx
+                .connection
+                .client_label(|| Box::from(format_client_label(ctx)));
+            None
+        };
         Self {
-            _connection: Arc::clone(&ctx.connection),
+            connection: Arc::clone(&ctx.connection),
             request: AccessLogRequest::from_request(&ctx.request),
-            client_label: ClientLabel::build(ctx),
+            per_request_client_label,
             started_at: Instant::now(),
             format: ctx.connection.config.log_format,
         }
+    }
+
+    fn client_label(&self) -> &str {
+        self.per_request_client_label.as_deref().unwrap_or_else(|| {
+            self.connection.client_label(|| {
+                unreachable!(
+                    "non-proxy connection client label is initialized in ActiveAccessLog::new"
+                )
+            })
+        })
     }
 }
 
@@ -378,7 +368,7 @@ impl<F: Fn() -> u64> Drop for HttpAccessLogState<F> {
         if let (Some(state), Some(status)) = (&self.active, self.response.status) {
             emit_http_access_log(&HttpAccessLogEntry {
                 request: &state.request,
-                client_label: state.client_label.as_str(),
+                client_label: state.client_label(),
                 format: state.format,
                 status,
                 duration: state.started_at.elapsed(),
@@ -406,7 +396,7 @@ impl WebSocketAccessLogState {
         if let Some(state) = &self.0 {
             emit_http_access_log(&HttpAccessLogEntry {
                 request: &state.request,
-                client_label: state.client_label.as_str(),
+                client_label: state.client_label(),
                 format: state.format,
                 status,
                 duration: state.started_at.elapsed(),
@@ -426,7 +416,7 @@ impl WebSocketAccessLogState {
         if let Some(state) = &self.0 {
             emit_websocket_access_log(&WebSocketAccessLogEntry {
                 request: &state.request,
-                client_label: state.client_label.as_str(),
+                client_label: state.client_label(),
                 format: state.format,
                 close_code,
                 duration,
@@ -763,55 +753,58 @@ fn write_access_log_line(
     );
 }
 
-fn append_escaped_client_host(out: &mut ClientLabelBuf, host: &str) {
+fn append_escaped_client_host(out: &mut String, host: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
-    let mut rest = host.as_bytes();
-    while let Some((plain, [control, tail @ ..])) = rest
-        .iter()
-        .position(u8::is_ascii_control)
-        .and_then(|at| rest.split_at_checked(at))
-    {
-        out.extend_from_slice(plain);
-        out.extend_from_slice(&[
-            b'\\',
-            b'x',
+    let mut rest = host;
+    while let Some(offset) = rest.bytes().position(|byte| byte.is_ascii_control()) {
+        let (plain, tail) = rest.split_at(offset);
+        let mut chars = tail.chars();
+        let Some(control) = chars.next() else {
+            break;
+        };
+        let control = control as u8;
+        out.push_str(plain);
+        out.push_str("\\x");
+        out.push(
             *HEX.get(usize::from(control >> 4))
-                .expect("high nibble fits hex alphabet"),
+                .expect("high nibble fits hex alphabet") as char,
+        );
+        out.push(
             *HEX.get(usize::from(control & 15))
-                .expect("low nibble fits hex alphabet"),
-        ]);
-        rest = tail;
+                .expect("low nibble fits hex alphabet") as char,
+        );
+        rest = chars.as_str();
     }
-    out.extend_from_slice(rest);
+    out.push_str(rest);
 }
 
-fn append_client_label(out: &mut ClientLabelBuf, host: &str, port: u16) {
+fn append_client_label(out: &mut String, host: &str, port: u16) {
     let bracketed = host.as_bytes().contains(&b':') && !host.starts_with('[');
     if bracketed {
-        out.push(b'[');
+        out.push('[');
     }
     append_escaped_client_host(out, host);
     if bracketed {
-        out.push(b']');
+        out.push(']');
     }
     if port != 0 {
-        out.push(b':');
+        out.push(':');
         let mut port_buffer = NumBuffer::new();
-        out.extend_from_slice(port.format_into(&mut port_buffer).as_bytes());
+        out.push_str(port.format_into(&mut port_buffer));
     }
 }
 
-fn append_connection_client_label(out: &mut ClientLabelBuf, info: &ConnectionInfo) {
+fn append_connection_client_label(out: &mut String, info: &ConnectionInfo) {
     match info.client.as_ref() {
         Some(client) => {
             ScopeHost::Ip(&client.ip).with_text(|host| append_client_label(out, host, client.port));
         },
-        None => out.extend_from_slice(b"unix"),
+        None => out.push_str("unix"),
     }
 }
 
-fn append_log_client(out: &mut ClientLabelBuf, ctx: &RequestContext) {
+fn append_log_client(out: &mut String, ctx: &RequestContext) {
     let connection = &ctx.connection;
     let view = resolve_scope_view(&ctx.request, &connection.config, &connection.info);
     if let Some((host, port)) = view.client {
@@ -1024,7 +1017,7 @@ mod tests {
     use pyo3::Python;
 
     use super::{
-        AccessLogBuf, AccessLogRequest, ClientLabelBuf, Escaped, RequestSummaryDisplay,
+        AccessLogBuf, AccessLogRequest, ActiveAccessLog, Escaped, RequestSummaryDisplay,
         RequestSummaryKind, append_client_label, append_connection_client_label, write_bytes_to,
         write_duration_to, write_io_summary_to,
     };
@@ -1096,15 +1089,15 @@ mod tests {
     }
 
     fn format_client(host: &str, port: u16) -> String {
-        let mut client = ClientLabelBuf::new();
+        let mut client = String::new();
         append_client_label(&mut client, host, port);
-        String::from_utf8(client.into_vec()).expect("client labels are UTF-8")
+        client
     }
 
     fn format_connection_client(info: &ConnectionInfo) -> String {
-        let mut client = ClientLabelBuf::new();
+        let mut client = String::new();
         append_connection_client_label(&mut client, info);
-        String::from_utf8(client.into_vec()).expect("client labels are UTF-8")
+        client
     }
 
     fn append_duration_to(out: &mut String, duration: Duration) {
@@ -1197,10 +1190,12 @@ mod tests {
 
             let context = RequestContext::new(Arc::clone(&connection), request);
             drop(connection);
-            let label = super::ClientLabel::build(&context);
+            let log = ActiveAccessLog::new(&context);
             drop(context);
-            assert_eq!(label.as_str().trim_end(), "127.0.0.1:54321");
-            assert!(!label.as_str().trim_end().contains([' ', '"']));
+            let label = log.client_label().trim_end().to_owned();
+            drop(log);
+            assert_eq!(label, "127.0.0.1:54321");
+            assert!(!label.contains([' ', '"']));
         });
     }
 
@@ -1258,8 +1253,8 @@ mod tests {
                     header_meta,
                 };
                 let context = RequestContext::new(Arc::clone(&connection), request);
-                super::ClientLabel::build(&context)
-                    .as_str()
+                ActiveAccessLog::new(&context)
+                    .client_label()
                     .trim_end()
                     .to_owned()
             };

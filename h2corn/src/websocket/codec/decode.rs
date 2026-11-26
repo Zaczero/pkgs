@@ -8,8 +8,7 @@ use crate::http::types::BytesStr;
 use crate::websocket::codec::cursor::SegmentCursor;
 use crate::websocket::codec::frame::{decode_control_frame, parse_frame_header};
 use crate::websocket::codec::mask::{MaskKey, MaskPhase};
-use crate::websocket::codec::wire::opcode;
-use crate::websocket::codec::{DecodedFrame, wire};
+use crate::websocket::codec::{DataOpcode, DecodedFrame, FrameOpcode, wire};
 use crate::websocket::deflate::PerMessageDeflateMode;
 
 #[derive(Debug, Default)]
@@ -24,7 +23,7 @@ pub(crate) struct WebSocketCodec {
 struct CurrentFrame {
     fin: bool,
     compressed: bool,
-    opcode: u8,
+    opcode: FrameOpcode,
     mask: MaskKey,
     remaining: usize,
     mask_phase: MaskPhase,
@@ -35,12 +34,12 @@ struct CurrentFrame {
 enum FragmentState {
     #[default]
     Idle,
-    Message {
-        /// TEXT or BINARY — the opcode of the first frame of the fragmented
-        /// message, replayed when the final continuation completes it.
-        opcode: u8,
+    Plain {
+        opcode: DataOpcode,
         data: BytesMut,
-        compressed: bool,
+    },
+    Compressed {
+        opcode: DataOpcode,
     },
 }
 
@@ -140,12 +139,23 @@ impl WebSocketCodec {
         };
         self.segmented.skip(mask_end);
 
-        if header.opcode == opcode::TEXT || header.opcode == opcode::BINARY {
+        let data_opcode = match header.opcode {
+            FrameOpcode::Text => Some(DataOpcode::Text),
+            FrameOpcode::Binary => Some(DataOpcode::Binary),
+            FrameOpcode::Continuation
+            | FrameOpcode::Close
+            | FrameOpcode::Ping
+            | FrameOpcode::Pong => None,
+        };
+        if let Some(opcode) = data_opcode {
             if !header.fin {
-                self.fragmented = FragmentState::Message {
-                    opcode: header.opcode,
-                    data: BytesMut::new(),
-                    compressed: header.compressed,
+                self.fragmented = if header.compressed {
+                    FragmentState::Compressed { opcode }
+                } else {
+                    FragmentState::Plain {
+                        opcode,
+                        data: BytesMut::new(),
+                    }
                 };
             }
             if header.compressed {
@@ -170,7 +180,7 @@ impl WebSocketCodec {
         max_message_size: Option<usize>,
     ) -> Result<(), WebSocketProtocolError> {
         match header.opcode {
-            opcode::TEXT | opcode::BINARY => {
+            FrameOpcode::Text | FrameOpcode::Binary => {
                 if self.fragmented != FragmentState::Idle {
                     return Err(WebSocketProtocolError::DataBeforeFragmentCompletion);
                 }
@@ -178,32 +188,29 @@ impl WebSocketCodec {
                     Self::ensure_message_size(header.payload_len, max_message_size)?;
                 }
             },
-            opcode::CONTINUATION => {
+            FrameOpcode::Continuation => {
                 if header.compressed {
                     return Err(WebSocketProtocolError::CompressedContinuationFrame);
                 }
-                let FragmentState::Message {
-                    data, compressed, ..
-                } = &self.fragmented
-                else {
-                    return Err(WebSocketProtocolError::UnexpectedContinuationFrame);
-                };
-                if !compressed {
-                    Self::ensure_message_size(
-                        data.len()
-                            .checked_add(header.payload_len)
-                            .ok_or(WebSocketProtocolError::MessageTooLarge)?,
-                        max_message_size,
-                    )?;
+                match &self.fragmented {
+                    FragmentState::Idle => {
+                        return Err(WebSocketProtocolError::UnexpectedContinuationFrame);
+                    },
+                    FragmentState::Plain { data, .. } => {
+                        Self::ensure_message_size(
+                            data.len()
+                                .checked_add(header.payload_len)
+                                .ok_or(WebSocketProtocolError::MessageTooLarge)?,
+                            max_message_size,
+                        )?;
+                    },
+                    FragmentState::Compressed { .. } => {},
                 }
             },
-            opcode::CLOSE | opcode::PING | opcode::PONG => {
+            FrameOpcode::Close | FrameOpcode::Ping | FrameOpcode::Pong => {
                 if header.compressed {
                     return Err(WebSocketProtocolError::CompressedControlFrame);
                 }
-            },
-            _ => {
-                return Err(WebSocketProtocolError::UnsupportedOpcode);
             },
         }
         Ok(())
@@ -213,13 +220,7 @@ impl WebSocketCodec {
         frame.compressed
             || matches!(
                 (&self.fragmented, frame.opcode),
-                (
-                    FragmentState::Message {
-                        compressed: true,
-                        ..
-                    },
-                    opcode::CONTINUATION
-                )
+                (FragmentState::Compressed { .. }, FrameOpcode::Continuation)
             )
     }
 
@@ -230,69 +231,74 @@ impl WebSocketCodec {
         max_message_size: Option<usize>,
     ) -> Result<Option<DecodedFrame>, WebSocketProtocolError> {
         match frame.opcode {
-            opcode::CLOSE | opcode::PING | opcode::PONG => {
+            FrameOpcode::Close | FrameOpcode::Ping | FrameOpcode::Pong => {
                 decode_control_frame(frame.opcode, frame.payload.freeze()).map(Some)
             },
-            opcode::TEXT | opcode::BINARY if frame.fin => {
-                let payload = if frame.compressed {
-                    M::finish_decompress(inflater, max_message_size)?
-                } else {
-                    frame.payload.freeze()
+            FrameOpcode::Text | FrameOpcode::Binary => {
+                let data_opcode = match frame.opcode {
+                    FrameOpcode::Text => DataOpcode::Text,
+                    FrameOpcode::Binary => DataOpcode::Binary,
+                    FrameOpcode::Continuation
+                    | FrameOpcode::Close
+                    | FrameOpcode::Ping
+                    | FrameOpcode::Pong => unreachable!(),
                 };
-                Self::decode_message(frame.opcode, payload).map(Some)
-            },
-            opcode::TEXT | opcode::BINARY => {
-                let FragmentState::Message {
-                    data, compressed, ..
-                } = &mut self.fragmented
-                else {
-                    unreachable!("a non-final data frame starts fragment state")
-                };
-                debug_assert_eq!(*compressed, frame.compressed);
-                if !frame.compressed {
-                    data.unsplit(frame.payload);
+                if frame.fin {
+                    let payload = if frame.compressed {
+                        M::finish_decompress(inflater, max_message_size)?
+                    } else {
+                        frame.payload.freeze()
+                    };
+                    return Self::decode_message(data_opcode, payload).map(Some);
+                }
+                match &mut self.fragmented {
+                    FragmentState::Plain { data, .. } => {
+                        debug_assert!(!frame.compressed);
+                        data.unsplit(frame.payload);
+                    },
+                    FragmentState::Compressed { .. } => {
+                        debug_assert!(frame.compressed);
+                    },
+                    FragmentState::Idle => {
+                        unreachable!("a non-final data frame starts fragment state")
+                    },
                 }
                 Ok(None)
             },
-            opcode::CONTINUATION => {
-                let FragmentState::Message {
-                    opcode,
-                    data,
-                    compressed,
-                } = &mut self.fragmented
-                else {
-                    unreachable!("continuation state was validated before payload consumption")
-                };
-                if !*compressed {
+            FrameOpcode::Continuation => {
+                if let FragmentState::Plain { data, .. } = &mut self.fragmented {
                     data.unsplit(frame.payload);
                 }
                 if !frame.fin {
                     return Ok(None);
                 }
-                let opcode = *opcode;
-                let compressed = *compressed;
-                let data = mem::take(&mut self.fragmented);
-                let payload = if compressed {
-                    M::finish_decompress(inflater, max_message_size)?
-                } else {
-                    let FragmentState::Message { data, .. } = data else {
-                        unreachable!("fragment state is retained until its final continuation")
-                    };
-                    data.freeze()
-                };
-                Self::decode_message(opcode, payload).map(Some)
+                match mem::take(&mut self.fragmented) {
+                    FragmentState::Plain { opcode, data } => {
+                        Self::decode_message(opcode, data.freeze()).map(Some)
+                    },
+                    FragmentState::Compressed { opcode } => {
+                        let payload = M::finish_decompress(inflater, max_message_size)?;
+                        Self::decode_message(opcode, payload).map(Some)
+                    },
+                    FragmentState::Idle => {
+                        unreachable!("continuation state was validated before payload consumption")
+                    },
+                }
             },
-            _ => unreachable!("frame opcode was validated before payload consumption"),
         }
     }
 
-    fn decode_message(opcode: u8, payload: Bytes) -> Result<DecodedFrame, WebSocketProtocolError> {
-        if opcode == opcode::TEXT {
-            let text = BytesStr::try_from(payload)
-                .map_err(|err| WebSocketProtocolError::invalid_utf8(err.to_string()))?;
-            Ok(DecodedFrame::Text(text))
-        } else {
-            Ok(DecodedFrame::Binary(payload))
+    fn decode_message(
+        opcode: DataOpcode,
+        payload: Bytes,
+    ) -> Result<DecodedFrame, WebSocketProtocolError> {
+        match opcode {
+            DataOpcode::Text => {
+                let text = BytesStr::try_from(payload)
+                    .map_err(|err| WebSocketProtocolError::invalid_utf8(err.to_string()))?;
+                Ok(DecodedFrame::Text(text))
+            },
+            DataOpcode::Binary => Ok(DecodedFrame::Binary(payload)),
         }
     }
 
@@ -316,9 +322,17 @@ mod tests {
     use super::super::super::deflate::{
         PerMessageDeflateDisabled, PerMessageDeflateEnabled, PerMessageDeflateMode as _,
     };
-    use super::super::wire::opcode;
-    use super::super::{close_code, wire};
+    use super::super::{FrameOpcode, close_code, wire};
     use super::{DecodedFrame, FragmentState, WebSocketCodec};
+
+    mod opcode {
+        use super::FrameOpcode;
+
+        pub(super) const CONTINUATION: u8 = FrameOpcode::Continuation.bits();
+        pub(super) const TEXT: u8 = FrameOpcode::Text.bits();
+        pub(super) const BINARY: u8 = FrameOpcode::Binary.bits();
+        pub(super) const PING: u8 = FrameOpcode::Ping.bits();
+    }
 
     fn encode_masked_client_frame(opcode: u8, payload: &[u8], fin: bool) -> Vec<u8> {
         encode_masked_client_frame_with_flags(opcode, payload, fin, 0)
@@ -840,8 +854,10 @@ mod tests {
 
         assert_eq!(err.close_code(), close_code::MESSAGE_TOO_BIG);
         match &codec.fragmented {
-            FragmentState::Message { data, .. } => assert_eq!(data.len(), 4),
-            FragmentState::Idle => panic!("expected fragmented text state to remain unchanged"),
+            FragmentState::Plain { data, .. } => assert_eq!(data.len(), 4),
+            FragmentState::Idle | FragmentState::Compressed { .. } => {
+                panic!("expected uncompressed fragmented text state to remain unchanged")
+            },
         }
     }
 }

@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #![feature(ascii_char)]
 #![feature(next_index)]
 

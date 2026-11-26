@@ -426,12 +426,14 @@ where
         match outbound {
             AcceptedOutboundEvent::SendText(text) => {
                 self.tx_bytes = self.tx_bytes.saturating_add(text.len() as u64);
-                self.send_message_frame(0x1, text.into()).await?;
+                self.send_message_frame(crate::websocket::DataOpcode::Text, text.into())
+                    .await?;
                 Ok(ControlFlow::Continue(()))
             },
             AcceptedOutboundEvent::SendBytes(data) => {
                 self.tx_bytes = self.tx_bytes.saturating_add(data.len() as u64);
-                self.send_message_frame(0x2, data).await?;
+                self.send_message_frame(crate::websocket::DataOpcode::Binary, data)
+                    .await?;
                 Ok(ControlFlow::Continue(()))
             },
             AcceptedOutboundEvent::Close { code, reason } => {
@@ -454,7 +456,7 @@ where
     /// buffer. Compression produces new bytes and those are owned in turn.
     async fn send_message_frame(
         &mut self,
-        opcode: u8,
+        opcode: crate::websocket::DataOpcode,
         payload: PayloadBytes,
     ) -> Result<(), H2CornError> {
         let compressed: Option<Bytes> = M::compress(&mut self.deflater, payload.as_ref())
@@ -463,7 +465,7 @@ where
             compressed.map_or((payload, false), |compressed| (compressed.into(), true));
         send_segmented_frame(
             self.transport,
-            opcode,
+            opcode.frame_opcode(),
             payload,
             FrameFlushMode::Buffered,
             compressed,
@@ -472,7 +474,14 @@ where
     }
 
     async fn send_ping_and_arm_timeout(&mut self) -> Result<(), H2CornError> {
-        send_encoded_frame(self.transport, 0x9, &[], FrameFlushMode::Immediate, false).await?;
+        send_encoded_frame(
+            self.transport,
+            crate::websocket::FrameOpcode::Ping,
+            &[],
+            FrameFlushMode::Immediate,
+            false,
+        )
+        .await?;
         if let Some(ping) = &mut self.ping {
             ping.on_ping_sent(TokioInstant::now());
         }
@@ -608,7 +617,7 @@ where
             DecodedFrame::Ping(payload) => {
                 send_encoded_frame(
                     self.transport,
-                    0xA,
+                    crate::websocket::FrameOpcode::Pong,
                     payload.as_ref(),
                     FrameFlushMode::Immediate,
                     false,
@@ -706,7 +715,7 @@ fn parse_accepted_outbound_event(
 
 async fn send_encoded_frame<T>(
     transport: &mut T,
-    opcode: u8,
+    opcode: crate::websocket::FrameOpcode,
     payload: &[u8],
     flush: FrameFlushMode,
     compressed: bool,
@@ -726,7 +735,7 @@ where
 
 async fn send_segmented_frame<T>(
     transport: &mut T,
-    opcode: u8,
+    opcode: crate::websocket::FrameOpcode,
     payload: PayloadBytes,
     flush: FrameFlushMode,
     compressed: bool,

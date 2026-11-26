@@ -360,7 +360,7 @@ impl RustFuture {
         let py = self_.py();
         let context = match context {
             Some(context) => context,
-            None => copy_context(py)?,
+            None => pyo3_extra::types::copy_current_context(py)?,
         };
         {
             let mut state = self_.get().state.lock();
@@ -615,14 +615,6 @@ fn cancelled_error(py: Python<'_>, msg: Option<&Py<PyAny>>) -> PyErr {
         || CancelledError::new_err(()),
         |msg| CancelledError::new_err((msg.clone_ref(py),)),
     )
-}
-
-fn copy_context(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    // SAFETY: `py` witnesses Python attachment; `PyContext_CopyCurrent` returns
-    // a new reference to the copied Context or null with an exception set.
-    let ptr = unsafe { ffi::PyContext_CopyCurrent() };
-    // SAFETY: `ptr` is owned by the caller on success and null on error.
-    unsafe { Bound::from_owned_ptr_or_err(py, ptr) }.map(Bound::unbind)
 }
 
 /// Create a pending future plus its resolve handle.

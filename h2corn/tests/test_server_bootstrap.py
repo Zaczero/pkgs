@@ -1461,8 +1461,8 @@ def test_supervisor_reap_closes_each_owned_fd_once(
     )
     monkeypatch.setattr(_supervisor.os, 'close', record_close)
     try:
-        supervisor.handle_worker_event('worker-exit', sentinel)
-        supervisor.handle_worker_event('worker-exit', sentinel)
+        supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, sentinel)
+        supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, sentinel)
         assert closed.count(control_read) == 1
         assert closed.count(quiesce_write) == 1
     finally:
@@ -1983,7 +1983,7 @@ def test_signal_wakeup_pipe_yields_nonblocking_fd() -> None:
     from h2corn import _socket
 
     with _socket.signal_wakeup_pipe() as pipe:
-        assert isinstance(pipe, _socket._SignalWakeupPipe)
+        assert isinstance(pipe, _socket.SignalWakeupPipe)
         assert pipe.read_fd >= 0
         assert pipe.write_fd >= 0
         assert os.get_blocking(pipe.read_fd) is False
@@ -3549,7 +3549,7 @@ def test_child_discard_fds_lists_explicit_provenance_set() -> None:
     from h2corn import _supervisor
     from h2corn._lib import prepare_tls
     from h2corn._server import ProcessIdentity
-    from h2corn._socket import _SignalWakeupPipe
+    from h2corn._socket import SignalWakeupPipe
 
     async def _unused_app(*_args: object):
         return None
@@ -3574,7 +3574,7 @@ def test_child_discard_fds_lists_explicit_provenance_set() -> None:
             self._popen = _FakePopen()
 
     supervisor.workers[100] = _supervisor._Worker(cast('Any', _FakeWorker()), 10, 11)
-    supervisor.signal_wakeup = _SignalWakeupPipe(read_fd=20, write_fd=21)
+    supervisor.signal_wakeup = SignalWakeupPipe(read_fd=20, write_fd=21)
 
     discard = supervisor._child_discard_fds(control_read_fd=30, quiesce_write_fd=31)
     assert set(discard) == {100, 101, 10, 11, 30, 31, 20, 21, 42, 43}

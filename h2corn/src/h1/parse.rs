@@ -12,8 +12,9 @@ use http::{Method, Uri};
 use memchr::{memchr, memchr2, memmem};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufWriter};
 use tokio::sync::mpsc;
-use tokio::time::{Duration, timeout};
+use tokio::time::Duration;
 
+use crate::ascii::trim_ows;
 use crate::async_util::send_if_open;
 use crate::config::ServerConfig;
 use crate::error::{ErrorExt as _, ErrorKind, H2CornError, Http1Error};
@@ -196,11 +197,11 @@ impl ChunkDeliveryBatch {
 /// against the method that may use it: authority-form only for `CONNECT`,
 /// asterisk-form only for `OPTIONS`, and neither of the other two for
 /// `CONNECT`. Constructing one is the only way past that check.
-enum ParsedRequestTarget<'a> {
-    Origin(&'a [u8]),
+enum ParsedRequestTarget {
+    Origin(BytesStr),
     Absolute(Uri),
     Asterisk,
-    Authority(&'a [u8]),
+    Authority(BytesStr),
 }
 
 struct RequestLineParts<'a> {
@@ -387,31 +388,29 @@ struct ParsedHead {
 }
 
 struct HeadLineCursor<'a> {
-    remaining: &'a [u8],
-    finished: bool,
+    remaining: Option<&'a [u8]>,
 }
 
 impl<'a> HeadLineCursor<'a> {
     const fn new(head: &'a [u8]) -> Self {
         Self {
-            remaining: head,
-            finished: false,
+            remaining: Some(head),
         }
     }
 
     fn next_line(&mut self) -> HeadParseOutcome<Option<&'a [u8]>> {
-        if self.finished {
+        let Some(remaining) = self.remaining else {
             return HeadParseOutcome::Parsed(None);
-        }
-        let Some(delimiter_start) = memchr2(b'\r', b'\n', self.remaining) else {
-            self.finished = true;
-            return HeadParseOutcome::Parsed(Some(self.remaining));
         };
-        let (line, delimiter) = self.remaining.split_at(delimiter_start);
+        let Some(delimiter_start) = memchr2(b'\r', b'\n', remaining) else {
+            self.remaining = None;
+            return HeadParseOutcome::Parsed(Some(remaining));
+        };
+        let (line, delimiter) = remaining.split_at(delimiter_start);
         let [b'\r', b'\n', rest @ ..] = delimiter else {
             return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
         };
-        self.remaining = rest;
+        self.remaining = Some(rest);
         HeadParseOutcome::Parsed(Some(line))
     }
 }
@@ -586,19 +585,12 @@ fn parsed_request_from_head(
         // The authority is the whole target: `CONNECT` asks for a tunnel to it,
         // which the shared planner answers with 501 for both protocols.
         ParsedRequestTarget::Authority(authority) => {
-            // SAFETY: `request_authority_is_valid` restricts authorities to ASCII.
-            let authority =
-                unsafe { BytesStr::from_validated_ascii(headers.head().slice_ref(authority)) };
             let Ok(authority) = ConnectAuthority::try_from(authority) else {
                 return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
             };
             DomainRequestTarget::connect(authority)
         },
-        ParsedRequestTarget::Origin(path) => DomainRequestTarget::normal(
-            scheme,
-            // SAFETY: `request_path_is_valid` restricts origin-form paths to ASCII.
-            unsafe { BytesStr::from_validated_ascii(headers.head().slice_ref(path)) },
-        ),
+        ParsedRequestTarget::Origin(path) => DomainRequestTarget::normal(scheme, path),
         ParsedRequestTarget::Absolute(uri) => DomainRequestTarget::normal(
             scheme,
             uri.path_and_query()
@@ -1053,19 +1045,6 @@ fn validate_trailer_line(line: &[u8], limits: FieldLimits) -> Result<(), H2CornE
     Ok(())
 }
 
-/// RFC 9112 OWS is exactly SP / HTAB. `trim_ascii` also removes illegal
-/// controls, which would turn malformed wire bytes into valid field values.
-const fn trim_ows(value: &[u8]) -> &[u8] {
-    let mut remaining = value;
-    while let [b' ' | b'\t', rest @ ..] = remaining {
-        remaining = rest;
-    }
-    while let [rest @ .., b' ' | b'\t'] = remaining {
-        remaining = rest;
-    }
-    remaining
-}
-
 async fn drain_chunked_trailers<R>(
     reader: &mut R,
     buffer: &mut BytesMut,
@@ -1140,12 +1119,12 @@ fn parse_request_line(line: &[u8]) -> Result<(Method, &[u8], &[u8]), H2CornError
     Ok((method, target, version))
 }
 
-fn parse_request_target<'a>(
+fn parse_request_target(
     method: &Method,
-    target: &'a [u8],
+    target: &[u8],
     headers: &H1RequestHeaders,
     host_header_index: HeaderIndex,
-) -> Result<ParsedRequestTarget<'a>, H2CornError> {
+) -> Result<ParsedRequestTarget, H2CornError> {
     // `CONNECT` names a tunnel endpoint, never a resource: the other three
     // forms carry no authority to tunnel to, and admitting one would hand the
     // application an ordinary request for `/` instead (RFC 9112 §3.4).
@@ -1153,20 +1132,24 @@ fn parse_request_target<'a>(
         // Authority-form is the host and port of the tunnel destination and
         // nothing else (RFC 9112 §3.2.3), which also makes the authority the
         // whole target — so it borrows the head rather than being rebuilt.
-        if !request_authority_is_valid(target) {
+        let Some(authority) = BytesStr::from_valid_authority(headers.head().slice_ref(target))
+        else {
             return Http1Error::InvalidRequestTargetForm.err();
-        }
-        return Ok(ParsedRequestTarget::Authority(target));
+        };
+        return Ok(ParsedRequestTarget::Authority(authority));
     }
     match target {
         // Asterisk-form addresses the server itself, which only `OPTIONS` may
         // ask about (RFC 9112 §3.2.4).
         b"*" if method == Method::OPTIONS => return Ok(ParsedRequestTarget::Asterisk),
         b"*" => return Http1Error::InvalidRequestTargetForm.err(),
-        [b'/', ..] if request_path_is_valid(method, target) => {
-            return Ok(ParsedRequestTarget::Origin(target));
+        [b'/', ..] => {
+            let Some(path) = BytesStr::from_valid_path(method, headers.head().slice_ref(target))
+            else {
+                return Http1Error::InvalidRequestTargetForm.err();
+            };
+            return Ok(ParsedRequestTarget::Origin(path));
         },
-        [b'/', ..] => return Http1Error::InvalidRequestTargetForm.err(),
         _ => {},
     }
     if !raw_absolute_form_target_is_valid(method, target) {
@@ -1252,22 +1235,15 @@ where
     let read = if let Some(max_bytes) = max_bytes {
         debug_assert!(max_bytes != 0);
         buffer.reserve(max_bytes.min(CHUNK_BUFFER_SIZE));
-        if let Some(timeout_duration) = timeout_duration {
-            let mut limited = reader.take(max_bytes as u64);
-            timeout(timeout_duration, limited.read_buf(buffer))
-                .await
-                .map_err(|_| timeout_error.into_error())??
-        } else {
-            reader.take(max_bytes as u64).read_buf(buffer).await?
-        }
-    } else if let Some(timeout_duration) = timeout_duration {
-        buffer.reserve(CHUNK_BUFFER_SIZE);
-        timeout(timeout_duration, reader.read_buf(buffer))
+        let mut limited = reader.take(max_bytes as u64);
+        crate::async_util::with_optional_timeout(timeout_duration, limited.read_buf(buffer))
             .await
             .map_err(|_| timeout_error.into_error())??
     } else {
         buffer.reserve(CHUNK_BUFFER_SIZE);
-        reader.read_buf(buffer).await?
+        crate::async_util::with_optional_timeout(timeout_duration, reader.read_buf(buffer))
+            .await
+            .map_err(|_| timeout_error.into_error())??
     };
     Ok(read != 0)
 }

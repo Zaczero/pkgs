@@ -8,12 +8,13 @@ use std::task::{Context, Poll, ready};
 use bytes::BytesMut;
 use smallvec::SmallVec;
 use tokio::io::{AsyncWrite, BufWriter};
+use zerocopy::IntoBytes as _;
 
 use crate::h2::writer::WindowTarget;
 use crate::h2::writer::stream_state::{BodyItem, PendingBody};
 use crate::h2_frame::{
     self, FRAME_HEADER_LEN, FrameFlags, FrameHeader, FramePayloadLen, FrameType, StreamId,
-    WindowIncrement,
+    WindowIncrement, WireFrameHeader,
 };
 use crate::sendfile::WriteTarget;
 
@@ -27,7 +28,7 @@ pub(super) struct WriteProgress {
 }
 
 pub(super) struct DataFrame {
-    header: [u8; FRAME_HEADER_LEN],
+    header: WireFrameHeader,
     source: usize,
     offset: usize,
     len: FramePayloadLen,
@@ -40,7 +41,7 @@ impl DataFrame {
             .expect("HTTP/2 frame extent fits usize")
     }
 
-    pub(super) fn new(
+    pub(super) const fn new(
         stream_id: StreamId,
         source: usize,
         offset: usize,
@@ -48,7 +49,7 @@ impl DataFrame {
         end: bool,
     ) -> Self {
         Self {
-            header: h2_frame::encode_frame_header(
+            header: WireFrameHeader::encode(
                 FrameHeader {
                     frame_type: FrameType::DATA,
                     flags: if end {
@@ -201,7 +202,7 @@ impl DataCursor {
             self.end_stream = self
                 .frames
                 .last()
-                .is_some_and(|frame| frame.header[4] & 1 != 0);
+                .is_some_and(|frame| frame.header.has_end_stream());
         }
         false
     }
@@ -260,7 +261,7 @@ impl DataCursor {
             while source_index < frame.source {
                 (source_index, source) = sources.next().expect("frame source is retained");
             }
-            slices.push(IoSlice::new(&frame.header));
+            slices.push(IoSlice::new(frame.header.as_bytes()));
             match source {
                 BodyItem::Chunk(chunk) => {
                     let (first, second) =
@@ -300,6 +301,7 @@ impl DataCursor {
                     cx,
                     frame
                         .header
+                        .as_bytes()
                         .get(self.written..)
                         .expect("header cursor is bounded")
                 )

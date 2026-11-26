@@ -1,4 +1,4 @@
-use std::cell::UnsafeCell;
+use std::cell::RefCell;
 use std::hint;
 use std::hint::{likely, unlikely};
 use std::num::NonZeroU32;
@@ -18,7 +18,7 @@ struct Generator {
 }
 
 thread_local! {
-    static RAND_BUFFER: UnsafeCell<RandBuffer> = const { UnsafeCell::new(RandBuffer::new()) };
+    static RAND_BUFFER: RefCell<RandBuffer> = const { RefCell::new(RandBuffer::new()) };
 }
 
 struct RandBuffer {
@@ -53,10 +53,7 @@ impl RandBuffer {
 }
 
 fn next_rand_u16() -> u16 {
-    // Safety: `RAND_BUFFER` is thread-local, so this `UnsafeCell` is only accessed
-    // from the current thread. No reference escapes and the native RNG path
-    // invokes no callbacks that could reenter this closure.
-    RAND_BUFFER.with(|cell| unsafe { (*cell.get()).next_u16() })
+    RAND_BUFFER.with_borrow_mut(RandBuffer::next_u16)
 }
 
 fn time() -> u64 {

@@ -1,6 +1,7 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use crate::http::header::percent_escapes_are_valid;
 use crate::http::types::{HttpStatusCode, RequestHead, status_code};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -150,14 +151,11 @@ impl PathSelector {
 }
 
 fn validate_policy_path(path: &str, original: &str) -> Result<(), String> {
-    if !path.starts_with('/') || path.parse::<http::uri::PathAndQuery>().is_err() {
+    if !path.starts_with('/')
+        || path.parse::<http::uri::PathAndQuery>().is_err()
+        || !percent_escapes_are_valid(path.as_bytes())
+    {
         return Err(format!("invalid request policy path {original:?}"));
-    }
-    for escape in path.as_bytes().split(|byte| *byte == b'%').skip(1) {
-        if !matches!(escape, [high, low, ..] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit())
-        {
-            return Err(format!("invalid request policy path {original:?}"));
-        }
     }
     Ok(())
 }

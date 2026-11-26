@@ -11,6 +11,7 @@ from dataclasses import MISSING, InitVar, dataclass, field, fields
 from functools import cache
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
     Literal,
     TypeVar,
@@ -21,8 +22,6 @@ from typing import (
 )
 
 from h2corn._log import LogFormat
-
-TYPE_CHECKING = False
 
 if TYPE_CHECKING:
     from typing import Self
@@ -230,12 +229,12 @@ def parse_bind_spec(value: str) -> BindSpec:
     if not value:
         raise ValueError('bind entries must not be empty')
     if value.startswith('unix:'):
-        raw_path = value[5:]
+        raw_path = value.removeprefix('unix:')
         if not raw_path:
             raise _invalid_bind_target('unix', value, 'path must not be empty')
         return UnixBindSpec(Path(raw_path))
     if value.startswith('fd://'):
-        fd = int(value[5:])
+        fd = int(value.removeprefix('fd://'))
         if fd < 0:
             raise _invalid_bind_target('fd', value, 'must be non-negative')
         return FdBindSpec(fd)
@@ -310,40 +309,28 @@ def tcp_bind_convenience(bind: tuple[str, ...]) -> tuple[str, int] | None:
     return None
 
 
-def _normalize_proxy_protocol(value: str) -> ProxyProtocolMode:
-    if value not in _PROXY_PROTOCOL_MODES:
-        raise ValueError(f'invalid proxy_protocol mode: {value!r}')
-    return cast('ProxyProtocolMode', value)
+def _choice_normalizer(
+    label: str,
+    choices: tuple[_T, ...],
+) -> Callable[[str], _T]:
+    def normalize(value: str) -> _T:
+        if value not in choices:
+            raise ValueError(f'invalid {label}: {value!r}')
+        return cast('_T', value)
+
+    return normalize
 
 
-def _normalize_server_header(value: str) -> ServerHeaderMode:
-    if value not in _SERVER_HEADER_MODES:
-        raise ValueError(f'invalid server_header mode: {value!r}')
-    return cast('ServerHeaderMode', value)
-
-
-def _normalize_log_format(value: str) -> LogFormat:
-    if value not in _LOG_FORMATS:
-        raise ValueError(f'invalid log format: {value!r}')
-    return cast('LogFormat', value)
-
-
-def _normalize_lifespan(value: str) -> LifespanMode:
-    if value not in _LIFESPAN_MODES:
-        raise ValueError(f'invalid lifespan mode: {value!r}')
-    return cast('LifespanMode', value)
-
-
-def _normalize_cert_reqs(value: str) -> CertReqsMode:
-    if value not in _CERT_REQS_MODES:
-        raise ValueError(f'invalid cert_reqs mode: {value!r}')
-    return cast('CertReqsMode', value)
-
-
-def _normalize_loop(value: str) -> LoopImpl:
-    if value not in _LOOP_IMPLS:
-        raise ValueError(f'invalid loop implementation: {value!r}')
-    return cast('LoopImpl', value)
+_normalize_proxy_protocol = _choice_normalizer(
+    'proxy_protocol mode', _PROXY_PROTOCOL_MODES
+)
+_normalize_server_header = _choice_normalizer(
+    'server_header mode', _SERVER_HEADER_MODES
+)
+_normalize_log_format = _choice_normalizer('log format', _LOG_FORMATS)
+_normalize_lifespan = _choice_normalizer('lifespan mode', _LIFESPAN_MODES)
+_normalize_cert_reqs = _choice_normalizer('cert_reqs mode', _CERT_REQS_MODES)
+_normalize_loop = _choice_normalizer('loop implementation', _LOOP_IMPLS)
 
 
 def _bounded_int(
@@ -460,6 +447,13 @@ def _request_policy_path(value: str) -> str:
     return value
 
 
+_VALIDATE_POLICY_BODY_SIZE = _bounded_int(
+    'max_request_body_size', minimum=0, maximum=_U64_MAX
+)
+_VALIDATE_POLICY_BODY_IDLE = _non_negative_float('timeout_request_body_idle')
+_VALIDATE_POLICY_RESPONSE_STALL = _non_negative_float('h2_timeout_response_stall')
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RequestPolicy:
     """Complete body and HTTP/2 response-stall policy for matching request paths.
@@ -523,32 +517,21 @@ class RequestPolicy:
         object.__setattr__(
             self,
             'max_request_body_size',
-            _bounded_int('max_request_body_size', minimum=0, maximum=_U64_MAX)(
-                self.max_request_body_size
-            ),
+            _VALIDATE_POLICY_BODY_SIZE(self.max_request_body_size),
         )
         object.__setattr__(
             self,
             'timeout_request_body_idle',
-            _non_negative_float('timeout_request_body_idle')(
-                self.timeout_request_body_idle
-            ),
+            _VALIDATE_POLICY_BODY_IDLE(self.timeout_request_body_idle),
         )
         object.__setattr__(
             self,
             'h2_timeout_response_stall',
-            _non_negative_float('h2_timeout_response_stall')(
-                self.h2_timeout_response_stall
-            ),
+            _VALIDATE_POLICY_RESPONSE_STALL(self.h2_timeout_response_stall),
         )
 
 
-_REQUEST_POLICY_FIELDS = frozenset({
-    'path',
-    'max_request_body_size',
-    'timeout_request_body_idle',
-    'h2_timeout_response_stall',
-})
+_REQUEST_POLICY_FIELDS = frozenset(item.name for item in fields(RequestPolicy))
 
 
 def _request_policy_from_mapping(value: object) -> RequestPolicy:

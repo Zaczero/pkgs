@@ -12,9 +12,12 @@ use crate::h2_frame::StreamId;
 use crate::inline_fifo::InlineFifo;
 use crate::runtime::ApplicationFailure;
 
-const OPEN: u8 = 0;
-const ABORTING: u8 = 1;
-const CLOSED: u8 = 2;
+#[repr(u8)]
+enum StreamGateState {
+    Open = 0,
+    Aborting = 1,
+    Closed = 2,
+}
 
 #[derive(Debug)]
 pub(super) struct StreamGate {
@@ -26,18 +29,24 @@ pub(super) struct StreamGate {
 
 impl StreamGate {
     fn is_open(&self) -> bool {
-        self.state.load(Ordering::Acquire) == OPEN
+        self.state.load(Ordering::Acquire) == StreamGateState::Open as u8
     }
 
     fn close(&self) {
-        self.state.store(CLOSED, Ordering::Release);
+        self.state
+            .store(StreamGateState::Closed as u8, Ordering::Release);
         self.closed.notify_waiters();
     }
 
     pub(super) fn complete(&self) -> bool {
         let complete = self
             .state
-            .compare_exchange(OPEN, CLOSED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                StreamGateState::Open as u8,
+                StreamGateState::Closed as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok();
         if complete {
             self.closed.notify_waiters();
@@ -50,7 +59,12 @@ impl ApplicationFailure for StreamGate {
     fn application_failed(&self) {
         if self
             .state
-            .compare_exchange(OPEN, ABORTING, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                StreamGateState::Open as u8,
+                StreamGateState::Aborting as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return;
@@ -320,7 +334,7 @@ impl WriterIngress {
                     commands: QueuedStreamCommands::new(),
                     gate: Arc::new(StreamGate {
                         stream_id,
-                        state: AtomicU8::new(OPEN),
+                        state: AtomicU8::new(StreamGateState::Open as u8),
                         closed: Notify::new(),
                         ingress: Arc::downgrade(self),
                     }),

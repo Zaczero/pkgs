@@ -632,7 +632,6 @@ class _KqueueNotifier:
         self._exclude_patterns = exclude_patterns
         self._select = cast('_KqueueModule', select)
         self._kqueue: _Kqueue = self._select.kqueue()
-        self._fds: list[int] = []
         self._paths: dict[int, Path] = {}
         self._directory_fds: set[int] = set()
         try:
@@ -644,9 +643,8 @@ class _KqueueNotifier:
             raise
 
     def _close_fds(self):
-        for fd in self._fds:
+        for fd in tuple(self._paths):
             os.close(fd)
-        self._fds.clear()
         self._paths.clear()
         self._directory_fds.clear()
 
@@ -658,7 +656,6 @@ class _KqueueNotifier:
         ]
         for fd in stale:
             os.close(fd)
-            self._fds.remove(fd)
             self._paths.pop(fd, None)
             self._directory_fds.discard(fd)
 
@@ -669,7 +666,6 @@ class _KqueueNotifier:
             fd = os.open(path, cast('_DarwinOS', os).O_EVTONLY)
         except OSError:
             return
-        self._fds.append(fd)
         self._paths[fd] = path
         if directory:
             self._directory_fds.add(fd)

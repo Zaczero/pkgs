@@ -16,6 +16,7 @@ use crate::h2::writer::{ResponseClose, ResponseCloseBatch, WebSocketData};
 use crate::h2_frame::{self, FrameFlags, FramePayloadLen, StreamId};
 use crate::http::pathsend::FileStreamer;
 use crate::sendfile::WriteTarget;
+use crate::websocket::FrameOpcode;
 use crate::websocket::session::EncodedWebSocketFrame;
 
 const INITIAL_STREAM_WINDOW_SIZE: u32 = 1 << 20;
@@ -123,7 +124,7 @@ fn data_frames(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], u8, u32)> {
 
 fn binary_websocket_frame(payload: &'static [u8]) -> WebSocketData {
     match EncodedWebSocketFrame::segmented(
-        0x2,
+        FrameOpcode::Binary,
         PayloadBytes::from(Bytes::from_static(payload)),
         false,
     ) {

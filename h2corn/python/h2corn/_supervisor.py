@@ -9,14 +9,17 @@ import signal
 import sys
 import time
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from enum import StrEnum
+from typing import TYPE_CHECKING, cast
 
 from h2corn._cli import ImportSettings
 from h2corn._lifespan import cancel_task
 from h2corn._log import Event, exit_on_error, set_format
 from h2corn._reload import take_reload_parent_liveness_fd
 from h2corn._socket import (
+    SignalWakeupPipe,
     bound_addresses,
     bound_sockets,
     drain_fd,
@@ -25,8 +28,6 @@ from h2corn._socket import (
     swap_signal_handlers,
 )
 from h2corn._systemd import notification_configured, notify_ready, notify_stopping
-
-TYPE_CHECKING = False
 
 if TYPE_CHECKING:
     from typing import Protocol
@@ -71,6 +72,16 @@ _RESTART_SIGNAL = getattr(signal, 'SIGUSR1', None)
 _MAX_SELECT_TIMEOUT = (2**31 - 1) / 1000
 
 
+class _RetirementPhase(StrEnum):
+    REQUEST_CLEANUP = 'request cleanup'
+    LIFESPAN_SHUTDOWN = 'lifespan shutdown'
+
+
+class _WorkerEvent(StrEnum):
+    EXIT = 'worker-exit'
+    CONTROL = 'worker-control'
+
+
 @dataclass(slots=True)
 class _ReloadCycle:
     target: int
@@ -81,7 +92,7 @@ class _ReloadCycle:
 class _WorkerRetirement:
     """One worker's current supervisor-owned hard-stop phase."""
 
-    phase: str
+    phase: _RetirementPhase
     deadline: float | None
 
 
@@ -137,8 +148,14 @@ def _send_worker_quiesce(fd: int, *, restart: bool) -> OSError | None:
     return None
 
 
-def _clone_config(config: Config, /, **overrides: Any) -> Config:
-    return replace(config, **overrides)
+def _terminate_and_close_process(process: _WorkerProcess) -> None:
+    if process.is_alive():
+        process.terminate()
+    process.join()
+    if process.is_alive():
+        process.kill()
+        process.join()
+    process.close()
 
 
 def _install_parent_death_signal(expected_supervisor_pid: int) -> None:
@@ -189,23 +206,19 @@ def _worker_entry(
 
     # Clear the parent's signal-wakeup routing before closing its pipe ends:
     # a signal after a bare close would write into a recycled descriptor.
-    try:
-        signal.set_wakeup_fd(-1)
-    except ValueError:
+    with suppress(ValueError):
         # Documented to raise off the main thread; workers are forked from
         # the main thread, but a non-main entry must not leave the rest of
         # the discard set behind.
-        pass
+        signal.set_wakeup_fd(-1)
 
     # Explicit discard only: every prior worker sentinel, parent control and
     # quiesce end, the opposite ends of *this* worker's pipes, the signal
     # wakeup pair, the pidfile, and any reload-parent liveness read end.
     # Unrelated application descriptors are left alone.
     for inherited_fd in inherited_supervisor_fds:
-        try:
+        with suppress(OSError):
             os.close(inherited_fd)
-        except OSError:
-            pass
 
     # Readiness for a `Type=notify` unit is the supervisor's to report: it is
     # the main PID, and it is the only process that knows when *every* worker is
@@ -225,7 +238,7 @@ def _worker_entry(
         if isinstance(app, ImportSettings):
             factory = app.factory
             app = import_target(app)
-        worker_config = _clone_config(config, workers=1)
+        worker_config = replace(config, workers=1)
         server = (
             Server(cast('ApplicationFactory', app), worker_config, factory=True)
             if factory
@@ -352,9 +365,7 @@ class _Supervisor:
     parent_liveness_fd: int | None = None
     supervisor_pid: int = field(default_factory=os.getpid)
     selector: selectors.BaseSelector = field(default_factory=_posix_worker_selector)
-    # Tagged as the pair from signal_wakeup_pipe(); typed loosely so the
-    # private dataclass need not be re-exported across the package.
-    signal_wakeup: Any | None = None
+    signal_wakeup: SignalWakeupPipe | None = None
     workers: dict[int, _Worker] = field(default_factory=dict[int, _Worker])
     reload_queue: deque[int] = field(default_factory=deque[int])
     reload_cycle: _ReloadCycle | None = None
@@ -489,7 +500,7 @@ class _Supervisor:
         worker_max_requests = self.config.max_requests
         if worker_max_requests > 0 and self.config.max_requests_jitter > 0:
             worker_max_requests += random.randint(0, self.config.max_requests_jitter)
-        worker_config = _clone_config(self.config, max_requests=worker_max_requests)
+        worker_config = replace(self.config, max_requests=worker_max_requests)
         inherited_supervisor_fds = self._child_discard_fds(
             control_read_fd=control_read_fd,
             quiesce_write_fd=quiesce_write_fd,
@@ -519,18 +530,10 @@ class _Supervisor:
                 quiesce_read_fd,
                 quiesce_write_fd,
             ):
-                try:
+                with suppress(OSError):
                     os.close(fd)
-                except OSError:
-                    pass
             if process is not None:
-                if process.is_alive():
-                    process.terminate()
-                process.join()
-                if process.is_alive():
-                    process.kill()
-                    process.join()
-                process.close()
+                _terminate_and_close_process(process)
             raise
         assert process.pid is not None
         sentinel = process.sentinel
@@ -551,12 +554,12 @@ class _Supervisor:
             self.selector.register(
                 sentinel,
                 selectors.EVENT_READ,
-                ('worker-exit', sentinel),
+                (_WorkerEvent.EXIT, sentinel),
             )
             self.selector.register(
                 control_read_fd,
                 selectors.EVENT_READ,
-                ('worker-control', sentinel),
+                (_WorkerEvent.CONTROL, sentinel),
             )
             Event.WORKER_STARTED.log(
                 'Started worker [{worker_pid}]', worker_pid=process.pid
@@ -564,22 +567,12 @@ class _Supervisor:
         except BaseException:
             self.workers.pop(sentinel, None)
             for fd in (sentinel, control_read_fd):
-                try:
+                with suppress(KeyError):
                     self.selector.unregister(fd)
-                except KeyError:
-                    pass
             for fd in parent_fds:
-                try:
+                with suppress(OSError):
                     os.close(fd)
-                except OSError:
-                    pass
-            if process.is_alive():
-                process.terminate()
-            process.join()
-            if process.is_alive():
-                process.kill()
-                process.join()
-            process.close()
+            _terminate_and_close_process(process)
             raise
         if self.config.timeout_worker_healthcheck > 0:
             worker.health_deadline = (
@@ -625,14 +618,9 @@ class _Supervisor:
 
     def retire_worker(self, sentinel: int, worker: _Worker) -> None:
         expected = worker.expected_exit or worker.reload_scheduled
-        try:
-            self.selector.unregister(sentinel)
-        except KeyError:
-            pass
-        try:
-            self.selector.unregister(worker.control_read_fd)
-        except KeyError:
-            pass
+        for fd in (sentinel, worker.control_read_fd):
+            with suppress(KeyError):
+                self.selector.unregister(fd)
         os.close(worker.control_read_fd)
         if worker.quiesce_write_fd is not None:
             os.close(worker.quiesce_write_fd)
@@ -672,10 +660,8 @@ class _Supervisor:
         if self.reload_queue and self.reload_queue[0] == sentinel:
             self.reload_queue.popleft()
         else:
-            try:
+            with suppress(ValueError):
                 self.reload_queue.remove(sentinel)
-            except ValueError:
-                pass
         worker = self.workers.get(sentinel)
         if worker is not None:
             worker.reload_scheduled = False
@@ -707,7 +693,7 @@ class _Supervisor:
         worker.health_deadline = None
         if worker.retirement is None:
             worker.retirement = _WorkerRetirement(
-                'request cleanup',
+                _RetirementPhase.REQUEST_CLEANUP,
                 time.monotonic() + 2 * self.config.timeout_graceful_shutdown,
             )
         self.quiesce_worker(sentinel, restart=restart)
@@ -775,25 +761,26 @@ class _Supervisor:
                 self.schedule_worker_retire(sentinel)
             if _CONTROL_LIFESPAN[0] in data:
                 retirement = worker.retirement
-                if retirement is not None and retirement.phase != 'lifespan shutdown':
-                    retirement.phase = 'lifespan shutdown'
+                if (
+                    retirement is not None
+                    and retirement.phase is not _RetirementPhase.LIFESPAN_SHUTDOWN
+                ):
+                    retirement.phase = _RetirementPhase.LIFESPAN_SHUTDOWN
                     retirement.deadline = (
                         None
                         if self.config.timeout_lifespan_shutdown <= 0
                         else time.monotonic() + self.config.timeout_lifespan_shutdown
                     )
 
-    def handle_worker_event(self, kind: str, sentinel: int) -> None:
+    def handle_worker_event(self, kind: _WorkerEvent, sentinel: int) -> None:
         """Consume a control or sentinel event for a worker we own."""
-        if kind == 'worker-control':
+        if kind is _WorkerEvent.CONTROL:
             self.drain_control_messages(sentinel)
             return
         worker = self.workers.pop(sentinel, None)
         if worker is None:
-            try:
+            with suppress(KeyError):
                 self.selector.unregister(sentinel)
-            except KeyError:
-                pass
             return
         if self.reload_cycle is not None and sentinel == self.reload_cycle.replacement:
             self.reload_cycle = None
@@ -818,7 +805,7 @@ class _Supervisor:
                 if fileobj == wakeup_fd:
                     drain_fd(wakeup_fd)
                 elif key.data is not None:
-                    kind, sentinel = cast('tuple[str, int]', key.data)
+                    kind, sentinel = cast('tuple[_WorkerEvent, int]', key.data)
                     self.handle_worker_event(kind, sentinel)
             self.kill_expired_retirements()
 
@@ -992,7 +979,7 @@ class _Supervisor:
                             if not data:
                                 self.stopping = True
                             continue
-                        kind, sentinel = cast('tuple[str, int]', key.data)
+                        kind, sentinel = cast('tuple[_WorkerEvent, int]', key.data)
                         self.handle_worker_event(kind, sentinel)
                     self.check_worker_healthchecks()
                     self.kill_expired_retirements()
@@ -1010,20 +997,14 @@ class _Supervisor:
                 # reports state only -- it neither starts nor extends
                 # `TimeoutStopSec`.
                 notify_stopping()
-                try:
+                with suppress(OSError):
                     Event.SUPERVISOR_STOPPING.log('Shutting down supervisor')
-                except OSError:
-                    pass
                 self.wait_for_retired_workers(wakeup.read_fd)
-                try:
+                with suppress(KeyError):
                     self.selector.unregister(wakeup.read_fd)
-                except KeyError:
-                    pass
                 if self.parent_liveness_fd is not None:
-                    try:
+                    with suppress(KeyError):
                         self.selector.unregister(self.parent_liveness_fd)
-                    except KeyError:
-                        pass
                 self.selector.close()
 
                 self.signal_wakeup = None
@@ -1088,10 +1069,8 @@ def serve_with_supervisor(
             supervisor.run()
         finally:
             if parent_liveness_fd is not None:
-                try:
+                with suppress(OSError):
                     os.close(parent_liveness_fd)
-                except OSError:
-                    pass
 
         if supervisor.fatal_error is not None:
             Event.SUPERVISOR_FAILED.log('{detail}', detail=supervisor.fatal_error)

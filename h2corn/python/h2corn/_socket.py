@@ -53,7 +53,7 @@ def nonblocking_pipe() -> tuple[int, int]:
 
 
 @dataclass(frozen=True, slots=True)
-class _SignalWakeupPipe:
+class SignalWakeupPipe:
     read_fd: int
     write_fd: int
 
@@ -71,7 +71,7 @@ def signal_wakeup_pipe():
         os.close(write_fd)
         raise
     try:
-        yield _SignalWakeupPipe(read_fd, write_fd)
+        yield SignalWakeupPipe(read_fd, write_fd)
     finally:
         signal.set_wakeup_fd(previous)
         os.close(read_fd)

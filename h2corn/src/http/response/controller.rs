@@ -35,117 +35,56 @@ impl ResponseState {
 
 #[derive(Debug)]
 struct StartedResponse {
-    start: actions::ResponseStart,
-    body: StartedBody,
-    sent_length: Option<usize>,
+    expects_trailers: bool,
+    phase: StartedPhase,
+}
+
+#[derive(Debug)]
+enum StartedPhase {
+    Unsent {
+        start: actions::ResponseStart,
+        payload: ResponsePayload,
+    },
+    Streaming {
+        length_check: Option<StreamLengthCheck>,
+    },
+    Suppressing {
+        start: actions::ResponseStart,
+        mode: SuppressedLengthMode,
+        len: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
-enum StartedBody {
-    Unsent { expects_trailers: bool },
-    Streaming { expects_trailers: bool },
-    SuppressingHead { expects_trailers: bool, len: usize },
+struct StreamLengthCheck {
+    expected: usize,
+    sent: usize,
 }
 
-impl StartedResponse {
-    fn take_start_action(&mut self) -> actions::ResponseAction {
-        actions::ResponseAction::Start {
-            start: self.start.take_for_action(),
-            expects_trailers: self.expects_trailers(),
-        }
-    }
-
-    fn take_final_action(&mut self, body: actions::FinalResponseBody) -> actions::ResponseAction {
-        actions::ResponseAction::Final {
-            start: self.start.take_for_action(),
-            body,
-        }
-    }
-
-    fn into_final_action(self, body: actions::FinalResponseBody) -> actions::ResponseAction {
-        actions::ResponseAction::Final {
-            start: self.start,
-            body,
-        }
-    }
-
-    const fn expects_trailers(&self) -> bool {
-        match self.body {
-            StartedBody::Unsent { expects_trailers }
-            | StartedBody::Streaming { expects_trailers }
-            | StartedBody::SuppressingHead {
-                expects_trailers, ..
-            } => expects_trailers,
-        }
-    }
-
-    const fn body_started(&self) -> bool {
-        !matches!(self.body, StartedBody::Unsent { .. })
-    }
-
-    fn record_streaming_body(
-        &mut self,
-        len: usize,
-        final_chunk: bool,
-    ) -> Result<(), error::H2CornError> {
-        let Some(sent_length) = &mut self.sent_length else {
-            return Ok(());
-        };
-        let expected = self
-            .start
-            .declared_content_length()
-            .expect("sent-length accounting requires a declared content-length");
-        let Some(sent) = sent_length.checked_add(len) else {
+impl StreamLengthCheck {
+    fn record(&mut self, len: usize, final_chunk: bool) -> Result<(), error::H2CornError> {
+        let Some(sent) = self.sent.checked_add(len) else {
             return Err(error::H2CornError::from(PyValueError::new_err(
                 "streamed response body exceeds its declared content-length",
             )));
         };
-        if sent > expected || (final_chunk && sent != expected) {
+        if sent > self.expected || (final_chunk && sent != self.expected) {
             return Err(error::H2CornError::from(PyValueError::new_err(
                 "streamed response body does not match its declared content-length",
             )));
         }
-        *sent_length = sent;
+        self.sent = sent;
         Ok(())
     }
 }
 
-/// Whether a response may carry a body, and how its length is framed.
-///
-/// Decided from the request method and the response status together, because
-/// each forbids content for its own reason: a `HEAD` response describes a body
-/// it does not send, while 204 and 205 have no content to describe at all.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ResponsePayload {
-    /// Written as the application sends it.
-    Send,
-    /// Suppressed, but `Content-Length` still reports what the body would have
-    /// been — a `HEAD` response, or 304, which names a representation it is
-    /// deliberately not sending.
+pub(crate) enum SuppressedLengthMode {
     Described,
-    /// Suppressed with nothing to describe: 204 and 205 cannot carry a body.
-    ///
-    /// They differ in how that reaches the wire. 204 omits `Content-Length`
-    /// entirely (RFC 9110 §8.6). 205 is framed as zero-length — it is
-    /// deliberately *not* in `forbids_content_length`, so it takes the normal
-    /// `Suppressed { len: 0 }` path and emits `content-length: 0`.
     Absent,
 }
 
-impl ResponsePayload {
-    const fn resolve(head_only: bool, status: http::types::HttpStatusCode) -> Self {
-        match status.get() {
-            204 | 205 => Self::Absent,
-            304 => Self::Described,
-            _ if head_only => Self::Described,
-            _ => Self::Send,
-        }
-    }
-
-    const fn suppresses_body(self) -> bool {
-        !matches!(self, Self::Send)
-    }
-
+impl SuppressedLengthMode {
     /// What `Content-Length` should report for a suppressed body.
     ///
     /// A `HEAD` or 304 response names the representation a `GET` or a 200
@@ -159,14 +98,38 @@ impl ResponsePayload {
                 Some(declared) => declared,
                 None => len,
             },
-            Self::Send | Self::Absent => 0,
+            Self::Absent => 0,
+        }
+    }
+}
+
+/// Whether a response may carry a body, and how its length is framed.
+///
+/// Decided from the request method and the response status together, because
+/// each forbids content for its own reason: a `HEAD` response describes a body
+/// it does not send, while 204 and 205 have no content to describe at all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResponsePayload {
+    /// Written as the application sends it.
+    Send,
+    /// Suppressed, with `Content-Length` either describing the body (`HEAD`,
+    /// 304) or absent/zero (`204`, `205`).
+    Suppressed(SuppressedLengthMode),
+}
+
+impl ResponsePayload {
+    const fn resolve(head_only: bool, status: http::types::HttpStatusCode) -> Self {
+        match status.get() {
+            204 | 205 => Self::Suppressed(SuppressedLengthMode::Absent),
+            304 => Self::Suppressed(SuppressedLengthMode::Described),
+            _ if head_only => Self::Suppressed(SuppressedLengthMode::Described),
+            _ => Self::Send,
         }
     }
 }
 
 pub(crate) struct ResponseController {
     head_only: bool,
-    payload: ResponsePayload,
     supports_response_trailers: bool,
     state: ResponseState,
 }
@@ -220,7 +183,6 @@ impl ResponseController {
     pub(crate) const fn new(head_only: bool, supports_response_trailers: bool) -> Self {
         Self {
             head_only,
-            payload: ResponsePayload::Send,
             supports_response_trailers,
             state: ResponseState::WaitingForStart,
         }
@@ -243,18 +205,11 @@ impl ResponseController {
         if trailers && !self.supports_response_trailers {
             return error::HttpResponseError::TrailersNotAdvertised.err();
         }
-        self.payload = ResponsePayload::resolve(self.head_only, status.get());
+        let payload = ResponsePayload::resolve(self.head_only, status.get());
         let start = actions::ResponseStart::from_final(status, headers, control);
-        let sent_length = matches!(self.payload, ResponsePayload::Send)
-            .then(|| start.declared_content_length())
-            .flatten()
-            .map(|_| 0);
         self.state = ResponseState::Started(StartedResponse {
-            start,
-            body: StartedBody::Unsent {
-                expects_trailers: trailers,
-            },
-            sent_length,
+            expects_trailers: trailers,
+            phase: StartedPhase::Unsent { start, payload },
         });
         Ok(())
     }
@@ -297,94 +252,140 @@ impl ResponseController {
         more_body: bool,
         before_start: error::HttpResponseError,
     ) -> Result<(), error::H2CornError> {
-        let mut started = self.take_started(before_start)?;
+        let StartedResponse {
+            expects_trailers,
+            phase,
+        } = self.take_started(before_start)?;
         let final_chunk = !more_body;
 
-        if self.payload.suppresses_body() {
-            let (expects_trailers, previous_len) = match started.body {
-                StartedBody::Unsent { expects_trailers } => (expects_trailers, 0),
-                StartedBody::SuppressingHead {
-                    expects_trailers,
-                    len,
-                } => (expects_trailers, len),
-                StartedBody::Streaming { .. } => {
-                    unreachable!("a suppressed response never streams body bytes")
-                },
-            };
-            // Checked, like the streamed accounting above: saturating here
-            // would let a suppressed response advertise `usize::MAX` instead of
-            // telling the application its lengths do not add up.
-            let Some(len) = previous_len.checked_add(payload.len()) else {
-                actions.push(actions::ResponseAction::AbortIncomplete);
-                self.state = ResponseState::Aborted;
-                return Err(error::H2CornError::from(PyValueError::new_err(
-                    "suppressed response body exceeds the representable length",
-                )));
-            };
-            self.state = if final_chunk {
-                // The response goes out complete here rather than opening a
-                // chunked body to carry trailers: HTTP/1 would write a
-                // terminator and trailer lines into a response the client
-                // reads as bodyless, and the next response on the connection
-                // would begin mid-frame. Declared trailers are still awaited
-                // — see `DiscardingTrailers` — so the application's own
-                // `send()` does not fail against a closed stream.
-                let expects = expects_trailers;
-                let described = started.start.declared_content_length();
-                let len = self.payload.described_len(described, len);
-                let state = complete_response(
-                    actions,
-                    &mut started,
-                    actions::FinalResponseBody::Suppressed { len },
-                );
-                if expects {
-                    ResponseState::DiscardingTrailers
-                } else {
-                    state
+        match phase {
+            StartedPhase::Unsent {
+                start,
+                payload: ResponsePayload::Suppressed(mode),
+            } => self.advance_suppressed(
+                actions,
+                start,
+                mode,
+                0,
+                payload.len(),
+                final_chunk,
+                expects_trailers,
+            ),
+            StartedPhase::Suppressing { start, mode, len } => self.advance_suppressed(
+                actions,
+                start,
+                mode,
+                len,
+                payload.len(),
+                final_chunk,
+                expects_trailers,
+            ),
+            StartedPhase::Unsent {
+                start,
+                payload: ResponsePayload::Send,
+            } => {
+                if final_chunk && !expects_trailers {
+                    actions.push(actions::ResponseAction::Final {
+                        start,
+                        body: payload.into_final_body(),
+                    });
+                    self.state = ResponseState::Complete;
+                    return Ok(());
                 }
-            } else {
-                started.body = StartedBody::SuppressingHead {
+                let mut length_check = start
+                    .declared_content_length()
+                    .map(|expected| StreamLengthCheck { expected, sent: 0 });
+                if let Some(check) = &mut length_check
+                    && let Err(err) = check.record(payload.len(), final_chunk)
+                {
+                    actions.push(actions::ResponseAction::AbortIncomplete);
+                    self.state = ResponseState::Aborted;
+                    return Err(err);
+                }
+                actions.push(actions::ResponseAction::Start {
+                    start,
                     expects_trailers,
-                    len,
-                };
-                ResponseState::Started(started)
-            };
-            return Ok(());
+                });
+                if let Some(action) = payload.into_streaming_action() {
+                    actions.push(action);
+                }
+                self.state = finish_or_continue_streaming(
+                    actions,
+                    expects_trailers,
+                    length_check,
+                    final_chunk,
+                );
+                Ok(())
+            },
+            StartedPhase::Streaming { mut length_check } => {
+                if let Some(check) = &mut length_check
+                    && let Err(err) = check.record(payload.len(), final_chunk)
+                {
+                    actions.push(actions::ResponseAction::AbortIncomplete);
+                    self.state = ResponseState::Aborted;
+                    return Err(err);
+                }
+                // An empty item carries no bytes, so it produces no action -- it would
+                // otherwise wait on HTTP/2 flow-control credit that an empty DATA frame
+                // never needs.
+                if let Some(action) = payload.into_streaming_action() {
+                    actions.push(action);
+                }
+                self.state = finish_or_continue_streaming(
+                    actions,
+                    expects_trailers,
+                    length_check,
+                    final_chunk,
+                );
+                Ok(())
+            },
         }
+    }
 
-        if final_chunk && !started.expects_trailers() && !started.body_started() {
-            let body = payload.into_final_body();
-            self.state = complete_response(actions, &mut started, body);
-            return Ok(());
-        }
-
-        if let Err(err) = started.record_streaming_body(payload.len(), final_chunk) {
+    fn advance_suppressed(
+        &mut self,
+        actions: &mut actions::ResponseActions,
+        start: actions::ResponseStart,
+        mode: SuppressedLengthMode,
+        previous_len: usize,
+        chunk_len: usize,
+        final_chunk: bool,
+        expects_trailers: bool,
+    ) -> Result<(), error::H2CornError> {
+        // Checked, like the streamed accounting above: saturating here
+        // would let a suppressed response advertise `usize::MAX` instead of
+        // telling the application its lengths do not add up.
+        let Some(len) = previous_len.checked_add(chunk_len) else {
             actions.push(actions::ResponseAction::AbortIncomplete);
             self.state = ResponseState::Aborted;
-            return Err(err);
-        }
-
-        if !started.body_started() {
-            actions.push(started.take_start_action());
-        }
-        let expects_trailers = started.expects_trailers();
-        started.body = StartedBody::Streaming { expects_trailers };
-        // An empty item carries no bytes, so it produces no action -- it would
-        // otherwise wait on HTTP/2 flow-control credit that an empty DATA frame
-        // never needs.
-        if let Some(action) = payload.into_streaming_action() {
-            actions.push(action);
-        }
-
+            return Err(error::H2CornError::from(PyValueError::new_err(
+                "suppressed response body exceeds the representable length",
+            )));
+        };
         self.state = if final_chunk {
+            // The response goes out complete here rather than opening a
+            // chunked body to carry trailers: HTTP/1 would write a
+            // terminator and trailer lines into a response the client
+            // reads as bodyless, and the next response on the connection
+            // would begin mid-frame. Declared trailers are still awaited
+            // — see `DiscardingTrailers` — so the application's own
+            // `send()` does not fail against a closed stream.
+            let described = start.declared_content_length();
+            let len = mode.described_len(described, len);
+            actions.push(actions::ResponseAction::Final {
+                start,
+                body: actions::FinalResponseBody::Suppressed { len },
+            });
             if expects_trailers {
-                ResponseState::waiting_for_trailers()
+                ResponseState::DiscardingTrailers
             } else {
-                actions.push(actions::ResponseAction::Finish);
                 ResponseState::Complete
             }
         } else {
-            ResponseState::Started(started)
+            ResponseState::Started(StartedResponse {
+                expects_trailers,
+                phase: StartedPhase::Suppressing { start, mode, len },
+            })
         };
         Ok(())
     }
@@ -395,17 +396,17 @@ impl ResponseController {
         status: http::types::HttpStatusCode,
     ) -> Result<(), error::H2CornError> {
         let started = self.take_started(error::HttpResponseError::PathsendBeforeStart)?;
-        if started.body_started() {
+        let StartedPhase::Unsent { .. } = &started.phase else {
             self.state = ResponseState::Started(started);
             return error::HttpResponseError::PathsendMixedWithBody.err();
-        }
+        };
         let start = actions::ResponseStart::from_final(
             http::types::FinalResponseStatus::new(status)
                 .expect("pathsend substitutions are final response statuses"),
             http::types::ResponseHeaders::new(),
             http::header::ResponseConnectionDirective::default(),
         );
-        self.state = if started.expects_trailers() {
+        self.state = if started.expects_trailers {
             actions.push(actions::ResponseAction::Start {
                 start,
                 expects_trailers: true,
@@ -427,78 +428,74 @@ impl ResponseController {
         source: http::pathsend::PathSource,
         len: usize,
     ) -> Result<(), error::H2CornError> {
-        let mut started = self.take_started(error::HttpResponseError::PathsendBeforeStart)?;
-        if started.body_started() {
+        let started = self.take_started(error::HttpResponseError::PathsendBeforeStart)?;
+        let StartedPhase::Unsent { start, payload } = started.phase else {
             self.state = ResponseState::Started(started);
             return error::HttpResponseError::PathsendMixedWithBody.err();
-        }
+        };
+        let expects_trailers = started.expects_trailers;
 
-        if self.payload.suppresses_body() {
-            let expects_trailers = started.expects_trailers();
-            let described = started.start.declared_content_length();
-            let len = self.payload.described_len(described, len);
-            let state = complete_response(
-                actions,
-                &mut started,
-                actions::FinalResponseBody::Suppressed { len },
-            );
+        if let ResponsePayload::Suppressed(mode) = payload {
+            let described = start.declared_content_length();
+            let len = mode.described_len(described, len);
+            actions.push(actions::ResponseAction::Final {
+                start,
+                body: actions::FinalResponseBody::Suppressed { len },
+            });
             self.state = if expects_trailers {
                 ResponseState::DiscardingTrailers
             } else {
-                state
+                ResponseState::Complete
             };
             return Ok(());
         }
 
-        match source {
-            // Preloaded files travel the ordinary body path (vectored
-            // chunk emission downstream); the file is already closed.
-            http::pathsend::PathSource::Buffered(data) => {
-                if started.expects_trailers() {
-                    if let Err(err) = started.record_streaming_body(len, false) {
-                        actions.push(actions::ResponseAction::AbortIncomplete);
-                        self.state = ResponseState::Aborted;
-                        return Err(err);
-                    }
-                    actions.push(started.take_start_action());
+        if expects_trailers {
+            if let Some(expected) = start.declared_content_length() {
+                let mut check = StreamLengthCheck { expected, sent: 0 };
+                if let Err(err) = check.record(len, false) {
+                    actions.push(actions::ResponseAction::AbortIncomplete);
+                    self.state = ResponseState::Aborted;
+                    return Err(err);
+                }
+            }
+            actions.push(actions::ResponseAction::Start {
+                start,
+                expects_trailers: true,
+            });
+            match source {
+                http::pathsend::PathSource::Buffered(data) => {
                     if !data.is_empty() {
                         actions.push(actions::ResponseAction::Body(actions::ResponseBody::new(
                             data.into(),
                         )));
                     }
-                    self.state = ResponseState::waiting_for_trailers();
-                } else {
-                    let body = if data.is_empty() {
-                        actions::FinalResponseBody::Empty
-                    } else {
-                        actions::FinalResponseBody::Bytes(actions::ResponseBody::new(data.into()))
-                    };
-                    self.state = complete_response(actions, &mut started, body);
-                }
-            },
-            http::pathsend::PathSource::File(file) => {
-                if started.expects_trailers() {
-                    if let Err(err) = started.record_streaming_body(len, false) {
-                        actions.push(actions::ResponseAction::AbortIncomplete);
-                        self.state = ResponseState::Aborted;
-                        return Err(err);
-                    }
-                    actions.push(started.take_start_action());
+                },
+                http::pathsend::PathSource::File(file) => {
                     actions.push(actions::ResponseAction::File(actions::FileSegment::new(
                         file, 0, len, None,
                     )));
-                    self.state = ResponseState::waiting_for_trailers();
-                } else {
-                    self.state = complete_response(
-                        actions,
-                        &mut started,
-                        actions::FinalResponseBody::File(actions::FileSegment::new(
-                            file, 0, len, None,
-                        )),
-                    );
-                }
-            },
+                },
+            }
+            self.state = ResponseState::waiting_for_trailers();
+            return Ok(());
         }
+
+        let body = match source {
+            // Preloaded files travel the ordinary body path (vectored
+            // chunk emission downstream); the file is already closed.
+            http::pathsend::PathSource::Buffered(data) if data.is_empty() => {
+                actions::FinalResponseBody::Empty
+            },
+            http::pathsend::PathSource::Buffered(data) => {
+                actions::FinalResponseBody::Bytes(actions::ResponseBody::new(data.into()))
+            },
+            http::pathsend::PathSource::File(file) => {
+                actions::FinalResponseBody::File(actions::FileSegment::new(file, 0, len, None))
+            },
+        };
+        actions.push(actions::ResponseAction::Final { start, body });
+        self.state = ResponseState::Complete;
         Ok(())
     }
 
@@ -557,14 +554,14 @@ impl ResponseController {
             ResponseState::WaitingForStart => {
                 Err(error::HttpResponseError::EarlyHintBeforeStart.into_error())
             },
-            ResponseState::Started(started) => match started.body {
+            ResponseState::Started(started) => match started.phase {
                 // Final headers are still uncommitted, so an interim block is
                 // still legal on the wire.
-                StartedBody::Unsent { .. } | StartedBody::SuppressingHead { .. } => {
+                StartedPhase::Unsent { .. } | StartedPhase::Suppressing { .. } => {
                     actions.push(actions::ResponseAction::EarlyHint(links));
                     Ok(())
                 },
-                StartedBody::Streaming { .. } => Ok(()),
+                StartedPhase::Streaming { .. } => Ok(()),
             },
             // Every state below has already committed the final HEADERS. RFC
             // 9113 8.1 forbids another non-END_STREAM HEADERS block after them
@@ -625,40 +622,42 @@ impl ResponseController {
                     Ok(()) => error::HttpResponseError::AppReturnedWithoutStartingResponse.err(),
                 }
             },
-            (ResponseState::Started(started), Ok(()))
-                if matches!(started.body, StartedBody::Unsent {
-                    expects_trailers: false
-                }) =>
-            {
+            (
+                ResponseState::Started(StartedResponse {
+                    expects_trailers: false,
+                    phase: StartedPhase::Unsent { start, payload },
+                }),
+                Ok(()),
+            ) => {
                 // An application that sends only `http.response.start` and
                 // returns still described a representation if its status can
                 // carry one: a HEAD or 304 declaring `Content-Length: 7` keeps
                 // it here, exactly as it would had a body event followed.
-                let action = if self.payload.suppresses_body() {
-                    let described = started.start.declared_content_length();
-                    actions::FinalResponseBody::Suppressed {
-                        len: self.payload.described_len(described, 0),
-                    }
-                } else {
-                    actions::FinalResponseBody::Empty
+                let body = match payload {
+                    ResponsePayload::Suppressed(mode) => {
+                        let described = start.declared_content_length();
+                        actions::FinalResponseBody::Suppressed {
+                            len: mode.described_len(described, 0),
+                        }
+                    },
+                    ResponsePayload::Send => actions::FinalResponseBody::Empty,
                 };
-                actions.push(started.into_final_action(action));
+                actions.push(actions::ResponseAction::Final { start, body });
                 Ok(())
             },
-            (ResponseState::Started(started), Ok(()))
-                if matches!(started.body, StartedBody::SuppressingHead {
+            (
+                ResponseState::Started(StartedResponse {
                     expects_trailers: false,
-                    ..
-                }) =>
-            {
-                let StartedBody::SuppressingHead { len, .. } = started.body else {
-                    unreachable!()
-                };
-                let described = started.start.declared_content_length();
-                let len = self.payload.described_len(described, len);
-                actions.push(
-                    started.into_final_action(actions::FinalResponseBody::Suppressed { len }),
-                );
+                    phase: StartedPhase::Suppressing { start, mode, len },
+                }),
+                Ok(()),
+            ) => {
+                let described = start.declared_content_length();
+                let len = mode.described_len(described, len);
+                actions.push(actions::ResponseAction::Final {
+                    start,
+                    body: actions::FinalResponseBody::Suppressed { len },
+                });
                 Ok(())
             },
             (ResponseState::Started(_) | ResponseState::WaitingForTrailers { .. }, Ok(())) => {
@@ -692,13 +691,25 @@ impl ResponseController {
     }
 }
 
-fn complete_response(
+fn finish_or_continue_streaming(
     actions: &mut actions::ResponseActions,
-    started: &mut StartedResponse,
-    body: actions::FinalResponseBody,
+    expects_trailers: bool,
+    length_check: Option<StreamLengthCheck>,
+    final_chunk: bool,
 ) -> ResponseState {
-    actions.push(started.take_final_action(body));
-    ResponseState::Complete
+    if final_chunk {
+        if expects_trailers {
+            ResponseState::waiting_for_trailers()
+        } else {
+            actions.push(actions::ResponseAction::Finish);
+            ResponseState::Complete
+        }
+    } else {
+        ResponseState::Started(StartedResponse {
+            expects_trailers,
+            phase: StartedPhase::Streaming { length_check },
+        })
+    }
 }
 
 #[cfg(test)]

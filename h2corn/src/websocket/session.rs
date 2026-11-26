@@ -19,7 +19,7 @@ use crate::log::WebSocketAccessLogState;
 use crate::runtime::{RequestAdmission, RequestContext, ShutdownKind, ShutdownState};
 use crate::websocket::app::start_websocket_app;
 use crate::websocket::codec::{
-    EncodedFrameHeader, MAX_CLOSE_REASON_LEN, ValidCloseCode, WebSocketCodec,
+    EncodedFrameHeader, FrameOpcode, MAX_CLOSE_REASON_LEN, ValidCloseCode, WebSocketCodec,
     encode_close_frame_into, encode_frame_header,
 };
 use crate::websocket::session::accepted::run_accepted_session;
@@ -194,7 +194,7 @@ pub(crate) enum EncodedWebSocketFrame {
 }
 
 impl EncodedWebSocketFrame {
-    pub(crate) fn segmented(opcode: u8, payload: PayloadBytes, compressed: bool) -> Self {
+    pub(crate) fn segmented(opcode: FrameOpcode, payload: PayloadBytes, compressed: bool) -> Self {
         let header = encode_frame_header(opcode, payload.len(), compressed);
         Self::Segmented { header, payload }
     }

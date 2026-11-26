@@ -76,14 +76,12 @@ impl<T, const N: usize> InlineFifo<T, N> {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-        self.items
+        let live = self
+            .items
             .get(self.front..)
-            .expect("the front remains within the queue")
-            .iter()
-            .map(|item| {
-                // SAFETY: the sliced live range is exactly the initialized range.
-                unsafe { item.assume_init_ref() }
-            })
+            .expect("the front remains within the queue");
+        // SAFETY: the sliced live range is exactly the initialized range.
+        unsafe { live.assume_init_ref() }.iter()
     }
 
     pub(crate) fn push_back(&mut self, item: T) {

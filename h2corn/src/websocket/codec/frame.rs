@@ -2,16 +2,16 @@ use bytes::{Bytes, BytesMut};
 
 use crate::error::{ErrorExt as _, H2CornError, WebSocketError, WebSocketProtocolError};
 use crate::http::types::BytesStr;
-use crate::websocket::codec::wire::opcode;
 use crate::websocket::codec::{
-    DecodedFrame, DecodedPeerClose, MAX_CLOSE_REASON_LEN, ValidCloseCode, WebSocketCloseCode, wire,
+    DecodedFrame, DecodedPeerClose, FrameOpcode, MAX_CLOSE_REASON_LEN, ValidCloseCode,
+    WebSocketCloseCode, wire,
 };
 use crate::websocket::deflate::PerMessageDeflateMode;
 
 pub(super) struct ParsedFrameHeader {
     pub(super) fin: bool,
     pub(super) compressed: bool,
-    pub(super) opcode: u8,
+    pub(super) opcode: FrameOpcode,
     pub(super) header_len: usize,
     pub(super) payload_len: usize,
 }
@@ -52,15 +52,20 @@ pub(super) fn parse_frame_header<M: PerMessageDeflateMode>(
         return Ok(None);
     };
 
-    let opcode = first & wire::OPCODE_MASK;
+    let raw_opcode = first & wire::OPCODE_MASK;
     // RFC 6455 section 5.5: a control frame carries at most 125 bytes and is
     // never fragmented. Enforced here, on the header alone, because the
     // decoder buffers `payload_len` bytes before it looks at a frame again —
     // a peer declaring a 64 MiB PING would otherwise be handed that much
     // memory before the frame was ever ruled out.
-    if opcode >= opcode::CLOSE && (!fin || payload_len > wire::CONTROL_FRAME_PAYLOAD_MAX_LEN) {
+    if raw_opcode >= wire::CONTROL_OPCODE_BIT
+        && (!fin || payload_len > wire::CONTROL_FRAME_PAYLOAD_MAX_LEN)
+    {
         return Err(WebSocketProtocolError::InvalidControlFrame);
     }
+    let Some(opcode) = FrameOpcode::from_wire(raw_opcode) else {
+        return Err(WebSocketProtocolError::UnsupportedOpcode);
+    };
 
     Ok(Some(ParsedFrameHeader {
         fin,
@@ -116,12 +121,12 @@ fn parse_frame_len(
 /// before its payload is buffered, so only the per-opcode payload rules are
 /// left to check here.
 pub(super) fn decode_control_frame(
-    opcode: u8,
+    opcode: FrameOpcode,
     payload: Bytes,
 ) -> Result<DecodedFrame, WebSocketProtocolError> {
     debug_assert!(payload.len() <= wire::CONTROL_FRAME_PAYLOAD_MAX_LEN);
     match opcode {
-        opcode::CLOSE => {
+        FrameOpcode::Close => {
             if payload.len() == 1 {
                 return Err(WebSocketProtocolError::CloseFramePayloadTruncated);
             }
@@ -144,13 +149,20 @@ pub(super) fn decode_control_frame(
             };
             Ok(DecodedFrame::Close(close))
         },
-        opcode::PING => Ok(DecodedFrame::Ping(payload)),
-        opcode::PONG => Ok(DecodedFrame::Pong),
-        _ => Err(WebSocketProtocolError::UnsupportedControlOpcode),
+        FrameOpcode::Ping => Ok(DecodedFrame::Ping(payload)),
+        FrameOpcode::Pong => Ok(DecodedFrame::Pong),
+        FrameOpcode::Continuation | FrameOpcode::Text | FrameOpcode::Binary => {
+            Err(WebSocketProtocolError::UnsupportedControlOpcode)
+        },
     }
 }
 
-pub(crate) fn encode_frame_into(opcode: u8, payload: &[u8], compressed: bool, out: &mut BytesMut) {
+pub(crate) fn encode_frame_into(
+    opcode: FrameOpcode,
+    payload: &[u8],
+    compressed: bool,
+    out: &mut BytesMut,
+) {
     let header = encode_frame_header(opcode, payload.len(), compressed);
     out.clear();
     out.reserve(
@@ -164,12 +176,12 @@ pub(crate) fn encode_frame_into(opcode: u8, payload: &[u8], compressed: bool, ou
 }
 
 pub(crate) const fn encode_frame_header(
-    opcode: u8,
+    opcode: FrameOpcode,
     payload_len: usize,
     compressed: bool,
 ) -> EncodedFrameHeader {
     let mut bytes = [0; wire::FRAME_HEADER_MAX_LEN];
-    bytes[0] = wire::FIN | opcode | if compressed { wire::RSV1 } else { 0x00 };
+    bytes[0] = wire::FIN | opcode.bits() | if compressed { wire::RSV1 } else { 0x00 };
     let len = match payload_len {
         len if len <= wire::INLINE_PAYLOAD_LEN_MAX => {
             bytes[1] = len as u8;
@@ -212,7 +224,7 @@ pub(crate) fn encode_close_frame_into(
             .checked_add(payload_len)
             .expect("close frame extent fits usize"),
     );
-    out.extend_from_slice(&[wire::FIN | opcode::CLOSE, payload_len as u8]);
+    out.extend_from_slice(&[wire::FIN | FrameOpcode::Close.bits(), payload_len as u8]);
     out.extend_from_slice(&code.get().to_be_bytes());
     out.extend_from_slice(reason.as_bytes());
     Ok(())
@@ -230,23 +242,23 @@ mod tests {
     use bytes::{Bytes, BytesMut};
 
     use super::{
-        DecodedFrame, DecodedPeerClose, MAX_CLOSE_REASON_LEN, decode_control_frame,
-        encode_close_frame_into, encode_frame_header, opcode, wire,
+        DecodedFrame, DecodedPeerClose, FrameOpcode, MAX_CLOSE_REASON_LEN, decode_control_frame,
+        encode_close_frame_into, encode_frame_header, wire,
     };
     use crate::websocket::close_code;
 
     #[test]
     fn segmented_frame_header_covers_all_wire_lengths_compactly() {
         assert_eq!(
-            encode_frame_header(opcode::BINARY, 125, false).as_slice(),
+            encode_frame_header(FrameOpcode::Binary, 125, false).as_slice(),
             [0x82, 125]
         );
         assert_eq!(
-            encode_frame_header(opcode::BINARY, 126, false).as_slice(),
+            encode_frame_header(FrameOpcode::Binary, 126, false).as_slice(),
             [0x82, 126, 0, 126]
         );
         assert_eq!(
-            encode_frame_header(opcode::TEXT, 0x0001_0000, true).as_slice(),
+            encode_frame_header(FrameOpcode::Text, 0x0001_0000, true).as_slice(),
             [0xC1, 127, 0, 0, 0, 0, 0, 1, 0, 0]
         );
     }
@@ -262,7 +274,7 @@ mod tests {
         let Some(&[first, second, code_high, code_low]) = frame.first_chunk::<4>() else {
             panic!("a close frame carries two header bytes and a two-byte code");
         };
-        assert_eq!(first, wire::FIN | opcode::CLOSE);
+        assert_eq!(first, wire::FIN | FrameOpcode::Close.bits());
         assert_eq!(second, (2 + MAX_CLOSE_REASON_LEN) as u8);
         assert_eq!(
             [code_high, code_low],
@@ -274,7 +286,7 @@ mod tests {
     #[test]
     fn empty_peer_close_does_not_manufacture_a_wire_code() {
         let close =
-            decode_control_frame(opcode::CLOSE, Bytes::new()).expect("empty close is valid");
+            decode_control_frame(FrameOpcode::Close, Bytes::new()).expect("empty close is valid");
         assert!(matches!(
             close,
             DecodedFrame::Close(DecodedPeerClose::Empty)

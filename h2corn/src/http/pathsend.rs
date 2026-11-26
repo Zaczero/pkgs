@@ -334,14 +334,11 @@ pub(crate) async fn open_pathsend_file(path: PathBuf) -> Result<(PathSource, usi
 }
 
 /// Read at an explicit offset without disturbing the handle's position.
-#[cfg(unix)]
 pub(crate) fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buffer, offset)
-}
-
-#[cfg(windows)]
-pub(crate) fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buffer, offset)
+    std::cfg_select! {
+        unix => std::os::unix::fs::FileExt::read_at(file, buffer, offset),
+        windows => std::os::windows::fs::FileExt::seek_read(file, buffer, offset),
+    }
 }
 
 /// Single blocking-pool hop: open the path, admit only a regular file, then

@@ -173,19 +173,18 @@ impl<'a> ForwardedParameterValue<'a> {
             .len()
             .checked_sub(1)
             .expect("a validated escape contains a backslash and its byte");
-        let mut decoded = Vec::with_capacity(capacity);
-        let mut bytes = value.bytes();
-        while let Some(byte) = bytes.next() {
-            decoded.push(if byte == b'\\' {
-                bytes
+        let mut decoded = String::with_capacity(capacity);
+        let mut chars = value.chars();
+        while let Some(ch) = chars.next() {
+            decoded.push(if ch == '\\' {
+                chars
                     .next()
-                    .expect("validated quoted-pair has an escaped byte")
+                    .expect("validated quoted-pair has an escaped character")
             } else {
-                byte
+                ch
             });
         }
-        // SAFETY: the input was UTF-8 and quoted-pair removes only ASCII backslashes.
-        Cow::Owned(unsafe { String::from_utf8_unchecked(decoded) })
+        Cow::Owned(decoded)
     }
 
     fn node(self) -> Result<Option<Cow<'a, str>>, ()> {
@@ -629,7 +628,7 @@ pub(crate) const fn configured_response_field_is_forbidden(name: &[u8]) -> bool 
         || name.eq_ignore_ascii_case(b"trailer")
 }
 
-fn percent_escapes_are_valid(value: &[u8]) -> bool {
+pub(crate) fn percent_escapes_are_valid(value: &[u8]) -> bool {
     let mut rest = value;
     while let Some(index) = memchr(b'%', rest) {
         let [b'%', high, low, suffix @ ..] = rest.split_at(index).1 else {
@@ -730,18 +729,17 @@ pub(crate) fn canonicalize_fixed_length_response_headers_with_scan(
 /// is a plain load of the kernel's cached wall clock, where `CLOCK_REALTIME`
 /// additionally reads and scales a timestamp counter. The tick granularity is
 /// still finer than the value it feeds. Every response takes this reading.
-#[cfg(target_os = "linux")]
 fn unix_seconds() -> u64 {
-    let seconds = clock_gettime(ClockId::RealtimeCoarse).tv_sec;
-    u64::try_from(seconds).unwrap_or_default()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    std::cfg_select! {
+        target_os = "linux" => {
+            let seconds = clock_gettime(ClockId::RealtimeCoarse).tv_sec;
+            u64::try_from(seconds).unwrap_or_default()
+        },
+        _ => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    }
 }
 
 fn cached_date_value() -> Bytes {

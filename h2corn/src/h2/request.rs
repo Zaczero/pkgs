@@ -7,8 +7,7 @@ use crate::error::{ErrorExt as _, H2CornError, H2Error};
 use crate::h2_frame::{self, ErrorCode, RawFrame, StreamId};
 use crate::hpack::{DecodeBlockError, Decoder, DecoderError, HpackField};
 use crate::http::header::{
-    header_is_single_token, lowercase_header_name_is_valid, parse_content_length_header,
-    protocol_token_is_valid, request_authority_is_valid, request_path_is_valid,
+    header_is_single_token, parse_content_length_header, request_authority_is_valid,
     request_scheme_is_valid, trailer_field_name_is_forbidden,
 };
 use crate::http::header_meta::RequestHeaderMeta;
@@ -267,37 +266,25 @@ impl RequestHeadBuilder {
                     .map_err(RequestHeadError::stream_protocol)
             },
             b"scheme" => {
-                if !request_scheme_is_valid(value.as_ref()) {
-                    return Err(RequestHeadError::stream_protocol(
-                        H2Error::InvalidRequestScheme,
-                    ));
-                }
-                // SAFETY: `request_scheme_is_valid` restricts schemes to ASCII.
-                let value = unsafe { BytesStr::from_validated_ascii(value) };
+                let value = BytesStr::from_valid_scheme(value).ok_or_else(|| {
+                    RequestHeadError::stream_protocol(H2Error::InvalidRequestScheme)
+                })?;
                 push_request_pseudo(&mut self.scheme, self.section, value)
                     .map_err(RequestHeadError::stream_protocol)
             },
             b"authority" => {
-                if !request_authority_is_valid(value.as_ref()) {
-                    return Err(RequestHeadError::stream_protocol(
-                        H2Error::InvalidRequestAuthority,
-                    ));
-                }
-                // SAFETY: `request_authority_is_valid` restricts authorities to ASCII.
-                let value = unsafe { BytesStr::from_validated_ascii(value) };
+                let value = BytesStr::from_valid_authority(value).ok_or_else(|| {
+                    RequestHeadError::stream_protocol(H2Error::InvalidRequestAuthority)
+                })?;
                 push_request_pseudo(&mut self.authority, self.section, value)
                     .map_err(RequestHeadError::stream_protocol)
             },
             b"path" => push_request_pseudo(&mut self.path, self.section, value)
                 .map_err(RequestHeadError::stream_protocol),
             b"protocol" => {
-                if !protocol_token_is_valid(value.as_ref()) {
-                    return Err(RequestHeadError::stream_protocol(
-                        H2Error::InvalidRequestPseudoField,
-                    ));
-                }
-                // SAFETY: `protocol_token_is_valid` restricts tokens to ASCII.
-                let value = unsafe { Protocol::from_validated_ascii(value) };
+                let value = Protocol::from_valid_token(value).ok_or_else(|| {
+                    RequestHeadError::stream_protocol(H2Error::InvalidRequestPseudoField)
+                })?;
                 push_request_pseudo(&mut self.protocol, self.section, value)
                     .map_err(RequestHeadError::stream_protocol)
             },
@@ -433,11 +420,8 @@ impl RequestHeadBuilder {
                 let path = self.path.take().ok_or(H2Error::MissingRequestPath)?;
                 let scheme = self.resolve_scheme(scheme);
                 debug_assert!(request_scheme_is_valid(scheme.as_ref()));
-                if !request_path_is_valid(&method, path.as_ref()) {
-                    return Err(H2Error::InvalidRequestPath);
-                }
-                // SAFETY: `request_path_is_valid` restricts request paths to ASCII.
-                let path = unsafe { BytesStr::from_validated_ascii(path) };
+                let path =
+                    BytesStr::from_valid_path(&method, path).ok_or(H2Error::InvalidRequestPath)?;
                 RequestTarget::normal(scheme, path)
             },
             (false, Some(_)) => return Err(H2Error::ProtocolOnNonConnect),
@@ -464,11 +448,8 @@ impl RequestHeadBuilder {
                     .ok_or(H2Error::MissingConnectAuthority)?;
                 debug_assert!(request_scheme_is_valid(scheme.as_ref()));
                 debug_assert!(request_authority_is_valid(authority.as_ref()));
-                if !request_path_is_valid(&method, path.as_ref()) {
-                    return Err(H2Error::InvalidRequestPath);
-                }
-                // SAFETY: `request_path_is_valid` restricts request paths to ASCII.
-                let path = unsafe { BytesStr::from_validated_ascii(path) };
+                let path =
+                    BytesStr::from_valid_path(&method, path).ok_or(H2Error::InvalidRequestPath)?;
                 RequestTarget::extended_connect(
                     RequestAuthority::new(authority),
                     protocol,
@@ -525,9 +506,10 @@ fn validate_regular_h2_field(
     // exact classification before scanning the generic-name path; unknown
     // names, including every upper-case spelling, still require the full H2
     // lower-case validation below.
-    let known_name = KnownRequestHeaderName::from_bytes(name.as_ref());
-    if (known_name.is_none() && !lowercase_header_name_is_valid(name.as_ref()))
-        || !header_value_is_valid(value.as_ref())
+    let Some((known_name, name)) = BytesStr::from_valid_h2_header_name(name) else {
+        return Err(H2Error::InvalidRequestField);
+    };
+    if !header_value_is_valid(value.as_ref())
         || value
             .first()
             .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
@@ -537,8 +519,6 @@ fn validate_regular_h2_field(
     {
         return Err(H2Error::InvalidRequestField);
     }
-    // SAFETY: a valid HTTP field name is an ASCII token.
-    let name = unsafe { BytesStr::from_validated_ascii(name) };
     match known_name {
         Some(
             KnownRequestHeaderName::Connection
@@ -690,9 +670,10 @@ pub(super) fn decode_discarded_header_block(
     block: Bytes,
 ) -> Result<(), DecoderError> {
     let mut bytes = block;
-    match decoder.decode_block(&mut bytes, |_| Ok::<(), ()>(())) {
-        Ok(()) | Err(DecodeBlockError::Rejected(())) => Ok(()),
+    match decoder.decode_block(&mut bytes, |_| Ok::<(), !>(())) {
+        Ok(()) => Ok(()),
         Err(DecodeBlockError::Compression(err)) => Err(err),
+        Err(DecodeBlockError::Rejected(never)) => never,
     }
 }
 

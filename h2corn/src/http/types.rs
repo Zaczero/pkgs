@@ -67,8 +67,9 @@ use pyo3::pybacked::PyBackedBytes;
 use smallvec::SmallVec;
 
 use crate::http::header::{
-    protocol_is_websocket, request_authority_is_valid, request_header_name_needs_lowercase,
-    trailer_field_name_is_forbidden,
+    lowercase_header_name_is_valid, protocol_is_websocket, protocol_token_is_valid,
+    request_authority_is_valid, request_header_name_needs_lowercase, request_path_is_valid,
+    request_scheme_is_valid, trailer_field_name_is_forbidden,
 };
 use crate::http::header_meta::RequestHeaderMeta;
 use crate::http::header_value::header_value_is_valid;
@@ -89,27 +90,32 @@ const fn request_header_name_bytes_are_valid(name: &[u8]) -> bool {
 
 macro_rules! known_request_header_names {
     ($($first:literal => { $(($variant:ident, $name:literal)),+ $(,)? }),+ $(,)?) => {
-        const _: () = {
-            $($(
-                assert!(!$name.is_empty());
-                assert!($name[0] == $first);
-                assert!(request_header_name_bytes_are_valid($name));
-            )+)+
-        };
-
         #[repr(u8)]
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub(crate) enum KnownRequestHeaderName {
             $($($variant),+),+
         }
 
+        const _: () = {
+            $($(
+                let bytes = KnownRequestHeaderName::$variant.as_bytes();
+                assert!(matches!(bytes.first(), Some(&$first)));
+                assert!(request_header_name_bytes_are_valid(bytes));
+            )+)+
+        };
+
         impl KnownRequestHeaderName {
             pub(crate) const COUNT: usize = [$( $(Self::$variant),+ ),+].len();
             pub(crate) const ALL: [Self; Self::COUNT] = [$( $(Self::$variant),+ ),+];
 
+            #[expect(
+                non_upper_case_globals,
+                reason = "match pattern constants mirror header variant names"
+            )]
             pub(crate) const fn from_bytes(name: &[u8]) -> Option<Self> {
+                $($(const $variant: &[u8] = KnownRequestHeaderName::$variant.as_bytes();)+)+
                 match name {
-                    $($($name => Some(Self::$variant),)+)+
+                    $($($variant => Some(Self::$variant),)+)+
                     _ => None,
                 }
             }
@@ -119,7 +125,7 @@ macro_rules! known_request_header_names {
                     $(
                     Some($first) => {
                         $(
-                        if name.eq_ignore_ascii_case($name) {
+                        if name.eq_ignore_ascii_case(Self::$variant.as_bytes()) {
                             return Some(Self::$variant);
                         }
                         )+
@@ -130,15 +136,14 @@ macro_rules! known_request_header_names {
                 }
             }
 
-            pub(crate) const fn as_bytes(self) -> &'static [u8] {
+            pub(crate) const fn as_str(self) -> &'static str {
                 match self {
                     $($(Self::$variant => $name,)+)+
                 }
             }
 
-            pub(crate) const fn as_str(self) -> &'static str {
-                // SAFETY: all names are ASCII byte literals.
-                unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+            pub(crate) const fn as_bytes(self) -> &'static [u8] {
+                self.as_str().as_bytes()
             }
         }
     };
@@ -311,12 +316,28 @@ impl BytesStr {
         Self::from_static_bytes(value.as_bytes())
     }
 
-    /// # Safety
-    ///
-    /// `value` must contain only ASCII bytes.
-    pub(crate) unsafe fn from_validated_ascii(value: Bytes) -> Self {
-        debug_assert!(value.iter().all(u8::is_ascii));
-        Self(value)
+    pub(crate) fn from_valid_scheme(value: Bytes) -> Option<Self> {
+        request_scheme_is_valid(value.as_ref()).then_some(Self(value))
+    }
+
+    pub(crate) fn from_valid_authority(value: Bytes) -> Option<Self> {
+        request_authority_is_valid(value.as_ref()).then_some(Self(value))
+    }
+
+    pub(crate) fn from_valid_path(method: &Method, value: Bytes) -> Option<Self> {
+        request_path_is_valid(method, value.as_ref()).then_some(Self(value))
+    }
+
+    pub(crate) fn from_valid_token(value: Bytes) -> Option<Self> {
+        protocol_token_is_valid(value.as_ref()).then_some(Self(value))
+    }
+
+    pub(crate) fn from_valid_h2_header_name(
+        value: Bytes,
+    ) -> Option<(Option<KnownRequestHeaderName>, Self)> {
+        let known = KnownRequestHeaderName::from_bytes(value.as_ref());
+        (known.is_some() || lowercase_header_name_is_valid(value.as_ref()))
+            .then_some((known, Self(value)))
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -588,65 +609,65 @@ impl RequestTarget {
 
 known_request_header_names! {
     b'a' => {
-        (Accept, b"accept"),
-        (AcceptEncoding, b"accept-encoding"),
-        (AcceptLanguage, b"accept-language"),
-        (Authorization, b"authorization"),
+        (Accept, "accept"),
+        (AcceptEncoding, "accept-encoding"),
+        (AcceptLanguage, "accept-language"),
+        (Authorization, "authorization"),
     },
     b'c' => {
-        (CacheControl, b"cache-control"),
-        (Connection, b"connection"),
-        (ContentLength, b"content-length"),
-        (ContentType, b"content-type"),
-        (Cookie, b"cookie"),
+        (CacheControl, "cache-control"),
+        (Connection, "connection"),
+        (ContentLength, "content-length"),
+        (ContentType, "content-type"),
+        (Cookie, "cookie"),
     },
     b'e' => {
-        (Expect, b"expect"),
+        (Expect, "expect"),
     },
     b'f' => {
-        (Forwarded, b"forwarded"),
+        (Forwarded, "forwarded"),
     },
     b'h' => {
-        (Host, b"host"),
-        (Http2Settings, b"http2-settings"),
+        (Host, "host"),
+        (Http2Settings, "http2-settings"),
     },
     b'i' => {
-        (IfModifiedSince, b"if-modified-since"),
-        (IfNoneMatch, b"if-none-match"),
+        (IfModifiedSince, "if-modified-since"),
+        (IfNoneMatch, "if-none-match"),
     },
     b'k' => {
-        (KeepAlive, b"keep-alive"),
+        (KeepAlive, "keep-alive"),
     },
     b'o' => {
-        (Origin, b"origin"),
+        (Origin, "origin"),
     },
     b'p' => {
-        (Pragma, b"pragma"),
-        (ProxyConnection, b"proxy-connection"),
+        (Pragma, "pragma"),
+        (ProxyConnection, "proxy-connection"),
     },
     b'r' => {
-        (Referer, b"referer"),
+        (Referer, "referer"),
     },
     b's' => {
-        (SecWebSocketVersion, b"sec-websocket-version"),
-        (SecWebSocketKey, b"sec-websocket-key"),
-        (SecWebSocketProtocol, b"sec-websocket-protocol"),
-        (SecWebSocketExtensions, b"sec-websocket-extensions"),
+        (SecWebSocketVersion, "sec-websocket-version"),
+        (SecWebSocketKey, "sec-websocket-key"),
+        (SecWebSocketProtocol, "sec-websocket-protocol"),
+        (SecWebSocketExtensions, "sec-websocket-extensions"),
     },
     b't' => {
-        (Te, b"te"),
-        (TransferEncoding, b"transfer-encoding"),
+        (Te, "te"),
+        (TransferEncoding, "transfer-encoding"),
     },
     b'u' => {
-        (Upgrade, b"upgrade"),
-        (UserAgent, b"user-agent"),
+        (Upgrade, "upgrade"),
+        (UserAgent, "user-agent"),
     },
     b'x' => {
-        (XForwardedFor, b"x-forwarded-for"),
-        (XForwardedProto, b"x-forwarded-proto"),
-        (XForwardedHost, b"x-forwarded-host"),
-        (XForwardedPort, b"x-forwarded-port"),
-        (XForwardedPrefix, b"x-forwarded-prefix"),
+        (XForwardedFor, "x-forwarded-for"),
+        (XForwardedProto, "x-forwarded-proto"),
+        (XForwardedHost, "x-forwarded-host"),
+        (XForwardedPort, "x-forwarded-port"),
+        (XForwardedPrefix, "x-forwarded-prefix"),
     },
 }
 
@@ -746,13 +767,17 @@ pub(crate) struct H1RequestHeaders {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum H1HeaderName {
+    Known(KnownRequestHeaderName),
+    Head { start: u32, end: u32 },
+    Auxiliary { start: u32, end: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
 struct H1RequestHeader {
-    name_start: u32,
-    name_end: u32,
+    name: H1HeaderName,
     value_start: u32,
     value_end: u32,
-    known_name: Option<KnownRequestHeaderName>,
-    name_auxiliary: bool,
 }
 
 impl Default for RequestHeaders {
@@ -856,25 +881,22 @@ fn push_h1_request_header(
             None
         }
     });
-    let (name_start, name_end, name_auxiliary) = if known_name.is_some() {
-        (0, 0, false)
+    let header_name = if let Some(known) = known_name {
+        H1HeaderName::Known(known)
     } else if needs_lowercase {
         let start = u32::try_from(auxiliary.len()).map_err(|_| ())?;
         auxiliary.extend(name.iter().map(u8::to_ascii_lowercase));
         let end = u32::try_from(auxiliary.len()).map_err(|_| ())?;
-        (start, end, true)
+        H1HeaderName::Auxiliary { start, end }
     } else {
         let (start, end) = slice_range(head, name).ok_or(())?;
-        (start, end, false)
+        H1HeaderName::Head { start, end }
     };
     let (value_start, value_end) = slice_range(head, value).ok_or(())?;
     fields.push(H1RequestHeader {
-        name_start,
-        name_end,
+        name: header_name,
         value_start,
         value_end,
-        known_name,
-        name_auxiliary,
     });
     Ok(known_name)
 }
@@ -917,22 +939,26 @@ impl H1RequestHeaders {
     }
 
     fn view(&self, field: H1RequestHeader) -> RequestHeaderRef<'_> {
-        let name = field.known_name.map_or_else(
-            || {
-                let source = if field.name_auxiliary {
-                    self.auxiliary.as_slice()
-                } else {
-                    self.head.as_ref()
-                };
-                let bytes = source
-                    .get(field.name_start as usize..field.name_end as usize)
+        let name = match field.name {
+            H1HeaderName::Known(known) => RequestHeaderNameRef::Known(known),
+            H1HeaderName::Head { start, end } => {
+                let bytes = self
+                    .head
+                    .get(start as usize..end as usize)
+                    .unwrap_or_default();
+                // SAFETY: HTTP header-name validation restricts names to ASCII.
+                RequestHeaderNameRef::Other(unsafe { str::from_utf8_unchecked(bytes) })
+            },
+            H1HeaderName::Auxiliary { start, end } => {
+                let bytes = self
+                    .auxiliary
+                    .get(start as usize..end as usize)
                     .unwrap_or_default();
                 // SAFETY: HTTP header-name validation restricts names to ASCII,
                 // and optional normalization only lowercases those ASCII bytes.
                 RequestHeaderNameRef::Other(unsafe { str::from_utf8_unchecked(bytes) })
             },
-            RequestHeaderNameRef::Known,
-        );
+        };
         RequestHeaderRef {
             name,
             value: self
@@ -1199,12 +1225,8 @@ impl RequestHead {
 pub(crate) struct Protocol(BytesStr);
 
 impl Protocol {
-    /// # Safety
-    ///
-    /// `bytes` must contain only ASCII bytes.
-    pub(crate) unsafe fn from_validated_ascii(bytes: Bytes) -> Self {
-        // SAFETY: caller guarantees `bytes` contains only ASCII bytes.
-        Self(unsafe { BytesStr::from_validated_ascii(bytes) })
+    pub(crate) fn from_valid_token(bytes: Bytes) -> Option<Self> {
+        BytesStr::from_valid_token(bytes).map(Self)
     }
 
     /// Returns a str representation of the header.

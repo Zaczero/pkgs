@@ -19,16 +19,53 @@ pub(crate) mod close_code {
     pub(crate) const SERVICE_RESTART: WebSocketCloseCode = WebSocketCloseCode::new(1012).unwrap();
 }
 
-mod wire {
-    pub(in crate::websocket::codec) mod opcode {
-        pub(crate) const CONTINUATION: u8 = 0x0;
-        pub(crate) const TEXT: u8 = 0x1;
-        pub(crate) const BINARY: u8 = 0x2;
-        pub(crate) const CLOSE: u8 = 0x8;
-        pub(crate) const PING: u8 = 0x9;
-        pub(crate) const PONG: u8 = 0xA;
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DataOpcode {
+    Text = 0x1,
+    Binary = 0x2,
+}
+
+impl DataOpcode {
+    pub(crate) const fn frame_opcode(self) -> FrameOpcode {
+        match self {
+            Self::Text => FrameOpcode::Text,
+            Self::Binary => FrameOpcode::Binary,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FrameOpcode {
+    Continuation = 0x0,
+    Text = 0x1,
+    Binary = 0x2,
+    Close = 0x8,
+    Ping = 0x9,
+    Pong = 0xA,
+}
+
+impl FrameOpcode {
+    pub(crate) const fn from_wire(raw: u8) -> Option<Self> {
+        match raw {
+            0x0 => Some(Self::Continuation),
+            0x1 => Some(Self::Text),
+            0x2 => Some(Self::Binary),
+            0x8 => Some(Self::Close),
+            0x9 => Some(Self::Ping),
+            0xA => Some(Self::Pong),
+            _ => None,
+        }
     }
 
+    pub(crate) const fn bits(self) -> u8 {
+        self as u8
+    }
+}
+
+mod wire {
+    pub(super) const CONTROL_OPCODE_BIT: u8 = 0x8;
     pub(super) const FIN: u8 = 0x80;
     pub(super) const RSV1: u8 = 0x40;
     pub(super) const RSV23: u8 = 0x30;

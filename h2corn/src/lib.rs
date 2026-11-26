@@ -43,12 +43,15 @@ mod tls;
 mod websocket;
 
 // Sanitizers must observe allocation lifetimes and allocator synchronization.
-#[cfg(not(any(miri, sanitize = "address", sanitize = "thread")))]
-#[global_allocator]
-static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-#[cfg(any(miri, sanitize = "address", sanitize = "thread"))]
-use mimalloc as _;
+std::cfg_select! {
+    any(miri, sanitize = "address", sanitize = "thread") => {
+        use mimalloc as _;
+    },
+    _ => {
+        #[global_allocator]
+        static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+    },
+}
 use pyo3::prelude::*;
 
 #[pymodule]

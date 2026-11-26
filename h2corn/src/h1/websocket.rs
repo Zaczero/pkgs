@@ -336,7 +336,11 @@ mod tests {
         let payload_ptr = payload.as_ptr();
         let frames = [
             EncodedWebSocketFrame::Contiguous(Bytes::from_static(b"\x89\x00")),
-            EncodedWebSocketFrame::segmented(0x2, PayloadBytes::from(payload), false),
+            EncodedWebSocketFrame::segmented(
+                crate::websocket::FrameOpcode::Binary,
+                PayloadBytes::from(payload),
+                false,
+            ),
         ];
         assert_eq!(frames[1].segments().1.unwrap().as_ptr(), payload_ptr);
 

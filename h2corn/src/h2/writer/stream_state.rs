@@ -268,6 +268,7 @@ pub(super) enum ResponseWriteState {
     Open {
         body: StreamBodyState,
         trailers: Option<ResponseTrailers>,
+        pending_body_since: Option<Instant>,
     },
     Closed,
 }
@@ -277,7 +278,6 @@ pub(super) struct StreamWriteState {
     pub(super) send_window: i32,
     pub(super) timeout_response_stall: Option<std::time::Duration>,
     pub(super) scheduled: bool,
-    pending_body_since: Option<Instant>,
     response: ResponseWriteState,
 }
 
@@ -288,7 +288,6 @@ impl StreamWriteState {
                 .expect("HTTP/2 stream send windows fit the signed 31-bit domain"),
             timeout_response_stall: None,
             scheduled: false,
-            pending_body_since: None,
             response: ResponseWriteState::AwaitingHeaders,
         }
     }
@@ -303,6 +302,7 @@ impl StreamWriteState {
             ResponseWriteState::Open {
                 body: StreamBodyState::Idle,
                 trailers: None,
+                pending_body_since: None,
             }
         };
         Ok(())
@@ -314,7 +314,7 @@ impl StreamWriteState {
 
     pub(super) fn has_pending_output(&self) -> bool {
         match &self.response {
-            ResponseWriteState::Open { body, trailers } => {
+            ResponseWriteState::Open { body, trailers, .. } => {
                 body.has_pending_output() || trailers.is_some()
             },
             ResponseWriteState::AwaitingHeaders | ResponseWriteState::Closed => false,
@@ -353,12 +353,16 @@ impl StreamWriteState {
 
     pub(super) fn restore_body(&mut self, body: StreamBodyState) {
         match &mut self.response {
-            ResponseWriteState::Open { body: current, .. } => {
+            ResponseWriteState::Open {
+                body: current,
+                pending_body_since,
+                ..
+            } => {
                 *current = body.normalized();
                 if current.is_idle() {
-                    self.pending_body_since = None;
-                } else if self.pending_body_since.is_none() {
-                    self.pending_body_since = Some(Instant::now());
+                    *pending_body_since = None;
+                } else if pending_body_since.is_none() {
+                    *pending_body_since = Some(Instant::now());
                 }
             },
             ResponseWriteState::AwaitingHeaders | ResponseWriteState::Closed => {},
@@ -366,16 +370,28 @@ impl StreamWriteState {
     }
 
     pub(super) const fn pending_body_since(&self) -> Option<Instant> {
-        self.pending_body_since
+        match &self.response {
+            ResponseWriteState::Open {
+                pending_body_since, ..
+            } => *pending_body_since,
+            ResponseWriteState::AwaitingHeaders | ResponseWriteState::Closed => None,
+        }
     }
 
     pub(super) fn note_body_progress(&mut self, now: Instant) {
-        self.pending_body_since = self.has_pending_output().then_some(now);
+        if let ResponseWriteState::Open {
+            body,
+            trailers,
+            pending_body_since,
+        } = &mut self.response
+        {
+            *pending_body_since = (body.has_pending_output() || trailers.is_some()).then_some(now);
+        }
     }
 
     pub(super) const fn take_trailers_if_body_idle(&mut self) -> Option<ResponseTrailers> {
         match &mut self.response {
-            ResponseWriteState::Open { body, trailers } if body.is_idle() => trailers.take(),
+            ResponseWriteState::Open { body, trailers, .. } if body.is_idle() => trailers.take(),
             ResponseWriteState::Open { .. }
             | ResponseWriteState::AwaitingHeaders
             | ResponseWriteState::Closed => None,
@@ -459,7 +475,11 @@ impl StreamWriteState {
         match &mut self.response {
             ResponseWriteState::AwaitingHeaders => before_headers.err(),
             ResponseWriteState::Closed => on_closed.err(),
-            ResponseWriteState::Open { body, .. } => {
+            ResponseWriteState::Open {
+                body,
+                pending_body_since,
+                ..
+            } => {
                 let was_idle = body.is_idle();
                 match body {
                     StreamBodyState::Idle => {
@@ -470,7 +490,7 @@ impl StreamWriteState {
                     StreamBodyState::Body(queue) => queue.push_back(item),
                 }
                 if was_idle {
-                    self.pending_body_since = Some(Instant::now());
+                    *pending_body_since = Some(Instant::now());
                 }
                 Ok(())
             },

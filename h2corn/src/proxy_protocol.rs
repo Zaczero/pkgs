@@ -8,7 +8,7 @@ use atoi_simd::parse_pos;
 use memchr::memmem;
 use tokio::io::AsyncRead;
 use zerocopy::byteorder::network_endian::U16;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Ref, Unaligned};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::config::ProxyConfig;
 use crate::error::{ConfigError, ErrorExt as _, H2CornError, ProxyError};
@@ -284,8 +284,7 @@ where
     let Some(header_bytes) = reader.read_chunk::<PROXY_V2_HEADER_LEN>().await? else {
         return ProxyError::ClosedWhileReadingProxyV2Header.err();
     };
-    let header = Ref::<_, ProxyV2Header>::from_bytes(header_bytes.as_slice())
-        .map_err(|_| ProxyError::InvalidProxyV2Header)?;
+    let header: &ProxyV2Header = zerocopy::transmute_ref!(header_bytes);
     let payload_len = usize::from(header.payload_len.get());
     let total_len = PROXY_V2_HEADER_LEN + payload_len;
     let Some(frame) = reader.read_prefix(total_len).await? else {
@@ -481,12 +480,8 @@ fn find_crlf(buffer: &[u8]) -> Option<usize> {
 }
 
 fn parse_proxy_v2(frame: &[u8]) -> Result<Option<ProxyInfo>, H2CornError> {
-    let header = Ref::<_, ProxyV2Header>::from_bytes(
-        frame
-            .get(..size_of::<ProxyV2Header>())
-            .ok_or(ProxyError::InvalidProxyV2Header)?,
-    )
-    .map_err(|_| ProxyError::InvalidProxyV2Header)?;
+    let (header, payload) =
+        ProxyV2Header::ref_from_prefix(frame).map_err(|_| ProxyError::InvalidProxyV2Header)?;
     if header.sig != PROXY_V2_SIG {
         return ProxyError::InvalidProxyV2Header.err();
     }
@@ -499,11 +494,7 @@ fn parse_proxy_v2(frame: &[u8]) -> Result<Option<ProxyInfo>, H2CornError> {
     let family = header.family_transport >> 4;
     let transport = header.family_transport & 0x0F;
     let payload_len = usize::from(header.payload_len.get());
-    if frame.len()
-        != size_of::<ProxyV2Header>()
-            .checked_add(payload_len)
-            .expect("u16 PROXY payload and fixed header fit usize")
-    {
+    if payload.len() != payload_len {
         return ProxyError::TruncatedProxyV2Header.err();
     }
     match command {
@@ -525,12 +516,9 @@ fn parse_proxy_v2(frame: &[u8]) -> Result<Option<ProxyInfo>, H2CornError> {
         return ProxyError::UnsupportedProxyV2Transport.err();
     }
 
-    let payload = frame
-        .get(PROXY_V2_HEADER_LEN..)
-        .expect("the validated frame contains its header");
     match family {
         0x1 => {
-            let (addrs, _) = Ref::<_, ProxyV2Ipv4Addrs>::from_prefix(payload)
+            let (addrs, _) = ProxyV2Ipv4Addrs::ref_from_prefix(payload)
                 .map_err(|_| ProxyError::InvalidProxyV2Ipv4Payload)?;
             Ok(Some(proxy_v2_info(
                 IpAddr::V4(Ipv4Addr::from(addrs.client_ip)),
@@ -540,7 +528,7 @@ fn parse_proxy_v2(frame: &[u8]) -> Result<Option<ProxyInfo>, H2CornError> {
             )?))
         },
         0x2 => {
-            let (addrs, _) = Ref::<_, ProxyV2Ipv6Addrs>::from_prefix(payload)
+            let (addrs, _) = ProxyV2Ipv6Addrs::ref_from_prefix(payload)
                 .map_err(|_| ProxyError::InvalidProxyV2Ipv6Payload)?;
             Ok(Some(proxy_v2_info(
                 IpAddr::V6(Ipv6Addr::from(addrs.client_ip)),

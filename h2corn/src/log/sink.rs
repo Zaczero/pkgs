@@ -28,7 +28,6 @@
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::{Read as _, Write as _};
-    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixStream;
 
     use super::{CAPACITY, LogSink, fd_is_regular_file};
@@ -46,7 +45,7 @@ mod tests {
     ) {
         let sink = LogSink::new();
         let mut output = tempfile::NamedTempFile::new().unwrap();
-        assert!(fd_is_regular_file(output.as_raw_fd()));
+        assert!(fd_is_regular_file(output.as_file()));
         let oversized = format!(
             "{{\"event\":\"request\",\"target\":\"{}\"}}\n",
             "x".repeat(CAPACITY)
@@ -101,17 +100,15 @@ mod tests {
     #[test]
     fn regular_file_is_classified_without_taking_ownership() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        assert!(fd_is_regular_file(file.as_raw_fd()));
+        assert!(fd_is_regular_file(file.as_file()));
         file.as_file().metadata().unwrap();
     }
 
     #[test]
-    fn socket_and_invalid_descriptors_are_not_regular_files() {
+    fn socket_descriptors_are_not_regular_files() {
         let (mut left, mut right) = UnixStream::pair().unwrap();
-        assert!(!fd_is_regular_file(left.as_raw_fd()));
-        assert!(!fd_is_regular_file(right.as_raw_fd()));
-        assert!(!fd_is_regular_file(-1));
-        assert!(!fd_is_regular_file(libc::c_int::MAX));
+        assert!(!fd_is_regular_file(&left));
+        assert!(!fd_is_regular_file(&right));
         left.write_all(b"alive").unwrap();
         let mut received = [0; 5];
         right.read_exact(&mut received).unwrap();
@@ -219,26 +216,17 @@ pub(crate) fn flush(timeout: Duration) {
 }
 
 fn stderr_is_regular_file() -> bool {
-    #[cfg(unix)]
-    {
-        fd_is_regular_file(libc::STDERR_FILENO)
-    }
-    #[cfg(not(unix))]
-    {
-        false
+    std::cfg_select! {
+        unix => fd_is_regular_file(io::stderr()),
+        _ => false,
     }
 }
 
 #[cfg(unix)]
-fn fd_is_regular_file(fd: libc::c_int) -> bool {
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fstat initializes stat completely when it succeeds.
-    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: the preceding successful fstat initialized every stat field.
-    let stat = unsafe { stat.assume_init() };
-    stat.st_mode & libc::S_IFMT == libc::S_IFREG
+fn fd_is_regular_file(fd: impl rustix::fd::AsFd) -> bool {
+    rustix::fs::fstat(fd).is_ok_and(|stat| {
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
+    })
 }
 
 fn drain_forever(sink: &'static LogSink) -> ! {

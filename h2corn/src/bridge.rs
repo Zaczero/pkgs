@@ -12,8 +12,8 @@ use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyList, PyString, PyWeakrefReference,
 };
-use pyo3::{PyTypeCheck, PyTypeInfo};
 use pyo3_extra::dict;
+use pyo3_extra::types::cast_exact_first;
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 /// Everything only `http.response.zerocopysend` needs, which exists only on
 /// Unix. Grouped so the extension leaves no trace in a build that cannot serve
@@ -530,7 +530,7 @@ impl<'py> AsgiMessage<'py> {
     /// descriptor.
     #[cfg(unix)]
     fn zerocopysend(&self, container: AsgiContainer) -> Result<(File, u64, usize), H2CornError> {
-        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+        use std::os::fd::RawFd;
 
         let value = Self::require(container, "file", self.file_item()?)?;
         // The spec's field is a file *object*, not a raw descriptor. A missing
@@ -556,25 +556,7 @@ impl<'py> AsgiMessage<'py> {
             field_type_error(container, "file", "fileno() returning an int", &fileno)
         })?;
 
-        // Duplicated straight from the integer. Every typed entry point would
-        // need a `BorrowedFd` first, and its safety contract cannot be honoured
-        // for a value the application chose -- `-1` panics on construction, and
-        // a stale number is simply a lie. `F_DUPFD_CLOEXEC` takes the integer,
-        // answers `EBADF` when it does not name anything, and sets
-        // close-on-exec *atomically*: a separate `fcntl` would leave a window
-        // in which a concurrently spawned process inherits the duplicate and
-        // keeps the file alive past every Rust owner.
-        //
-        // SAFETY: the descriptor is constructed only from a successful return,
-        // so it is one the kernel just handed us and nobody else owns.
-        // SAFETY: `fcntl` accepts any integer and answers `EBADF` rather than
-        // misbehaving, so passing an application-chosen value is defined.
-        let duplicated = match unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) } {
-            -1 => return Err(H2CornError::from(io::Error::last_os_error())),
-            // SAFETY: a successful return is a descriptor the kernel just
-            // created for us, so this is its sole owner.
-            duplicated => unsafe { OwnedFd::from_raw_fd(duplicated) },
-        };
+        let duplicated = crate::server::dup_raw_fd_cloexec(raw).map_err(H2CornError::from)?;
 
         let (file, size) = value.py().detach(move || {
             let metadata =
@@ -588,12 +570,9 @@ impl<'py> AsgiMessage<'py> {
             // an `O_WRONLY` or `O_PATH` descriptor fails only once the response
             // head is already committed, where the application can no longer
             // substitute a fallback.
-            // SAFETY: the descriptor is one we own and have not closed.
-            let flags = match unsafe { libc::fcntl(duplicated.as_raw_fd(), libc::F_GETFL) } {
-                -1 => return Err(H2CornError::from(io::Error::last_os_error())),
-                flags => flags,
-            };
-            if flags & libc::O_ACCMODE == libc::O_WRONLY {
+            let flags = rustix::fs::fcntl_getfl(&duplicated)
+                .map_err(|err| H2CornError::from(io::Error::from(err)))?;
+            if flags & rustix::fs::OFlags::ACCMODE == rustix::fs::OFlags::WRONLY {
                 return HttpResponseError::ZeroCopySendNotReadable.err();
             }
             let file = File::from(duplicated);
@@ -1008,9 +987,12 @@ fn build_websocket_inbound_event_ref(
     Ok(dict.into_any().unbind())
 }
 
-enum HeaderSink {
-    Application(ApplicationResponseHeaderBuilder),
-    Trailers(ResponseHeaders),
+trait HeaderSink {
+    fn push(
+        &mut self,
+        name: ResponseHeaderName,
+        value: ResponseHeaderValue,
+    ) -> Result<(), H2CornError>;
 }
 
 struct ApplicationResponseHeaderBuilder {
@@ -1018,6 +1000,8 @@ struct ApplicationResponseHeaderBuilder {
     directive: ResponseConnectionDirective,
     has_upgrade: bool,
 }
+
+struct TrailerHeaderSink(ResponseHeaders);
 
 impl ApplicationResponseHeaderBuilder {
     fn with_capacity(capacity: usize) -> Self {
@@ -1028,6 +1012,15 @@ impl ApplicationResponseHeaderBuilder {
         }
     }
 
+    fn finish(self) -> Result<(ResponseHeaders, ResponseConnectionDirective), H2CornError> {
+        if (self.directive == ResponseConnectionDirective::Upgrade) != self.has_upgrade {
+            return Err(HttpResponseError::InvalidResponseHeaderValue.into());
+        }
+        Ok((self.headers, self.directive))
+    }
+}
+
+impl HeaderSink for ApplicationResponseHeaderBuilder {
     fn push(
         &mut self,
         name: ResponseHeaderName,
@@ -1088,31 +1081,19 @@ impl ApplicationResponseHeaderBuilder {
             },
         }
     }
-
-    fn finish(self) -> Result<(ResponseHeaders, ResponseConnectionDirective), H2CornError> {
-        if (self.directive == ResponseConnectionDirective::Upgrade) != self.has_upgrade {
-            return Err(HttpResponseError::InvalidResponseHeaderValue.into());
-        }
-        Ok((self.headers, self.directive))
-    }
 }
 
-impl HeaderSink {
+impl HeaderSink for TrailerHeaderSink {
     fn push(
         &mut self,
         name: ResponseHeaderName,
         value: ResponseHeaderValue,
     ) -> Result<(), H2CornError> {
-        match self {
-            Self::Application(builder) => builder.push(name, value),
-            Self::Trailers(headers) => {
-                if trailer_field_name_is_forbidden(name.as_bytes()) {
-                    return Err(HttpResponseError::InvalidResponseTrailerField.into());
-                }
-                headers.push((name, value));
-                Ok(())
-            },
+        if trailer_field_name_is_forbidden(name.as_bytes()) {
+            return Err(HttpResponseError::InvalidResponseTrailerField.into());
         }
+        self.0.push((name, value));
+        Ok(())
     }
 }
 
@@ -1131,20 +1112,13 @@ fn parse_application_response_headers(
             .len()
             .checked_add(RESPONSE_DEFAULT_BUILTIN_SLOTS)
             .unwrap_or_else(|| list.len());
-        let mut sink =
-            HeaderSink::Application(ApplicationResponseHeaderBuilder::with_capacity(capacity));
-        if try_parse_exact_header_list(list, &mut sink)? {
-            let HeaderSink::Application(builder) = sink else {
-                unreachable!("application sink stays application")
-            };
+        let mut builder = ApplicationResponseHeaderBuilder::with_capacity(capacity);
+        if try_parse_exact_header_list(list, &mut builder)? {
             return builder.finish();
         }
     }
-    let mut sink = HeaderSink::Application(ApplicationResponseHeaderBuilder::with_capacity(0));
-    parse_header_iterable(container, &value, &mut sink)?;
-    let HeaderSink::Application(builder) = sink else {
-        unreachable!("application sink stays application")
-    };
+    let mut builder = ApplicationResponseHeaderBuilder::with_capacity(0);
+    parse_header_iterable(container, &value, &mut builder)?;
     builder.finish()
 }
 
@@ -1156,26 +1130,20 @@ fn parse_response_trailers(
         return Ok(ResponseTrailers::new());
     };
     if let Ok(list) = value.cast_exact::<PyList>() {
-        let mut sink = HeaderSink::Trailers(ResponseHeaders::with_capacity(list.len()));
+        let mut sink = TrailerHeaderSink(ResponseHeaders::with_capacity(list.len()));
         if try_parse_exact_header_list(list, &mut sink)? {
-            let HeaderSink::Trailers(headers) = sink else {
-                unreachable!("trailer sink stays trailers")
-            };
-            return Ok(ResponseTrailers::from_validated(headers));
+            return Ok(ResponseTrailers::from_validated(sink.0));
         }
     }
-    let mut sink = HeaderSink::Trailers(ResponseHeaders::new());
+    let mut sink = TrailerHeaderSink(ResponseHeaders::new());
     parse_header_iterable(container, &value, &mut sink)?;
-    let HeaderSink::Trailers(headers) = sink else {
-        unreachable!("trailer sink stays trailers")
-    };
-    Ok(ResponseTrailers::from_validated(headers))
+    Ok(ResponseTrailers::from_validated(sink.0))
 }
 
-fn parse_header_iterable(
+fn parse_header_iterable<S: HeaderSink>(
     container: AsgiContainer,
     value: &Bound<'_, PyAny>,
-    sink: &mut HeaderSink,
+    sink: &mut S,
 ) -> Result<(), H2CornError> {
     let items = value.try_iter().map_err(|_| {
         field_type_error(
@@ -1226,9 +1194,9 @@ fn parse_header_iterable(
     Ok(())
 }
 
-fn try_parse_exact_header_list(
+fn try_parse_exact_header_list<S: HeaderSink>(
     list: &Bound<'_, PyList>,
-    sink: &mut HeaderSink,
+    sink: &mut S,
 ) -> Result<bool, H2CornError> {
     for item in list.iter() {
         let Ok(tuple) = item.cast_exact::<pyo3::types::PyTuple>() else {
@@ -1338,19 +1306,6 @@ fn field_type_error(
         .and_then(|name| name.to_str().ok().map(str::to_owned))
         .unwrap_or_else(|| String::from("unknown"));
     AsgiError::invalid_field_type(container, field, expected, actual.into()).into_error()
-}
-
-fn cast_exact_first<'a, 'py, T>(
-    value: &'a Bound<'py, PyAny>,
-) -> Result<&'a Bound<'py, T>, H2CornError>
-where
-    T: PyTypeInfo + PyTypeCheck,
-{
-    value
-        .cast_exact::<T>()
-        .or_else(|_| value.cast::<T>())
-        .map_err(PyErr::from)
-        .map_err(H2CornError::from)
 }
 
 pub(crate) fn try_send_or_await<'py, T: Send + 'static>(

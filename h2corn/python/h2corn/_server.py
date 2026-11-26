@@ -6,14 +6,14 @@ import re
 import sys
 import threading
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
-from typing import Literal, cast, overload
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 from h2corn._cli import ImportSettings, run_cli
-from h2corn._config import Config
+from h2corn._config import Config, config_options
 from h2corn._lifespan import PreparedApplication, await_with_timeout, cancel_task
 from h2corn._log import Event, exit_on_error
 from h2corn._socket import (
@@ -24,8 +24,6 @@ from h2corn._socket import (
     nonblocking_pipe,
 )
 from h2corn._systemd import notify_ready, notify_stopping
-
-TYPE_CHECKING = False
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
@@ -305,7 +303,7 @@ def _resolve_on_owning_loop(
         pass
 
 
-class _Readiness(Enum):
+class _Readiness(StrEnum):
     """Whether this server is accepting connections, and if not, why not.
 
     The four states are what `wait_started()` has to distinguish: a server
@@ -319,7 +317,7 @@ class _Readiness(Enum):
     STOPPING = 'stopping'
 
 
-class _ShutdownKind(Enum):
+class _ShutdownKind(StrEnum):
     STOP = 'stop'
     RESTART = 'restart'
 
@@ -788,7 +786,7 @@ class Server:
         process model they describe), so the warning belongs to `serve()`,
         which is the entry point that has no supervisor behind it.
         """
-        default = Config()
+        defaults = {option.name: option.default for option in config_options()}
         ignored = [
             name
             for name in (
@@ -796,7 +794,7 @@ class Server:
                 'max_requests_jitter',
                 'timeout_worker_healthcheck',
             )
-            if getattr(self.config, name) != getattr(default, name)
+            if getattr(self.config, name) != defaults[name]
         ]
         if ignored:
             names = ', '.join(ignored)
@@ -1145,12 +1143,10 @@ class Server:
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                     else:
-                        remaining = drain_expires_at - generation.loop.time()
-                        if remaining > 0:
-                            try:
-                                await asyncio.wait_for(shielded, remaining)
-                            except TimeoutError:
-                                pass
+                        if drain_expires_at > generation.loop.time():
+                            with suppress(TimeoutError):
+                                async with asyncio.timeout_at(drain_expires_at):
+                                    await shielded
                         if native_serve.done():
                             await asyncio.shield(native_serve)
                             break
@@ -1314,8 +1310,7 @@ def load_env_file(path: Path) -> None:
             line = raw_line.strip()
             if not line or line.startswith('#'):
                 continue
-            if line.startswith('export '):
-                line = line[7:].lstrip()
+            line = line.removeprefix('export ').lstrip()
 
             key, sep, value = line.partition('=')
             key = key.strip()

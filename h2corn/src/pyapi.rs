@@ -52,10 +52,30 @@ pub(crate) struct PreparedTls(Option<TlsConfig>);
 struct PyConfig<'py>(&'py Bound<'py, PyAny>);
 
 #[derive(Clone, Copy)]
+enum LifespanMode {
+    Off,
+    Auto,
+    On,
+}
+
+impl LifespanMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::On => "on",
+        }
+    }
+
+    const fn required(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct ApplicationPreparationConfig {
-    enabled: bool,
+    mode: LifespanMode,
     factory: bool,
-    required: bool,
     startup_timeout: Option<f64>,
     shutdown_timeout: Option<f64>,
 }
@@ -494,19 +514,6 @@ pub(crate) fn emit_banner(config: &Bound<'_, PyAny>, tls: &PreparedTls) -> PyRes
     Ok(())
 }
 
-#[cfg(Py_GIL_DISABLED)]
-fn runtime_gil_enabled(py: Python<'_>) -> PyResult<bool> {
-    py.import("sys")?
-        .getattr(pyo3::intern!(py, "_is_gil_enabled"))?
-        .call0()?
-        .extract()
-}
-
-#[cfg(not(Py_GIL_DISABLED))]
-const fn runtime_gil_enabled(_py: Python<'_>) -> bool {
-    true
-}
-
 fn effective_loop_count(
     gil_enabled: bool,
     requested: usize,
@@ -543,16 +550,11 @@ fn start_secondary_application(
     let (owner_tx, owner_rx) = oneshot::channel();
     let start = call_awaitable(shard, move |py, _shard| {
         let module = py.import("h2corn._lifespan")?;
-        let mode = if !config.enabled {
-            "off"
-        } else if config.required {
-            "on"
-        } else {
-            "auto"
-        };
-        let runner = module
-            .getattr("PreparedApplication")?
-            .call1((app, config.factory, mode))?;
+        let runner = module.getattr("PreparedApplication")?.call1((
+            app,
+            config.factory,
+            config.mode.as_str(),
+        ))?;
         // Cross the runner into Rust ownership before its startup awaitable
         // begins, so rollback can stop/discard it even when startup fails or
         // outlives a peer failure.
@@ -563,7 +565,7 @@ fn start_secondary_application(
             ));
         }
         let kwargs = PyDict::new(py);
-        kwargs.set_item("required", config.required)?;
+        kwargs.set_item("required", config.mode.required())?;
         kwargs.set_item("startup_timeout", config.startup_timeout)?;
         module
             .getattr("start_prepared_application")?
@@ -1098,13 +1100,16 @@ pub(crate) fn serve_fds<'py>(
     let preparation = (|| {
         let prepared = prepared_application.bind(py);
         install_prepared_application(py, prepared, &main_shard)?;
-        let mode = prepared.getattr("mode")?.extract::<String>()?;
+        let mode = match prepared.getattr("mode")?.extract::<String>()?.as_str() {
+            "off" => LifespanMode::Off,
+            "on" => LifespanMode::On,
+            _ => LifespanMode::Auto,
+        };
         Ok::<_, PyErr>((
             prepared.getattr("source")?.unbind(),
             ApplicationPreparationConfig {
-                enabled: mode != "off",
+                mode,
                 factory: prepared.getattr("factory")?.extract()?,
-                required: mode == "on",
                 startup_timeout: py_config.get("timeout_lifespan_startup")?,
                 shutdown_timeout: py_config.get("timeout_lifespan_shutdown")?,
             },
@@ -1122,16 +1127,13 @@ pub(crate) fn serve_fds<'py>(
     // Extra loop shards only run on free-threaded builds; on a GIL build the
     // loop_threads setting is a no-op (the GIL would serialize the loops
     // anyway), so it is silently capped to the single main loop.
-    #[cfg(Py_GIL_DISABLED)]
-    let gil_enabled = match runtime_gil_enabled(py) {
+    let gil_enabled = match pyo3_extra::types::runtime_gil_enabled(py) {
         Ok(enabled) => enabled,
         Err(err) => {
             main_shard.detach(py);
             return Err(err);
         },
     };
-    #[cfg(not(Py_GIL_DISABLED))]
-    let gil_enabled = runtime_gil_enabled(py);
     let loop_count = match effective_loop_count(gil_enabled, config.loop_threads, loop_factory) {
         Ok(count) => count,
         Err(err) => {
@@ -1274,22 +1276,19 @@ mod tests {
     fn runtime_gil_detection_matches_the_interpreter() {
         Python::initialize();
         Python::attach(|py| {
-            #[cfg(Py_GIL_DISABLED)]
-            let detected = runtime_gil_enabled(py).unwrap();
-            #[cfg(not(Py_GIL_DISABLED))]
-            let detected = runtime_gil_enabled(py);
-            #[cfg(Py_GIL_DISABLED)]
-            let expected = py
-                .import("sys")
-                .unwrap()
-                .getattr("_is_gil_enabled")
-                .unwrap()
-                .call0()
-                .unwrap()
-                .extract::<bool>()
-                .unwrap();
-            #[cfg(not(Py_GIL_DISABLED))]
-            let expected = true;
+            let detected = pyo3_extra::types::runtime_gil_enabled(py).unwrap();
+            let expected = std::cfg_select! {
+                Py_GIL_DISABLED => py
+                    .import("sys")
+                    .unwrap()
+                    .getattr("_is_gil_enabled")
+                    .unwrap()
+                    .call0()
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap(),
+                _ => true,
+            };
             assert_eq!(detected, expected);
         });
     }

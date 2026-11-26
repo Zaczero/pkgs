@@ -31,8 +31,7 @@ impl ScopeHost<'_> {
                     .bytes
                     .get(..text.len)
                     .expect("IP text length is within its buffer");
-                // SAFETY: `fmt::Write` appended only UTF-8 input from `IpAddr::fmt`.
-                f(unsafe { std::str::from_utf8_unchecked(written) })
+                f(std::str::from_utf8(written).expect("`IpAddr::fmt` writes valid ASCII"))
             },
         }
     }
@@ -79,7 +78,6 @@ pub(crate) struct ScopeView<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 struct ProxyHeaderView<'a> {
     forwarded: Option<&'a str>,
-    forwarded_duplicate: bool,
     x_forwarded_for: Option<&'a str>,
     x_forwarded_proto: Option<&'a str>,
     x_forwarded_host: Option<&'a str>,
@@ -172,7 +170,6 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
     let proxy_headers = request_proxy_headers(&request.headers, slots);
     let forwarded_fields = config.proxy.forwarded_fields;
     if forwarded_fields.contains(ForwardedFields::FORWARDED)
-        && !proxy_headers.forwarded_duplicate
         && let Some(forwarded) = proxy_headers
             .forwarded
             .and_then(|value| parse_forwarded_value(value, config))
@@ -273,8 +270,7 @@ fn request_proxy_headers<'a>(
     slots: &ProxyHeaderSlots,
 ) -> ProxyHeaderView<'a> {
     ProxyHeaderView {
-        forwarded: proxy_header_value(headers, slots.forwarded),
-        forwarded_duplicate: slots.forwarded_duplicate,
+        forwarded: proxy_header_value(headers, slots.forwarded.single_index()),
         x_forwarded_for: proxy_header_value(headers, slots.x_forwarded_for),
         x_forwarded_proto: proxy_header_value(headers, slots.x_forwarded_proto),
         x_forwarded_host: proxy_header_value(headers, slots.x_forwarded_host),

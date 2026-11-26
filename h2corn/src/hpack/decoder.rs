@@ -55,10 +55,11 @@ impl Decoder {
     {
         match self.decode_block(src, |field| {
             f(field);
-            Ok::<(), ()>(())
+            Ok::<(), !>(())
         }) {
-            Ok(()) | Err(DecodeBlockError::Rejected(())) => Ok(()),
+            Ok(()) => Ok(()),
             Err(DecodeBlockError::Compression(err)) => Err(err),
+            Err(DecodeBlockError::Rejected(never)) => never,
         }
     }
 

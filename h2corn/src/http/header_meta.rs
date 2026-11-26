@@ -15,9 +15,43 @@ use crate::websocket::{
 pub(crate) type ProxyHeaderIndex = U32NotAllOnes;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ForwardedSlot {
+    #[default]
+    Absent,
+    Single(ProxyHeaderIndex),
+    Duplicate(ProxyHeaderIndex),
+}
+
+impl ForwardedSlot {
+    pub(crate) const fn index(self) -> Option<ProxyHeaderIndex> {
+        match self {
+            Self::Absent => None,
+            Self::Single(index) | Self::Duplicate(index) => Some(index),
+        }
+    }
+
+    pub(crate) const fn is_absent(self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    pub(crate) const fn single_index(self) -> Option<ProxyHeaderIndex> {
+        match self {
+            Self::Single(index) => Some(index),
+            Self::Absent | Self::Duplicate(_) => None,
+        }
+    }
+
+    const fn record(&mut self, index: ProxyHeaderIndex) {
+        *self = match *self {
+            Self::Absent => Self::Single(index),
+            Self::Single(first) | Self::Duplicate(first) => Self::Duplicate(first),
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ProxyHeaderSlots {
-    pub(crate) forwarded: Option<ProxyHeaderIndex>,
-    pub(crate) forwarded_duplicate: bool,
+    pub(crate) forwarded: ForwardedSlot,
     pub(crate) x_forwarded_for: Option<ProxyHeaderIndex>,
     pub(crate) x_forwarded_proto: Option<ProxyHeaderIndex>,
     pub(crate) x_forwarded_host: Option<ProxyHeaderIndex>,
@@ -49,7 +83,7 @@ impl ProxyHeaderKind {
 
     pub(crate) const fn index(self, slots: &ProxyHeaderSlots) -> Option<usize> {
         ProxyHeaderSlots::index(match self {
-            Self::Forwarded => slots.forwarded,
+            Self::Forwarded => slots.forwarded.index(),
             Self::For => slots.x_forwarded_for,
             Self::Proto => slots.x_forwarded_proto,
             Self::Host => slots.x_forwarded_host,
@@ -68,7 +102,7 @@ impl ProxyHeaderSlots {
     }
 
     const fn is_empty(&self) -> bool {
-        self.forwarded.is_none()
+        self.forwarded.is_absent()
             && self.x_forwarded_for.is_none()
             && self.x_forwarded_proto.is_none()
             && self.x_forwarded_host.is_none()
@@ -243,12 +277,7 @@ impl RequestHeaderMeta {
         match known_name {
             KnownRequestHeaderName::Forwarded => {
                 if collect_proxy_headers {
-                    let proxy = &mut self.rare_mut().proxy_headers;
-                    if proxy.forwarded.is_some() {
-                        proxy.forwarded_duplicate = true;
-                    } else {
-                        proxy.forwarded = Some(slot());
-                    }
+                    self.rare_mut().proxy_headers.forwarded.record(slot());
                 }
             },
             KnownRequestHeaderName::XForwardedFor => {
@@ -441,8 +470,9 @@ fn push_requested_subprotocols(
         return;
     };
     for item in tokens() {
-        // SAFETY: an HTTP token is ASCII and therefore valid UTF-8.
-        requested.push(unsafe { BytesStr::from_validated_ascii(own(item)) });
+        requested.push(
+            BytesStr::from_valid_token(own(item)).expect("subprotocol token was validated above"),
+        );
     }
 }
 
@@ -529,8 +559,11 @@ mod tests {
         );
         let slots = *meta.proxy_headers().expect("proxy metadata sidecar exists");
 
-        assert_eq!(ProxyHeaderSlots::index(slots.forwarded), Some(2));
-        assert!(slots.forwarded_duplicate);
+        assert_eq!(ProxyHeaderSlots::index(slots.forwarded.index()), Some(2));
+        assert!(matches!(
+            slots.forwarded,
+            super::ForwardedSlot::Duplicate(_)
+        ));
         assert_eq!(ProxyHeaderSlots::index(slots.x_forwarded_proto), Some(7));
     }
 

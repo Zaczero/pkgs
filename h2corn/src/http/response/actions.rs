@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::mem;
 use std::sync::Arc;
 
 use smallvec::SmallVec;
@@ -364,15 +363,6 @@ impl ResponseStart {
             self.directive = ResponseConnectionDirective::None;
             self.headers
                 .retain(|(name, _)| name.as_bytes() != b"upgrade");
-        }
-    }
-
-    pub(crate) fn take_for_action(&mut self) -> Self {
-        Self {
-            status: self.status,
-            headers: mem::take(&mut self.headers),
-            scan: self.scan,
-            directive: self.directive,
         }
     }
 

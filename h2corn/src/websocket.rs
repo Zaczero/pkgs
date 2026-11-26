@@ -8,7 +8,7 @@ pub(crate) mod session;
 use crate::http::types::BytesStr;
 pub(crate) use crate::websocket::accept::websocket_accept;
 pub(crate) use crate::websocket::codec::{
-    EncodedFrameHeader, WebSocketCloseCode, WebSocketCodec, close_code,
+    DataOpcode, EncodedFrameHeader, FrameOpcode, WebSocketCloseCode, WebSocketCodec, close_code,
 };
 pub(crate) use crate::websocket::deflate::{
     PERMESSAGE_DEFLATE_RESPONSE, offers_compatible_permessage_deflate,

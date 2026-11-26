@@ -1150,7 +1150,7 @@ impl<W: WriteTarget> WriterState<W> {
             self.peer_max_frame_size = size;
         }
         if let Some(size) = settings.header_table_size {
-            self.header_state.update_max_size(size);
+            self.header_state.update_max_size(size as usize);
         }
         if delta != 0 {
             self.reschedule_pending_streams();

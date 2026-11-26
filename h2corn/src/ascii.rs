@@ -118,6 +118,26 @@ pub(crate) const HEX_VALUE: [u8; 256] = {
 pub(crate) const BASE64_VALUE: [u8; 256] = base64_value_table(b'+', b'/');
 pub(crate) const BASE64URL_VALUE: [u8; 256] = base64_value_table(b'-', b'_');
 
+/// Trim leading RFC 9112 OWS/BWS (`SP` / `HTAB`) bytes.
+///
+/// Unlike `[u8]::trim_ascii_start`, this leaves illegal control characters
+/// intact so downstream field-value validation still rejects them.
+pub(crate) const fn trim_ows_start(mut value: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = value {
+        value = rest;
+    }
+    value
+}
+
+/// Trim leading and trailing RFC 9112 OWS (`SP` / `HTAB`) bytes.
+pub(crate) const fn trim_ows(value: &[u8]) -> &[u8] {
+    let mut remaining = trim_ows_start(value);
+    while let [rest @ .., b' ' | b'\t'] = remaining {
+        remaining = rest;
+    }
+    remaining
+}
+
 /// `memchr` reads its setup cost back over a long haystack and not over a short
 /// one, where a plain scan is already at the byte. Header field lists and
 /// request paths are usually short, so both callers pick per input.
@@ -183,8 +203,21 @@ mod tests {
         assert_eq!(classify_header_name::<true>(b""), HeaderNameClass::Invalid);
         assert_eq!(classify_header_name::<false>(b""), HeaderNameClass::Invalid);
         let mut name = [b'a'; 65];
-        for len in [1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+        let lengths: &[usize] = if cfg!(miri) {
+            &[1, 15, 16, 17, 32, 33]
+        } else {
+            &[1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65]
+        };
+        for &len in lengths {
             for position in 0..len {
+                if cfg!(miri)
+                    && position != 0
+                    && position != 15
+                    && position != 16
+                    && position + 1 != len
+                {
+                    continue;
+                }
                 for byte in u8::MIN..=u8::MAX {
                     name[position] = byte;
                     let valid = byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte);

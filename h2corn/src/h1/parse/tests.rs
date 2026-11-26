@@ -147,7 +147,7 @@ fn parse_http2_settings_accepts_unpadded_url_safe_values(
     #[case] header_table_size: u32,
 ) {
     let settings = parse_http2_settings(encoded).expect("valid base64url settings decode");
-    assert_eq!(settings.header_table_size, Some(header_table_size as usize));
+    assert_eq!(settings.header_table_size, Some(header_table_size));
 }
 
 #[rstest::rstest]
