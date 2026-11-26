@@ -66,10 +66,10 @@ pub(crate) fn py_iter_or_none<'py>(
 }
 
 fn type_has_slot(value: &Bound<'_, PyAny>, slot: std::ffi::c_int) -> bool {
-    let ty = value.get_type();
-    // SAFETY: `ty` is a live Python type and `slot` is one of the public,
-    // supported slot identifiers used by the callers below.
-    unsafe { !ffi::PyType_GetSlot(ty.as_type_ptr(), slot).is_null() }
+    let ty = value.get_type_ptr();
+    // SAFETY: `ty` is the live borrowed type pointer of `value`, and `slot`
+    // is one of the public, supported slot identifiers used by the callers below.
+    unsafe { !ffi::PyType_GetSlot(ty, slot).is_null() }
 }
 
 /// Read Python's size only when the type supplies a length slot.

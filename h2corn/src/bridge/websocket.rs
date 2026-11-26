@@ -402,7 +402,7 @@ impl EventSource for WebSocketReceiveState {
     }
 }
 
-#[pyclass(frozen, name = "_WebSocketReceive")]
+#[pyclass(frozen, immutable_type, name = "_WebSocketReceive")]
 pub(crate) struct PyWebSocketReceive {
     shard: WeakShard,
     state: Arc<AsyncMutex<Requeueable<WebSocketReceiveState>>>,
@@ -436,7 +436,7 @@ impl PyWebSocketReceive {
     }
 }
 
-#[pyclass(frozen, name = "_WebSocketSend")]
+#[pyclass(frozen, immutable_type, name = "_WebSocketSend")]
 pub(crate) struct PyWebSocketSend {
     shard: WeakShard,
     state: WebSocketSendState,

@@ -699,7 +699,7 @@ impl<'py> AsgiMessage<'py> {
     }
 }
 
-#[pyclass(name = "_ReadyAwaitable", freelist = 32)]
+#[pyclass(name = "_ReadyAwaitable", immutable_type, freelist = 32)]
 struct ReadyAwaitable {
     result: Option<Py<PyAny>>,
 }
@@ -748,7 +748,7 @@ impl ReadyAwaitable {
 /// The raise carries no argument. `StopIteration()` and `StopIteration(None)`
 /// both have `.value is None`, which is what `await` reads; passing `None`
 /// only differs in `.args`, and costs a one-element tuple on every `send()`.
-#[pyclass(frozen, name = "_ReadyNone")]
+#[pyclass(frozen, immutable_type, name = "_ReadyNone")]
 pub(crate) struct ReadyNone;
 
 #[pymethods]

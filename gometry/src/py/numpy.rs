@@ -43,7 +43,11 @@ pub(crate) fn require_aligned_numpy<'py, T: Element>(
 pub(crate) fn reject_masked_array(value: &Bound<'_, PyAny>) -> PyResult<()> {
     static MASKED_ARRAY: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
-    if value.cast::<numpy::PyUntypedArray>().is_err() {
+    // Fast path: an exact `numpy.ndarray` is never a `MaskedArray` subclass,
+    // avoiding both refcount traffic and importing `numpy.ma`.
+    if value.cast_exact::<numpy::PyUntypedArray>().is_ok()
+        || value.cast::<numpy::PyUntypedArray>().is_err()
+    {
         return Ok(());
     }
     let masked_array = MASKED_ARRAY.import(value.py(), "numpy.ma", "MaskedArray")?;
