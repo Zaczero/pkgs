@@ -474,6 +474,11 @@ def collect_errors(site: Path = SITE) -> list[str]:
                             'a public API symbol'
                         )
 
+    sys.path.insert(0, str(ROOT.parent / 'tools' / 'docs'))
+    from check_discovery import collect_discovery_errors
+
+    errors.extend(collect_discovery_errors(site, 'https://gometry.monicz.dev/'))
+
     return errors
 
 

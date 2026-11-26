@@ -75,7 +75,7 @@ try {
             root,
             "--no-isolation",
             "-C",
-            "build-args=--profile release",
+            "build-args=--profile release-dist",
             "--outdir",
             staging,
         ],

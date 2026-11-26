@@ -14,10 +14,9 @@ export async function finalizeAssets(
     })) {
         const file = Bun.file(join(site, path));
         const source = await file.text();
-        const patched = source.replaceAll(
-            '"link[rel=alternate]"',
-            '"link[rel=alternate][hreflang]"',
-        );
+        const patched = source
+            .replaceAll('"link[rel=alternate]"', '"link[rel=alternate][hreflang]"')
+            .replace(/\n\/\/# sourceMappingURL=\S+\s*$/, "\n");
         if (patched === source) continue;
         const digest = new Bun.CryptoHasher("sha256")
             .update(patched)
@@ -79,6 +78,24 @@ export async function finalizeAssets(
         const html = new HTMLRewriter()
             .on("*", {
                 async element(element) {
+                    if (element.tagName === "meta") {
+                        const key =
+                            element.getAttribute("property") ??
+                            element.getAttribute("name") ??
+                            "";
+                        const content = element.getAttribute("content");
+                        if (
+                            content &&
+                            (key === "og:image" || key === "twitter:image")
+                        ) {
+                            const changed = rewrite(content, page);
+                            element.setAttribute("content", changed);
+                            const path = localPath(changed, page);
+                            if (path && !(await Bun.file(join(site, path)).exists())) {
+                                throw new Error(`${page}: missing asset ${path}`);
+                            }
+                        }
+                    }
                     for (const attribute of ["href", "src", "poster"]) {
                         const value = element.getAttribute(attribute);
                         if (!value) continue;
@@ -87,7 +104,7 @@ export async function finalizeAssets(
                         const isAsset =
                             attribute !== "href" ||
                             (element.tagName === "link" &&
-                                /\b(stylesheet|icon)\b/.test(
+                                /\b(stylesheet|icon|apple-touch-icon)\b/.test(
                                     element.getAttribute("rel") ?? "",
                                 ));
                         const path = isAsset ? localPath(changed, page) : undefined;
@@ -123,7 +140,15 @@ export async function finalizeAssets(
                 },
             })
             .transform(new Response(Bun.file(join(site, page))));
-        await Bun.write(join(site, page), await html.text());
+        let text = await html.text();
+        for (const [original, target] of Object.entries(mapping)) {
+            const fromUrl = `${canonical.origin}${canonical.pathname}${original}`;
+            const toUrl = `${canonical.origin}${canonical.pathname}${target}`;
+            if (text.includes(fromUrl)) {
+                text = text.replaceAll(fromUrl, toUrl);
+            }
+        }
+        await Bun.write(join(site, page), text);
     }
     for await (const page of new Bun.Glob("**/*.md").scan({ cwd: site })) {
         const path = join(site, page);
@@ -133,4 +158,55 @@ export async function finalizeAssets(
             text.replace(/(?<=\]\()([^\s)]+)/g, (url) => rewrite(url, page)),
         );
     }
+
+    const headers = [
+        "/*",
+        "  Cache-Control: public, max-age=0, must-revalidate",
+        "  Content-Signal: search=yes, ai-input=yes, ai-train=yes",
+        "  X-Content-Type-Options: nosniff",
+        "  Referrer-Policy: strict-origin-when-cross-origin",
+        "",
+        "https://*.pages.dev/*",
+        "  X-Robots-Tag: noindex",
+        "",
+        "https://*.workers.dev/*",
+        "  X-Robots-Tag: noindex",
+        "",
+        "/*.md",
+        "  Content-Type: text/markdown; charset=utf-8",
+        "  Cache-Control: public, max-age=0, must-revalidate",
+        "",
+        "/llms.txt",
+        "  Content-Type: text/plain; charset=utf-8",
+        "  Cache-Control: public, max-age=0, must-revalidate",
+        "",
+        "/assets/shared/*",
+        "  Cache-Control: public, max-age=31536000, immutable",
+        "",
+        "/assets/python/*",
+        "  Cache-Control: public, max-age=31536000, immutable",
+        "",
+        "/assets/benchmark-runs/*",
+        "  Cache-Control: public, max-age=31536000, immutable",
+        "",
+        "/assets/stylesheets/*",
+        "  Cache-Control: public, max-age=31536000, immutable",
+        "",
+        "/assets/javascripts/*",
+        "  Cache-Control: public, max-age=31536000, immutable",
+        "",
+        "/assets/*.png",
+        "  Cache-Control: public, max-age=31536000, immutable",
+        "",
+        "/assets/*.svg",
+        "  Cache-Control: public, max-age=31536000, immutable",
+        "",
+        "/assets/*.ico",
+        "  Cache-Control: public, max-age=31536000, immutable",
+        "",
+        "/assets/benchmarks/*.svg",
+        "  Cache-Control: public, max-age=31536000, immutable",
+        "",
+    ].join("\n");
+    await Bun.write(join(site, "_headers"), headers);
 }

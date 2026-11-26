@@ -396,11 +396,17 @@ def check_proxy_syntax() -> bool:
 
 
 def main() -> int:
+    sys.path.insert(0, str(ROOT.parent / 'tools' / 'docs'))
+    from check_discovery import collect_discovery_errors
+
     rendered = _rendered_site()
     check_rendered_anchors(rendered)
     check_configuration(rendered)
     check_api(rendered)
     check_benchmark_results()
+    discovery_errors = collect_discovery_errors(SITE, 'https://h2corn.monicz.dev/')
+    if discovery_errors:
+        raise AssertionError('discovery/caching checks failed:\n' + '\n'.join(discovery_errors))
     check_examples()
     caddy_validated = check_proxy_syntax()
     status = (
@@ -409,8 +415,8 @@ def main() -> int:
         else 'optional Caddy syntax validation was not run'
     )
     print(
-        'h2corn docs: rendered links, Config/API, benchmark alternatives, and '
-        f'examples passed; {status}'
+        'h2corn docs: rendered links, Config/API, discovery/caching, benchmark '
+        f'alternatives, and examples passed; {status}'
     )
     return 0
 

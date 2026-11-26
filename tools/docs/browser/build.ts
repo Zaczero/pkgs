@@ -217,7 +217,6 @@ const result = await Bun.build({
     entrypoints: [
         join(import.meta.dir, "accessibility.ts"),
         join(import.meta.dir, "common.css"),
-        ...(config.fonts ? [join(import.meta.dir, "fonts.css")] : []),
         ...Object.values(config.stylesheets ?? {}),
         ...(config.python
             ? [
@@ -236,6 +235,54 @@ if (!result.success)
     throw new AggregateError(result.logs, "Browser asset build failed");
 
 const mapping: Record<string, string> = {};
+if (config.fonts) {
+    const fontRoot = resolve(import.meta.dir, "../../../node_modules/@fontsource-variable");
+    const fontSpecs = [
+        {
+            family: "Inter Variable",
+            pkg: "inter",
+            file: "inter-latin-wght-normal.woff2",
+            range: "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD",
+        },
+        {
+            family: "Inter Variable",
+            pkg: "inter",
+            file: "inter-latin-ext-wght-normal.woff2",
+            range: "U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF",
+        },
+        {
+            family: "JetBrains Mono Variable",
+            pkg: "jetbrains-mono",
+            file: "jetbrains-mono-latin-wght-normal.woff2",
+            range: "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD",
+        },
+        {
+            family: "JetBrains Mono Variable",
+            pkg: "jetbrains-mono",
+            file: "jetbrains-mono-latin-ext-wght-normal.woff2",
+            range: "U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF",
+        },
+    ];
+    await mkdir(sharedDirectory, { recursive: true });
+    const rules: string[] = [];
+    for (const spec of fontSpecs) {
+        const bytes = await Bun.file(join(fontRoot, spec.pkg, "files", spec.file)).arrayBuffer();
+        const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex").slice(0, 16);
+        const hashed = spec.file.replace(/\.woff2$/, `.${digest}.woff2`);
+        await Bun.write(join(sharedDirectory, hashed), bytes);
+        rules.push(
+            `@font-face{font-family:"${spec.family}";font-style:normal;font-display:swap;font-weight:100 900;src:url(./${hashed}) format("woff2-variations");unicode-range:${spec.range}}`,
+        );
+    }
+    rules.push(
+        ':root{--md-text-font:"Inter Variable",system-ui,sans-serif;--md-code-font:"JetBrains Mono Variable",ui-monospace,monospace}',
+    );
+    const fontCss = rules.join("");
+    const fontCssDigest = new Bun.CryptoHasher("sha256").update(fontCss).digest("hex").slice(0, 16);
+    const fontCssName = `fonts.${fontCssDigest}.css`;
+    await Bun.write(join(sharedDirectory, fontCssName), fontCss);
+    mapping["assets/shared/fonts.css"] = `assets/shared/${fontCssName}`;
+}
 const published = await publish(result.outputs);
 for (const output of result.outputs.filter(
     (output) => output.kind === "entry-point" || output.loader === "css",
