@@ -46,7 +46,7 @@ your chosen background first.
 
 ## Benchmarks
 
-**About 156–448× faster encoding and 14–29× faster decoding** than
+**About 125–225× faster encoding and 13–21× faster decoding** than
 [`blurhash-python`](https://github.com/woltapp/blurhash-python) for 32–128 pixel
 square RGB [Pillow](https://python-pillow.org/) images using 4 by 3 components.
 
@@ -72,12 +72,12 @@ square RGB [Pillow](https://python-pillow.org/) images using 4 by 3 components.
 
 | Workload, median time per image | blurhash-rs 2.0.1 | blurhash 1.1.5 | blurhash-python 1.2.2 |
 | --- | ---: | ---: | ---: |
-| Encode 32 × 32 square RGB, 4 × 3 | 4.61 µs | 5.59 ms | 719 µs |
-| Encode 64 × 64 square RGB, 4 × 3 | 8.16 µs | 21.3 ms | 2.64 ms |
-| Encode 128 × 128 square RGB, 4 × 3 | 24.1 µs | 85.3 ms | 10.8 ms |
-| Decode 32 × 32 square RGB, 4 × 3 | 13.4 µs | 6.49 ms | 193 µs |
-| Decode 64 × 64 square RGB, 4 × 3 | 34.4 µs | 21 ms | 895 µs |
-| Decode 128 × 128 square RGB, 4 × 3 | 127 µs | 109 ms | 3.65 ms |
+| Encode 32 × 32 square RGB, 4 × 3 | 4.47 µs | 5.29 ms | 559 µs |
+| Encode 64 × 64 square RGB, 4 × 3 | 9.59 µs | 21.7 ms | 2.16 ms |
+| Encode 128 × 128 square RGB, 4 × 3 | 39 µs | 81.3 ms | 7.95 ms |
+| Decode 32 × 32 square RGB, 4 × 3 | 13.3 µs | 4.84 ms | 172 µs |
+| Decode 64 × 64 square RGB, 4 × 3 | 34.1 µs | 26.4 ms | 652 µs |
+| Decode 128 × 128 square RGB, 4 × 3 | 120 µs | 81.7 ms | 2.51 ms |
 
 All three encoders produced identical hashes; decoded RGB channels differed by
 at most one 8-bit level. Measurements used CPython 3.15.1, Pillow 13.0.0, NumPy 2.5.4,
