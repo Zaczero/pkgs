@@ -9,27 +9,27 @@ Median time per call; lower is faster.
 
 | Workload | totp-rs 2.0.1 | pyotp 2.10.0 |
 | --- | ---: | ---: |
-| Generate current code · SHA-1 | 325 ns | 11 µs |
-| Verify current code · SHA-1 | 337 ns | 22.6 µs |
-| Verify previous-step code · SHA-1 | 419 ns | 11.6 µs |
-| Reject incorrect code · SHA-1 | 507 ns | 34.5 µs |
-| Generate current code · SHA-256 | 369 ns | 10.8 µs |
-| Verify current code · SHA-256 | 375 ns | 23 µs |
-| Verify previous-step code · SHA-256 | 466 ns | 11.4 µs |
-| Reject incorrect code · SHA-256 | 545 ns | 33.3 µs |
-| Generate current code · SHA-512 | 1.65 µs | 11.8 µs |
-| Verify current code · SHA-512 | 1.65 µs | 24.1 µs |
-| Verify previous-step code · SHA-512 | 2.33 µs | 12.2 µs |
-| Reject incorrect code · SHA-512 | 3.02 µs | 36.1 µs |
+| Generate current code · SHA-1 | 356 ns | 11.2 µs |
+| Verify current code · SHA-1 | 345 ns | 23.9 µs |
+| Verify previous-step code · SHA-1 | 435 ns | 12 µs |
+| Reject incorrect code · SHA-1 | 518 ns | 34.5 µs |
+| Generate current code · SHA-256 | 399 ns | 11.3 µs |
+| Verify current code · SHA-256 | 395 ns | 23.3 µs |
+| Verify previous-step code · SHA-256 | 482 ns | 12 µs |
+| Reject incorrect code · SHA-256 | 578 ns | 40.1 µs |
+| Generate current code · SHA-512 | 1.83 µs | 13 µs |
+| Verify current code · SHA-512 | 1.78 µs | 26.8 µs |
+| Verify previous-step code · SHA-512 | 2.5 µs | 13.3 µs |
+| Reject incorrect code · SHA-512 | 3.13 µs | 38.4 µs |
 
 ## Raw-key and time-counter calls · totp-rs 2.0.1
 
 | Workload | Median time per call |
 | --- | ---: |
-| Generate from raw key · SHA-1 | 270 ns |
-| Generate from time counter · SHA-1 | 249 ns |
-| Generate from raw key · SHA-256 | 290 ns |
-| Generate from time counter · SHA-256 | 274 ns |
-| Generate from raw key · SHA-512 | 1.54 µs |
-| Generate from time counter · SHA-512 | 1.5 µs |
-| Extract time counter | 63.8 ns |
+| Generate from raw key · SHA-1 | 296 ns |
+| Generate from time counter · SHA-1 | 266 ns |
+| Generate from raw key · SHA-256 | 310 ns |
+| Generate from time counter · SHA-256 | 284 ns |
+| Generate from raw key · SHA-512 | 1.59 µs |
+| Generate from time counter · SHA-512 | 1.55 µs |
+| Extract time counter | 65.3 ns |

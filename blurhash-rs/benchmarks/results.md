@@ -8,24 +8,24 @@ Median time per image; lower is faster.
 
 | Workload | blurhash-rs 2.0.1 | blurhash 1.1.5 | blurhash-python 1.2.2 |
 | --- | ---: | ---: | ---: |
-| 32 x 32 square · RGB · 4 x 3 components | 4.13 µs | 5.02 ms | 503 µs |
-| 64 x 64 square · RGB · 4 x 3 components | 7.87 µs | 19.8 ms | 1.98 ms |
-| 128 x 128 square · RGB · 4 x 3 components | 23.3 µs | 80 ms | 8.03 ms |
-| 96 x 54 landscape · RGB · 4 x 3 components | 9.27 µs | 24.9 ms | 2.49 ms |
-| 54 x 96 portrait · RGB · 3 x 4 components | 9.74 µs | 24.8 ms | 2.49 ms |
-| 32 x 32 square · RGB · 1 x 1 component | 4.14 µs | 1.3 ms | 160 µs |
-| 32 x 32 square · RGB · 9 x 9 components | 6.39 µs | 29.2 ms | 2.71 ms |
-| 64 x 32 landscape · RGBA input · 4 x 3 components | 8.95 µs | 10.2 ms | 1.01 ms |
-| 32 x 32 square · grayscale input · 4 x 3 components | 6.46 µs | 5.1 ms | 526 µs |
+| 32 x 32 square · RGB · 4 x 3 components | 4.61 µs | 5.59 ms | 719 µs |
+| 64 x 64 square · RGB · 4 x 3 components | 8.16 µs | 21.3 ms | 2.64 ms |
+| 128 x 128 square · RGB · 4 x 3 components | 24.1 µs | 85.3 ms | 10.8 ms |
+| 96 x 54 landscape · RGB · 4 x 3 components | 9.66 µs | 33 ms | 2.9 ms |
+| 54 x 96 portrait · RGB · 3 x 4 components | 10 µs | 34.4 ms | 2.73 ms |
+| 32 x 32 square · RGB · 1 x 1 component | 4.44 µs | 1.73 ms | 246 µs |
+| 32 x 32 square · RGB · 9 x 9 components | 7.03 µs | 36 ms | 4.41 ms |
+| 64 x 32 landscape · RGBA input · 4 x 3 components | 9.66 µs | 11.9 ms | 1.51 ms |
+| 32 x 32 square · grayscale input · 4 x 3 components | 7.43 µs | 6.81 ms | 862 µs |
 
 ## Decode RGB Pillow images
 
 | Workload | blurhash-rs 2.0.1 | blurhash 1.1.5 | blurhash-python 1.2.2 |
 | --- | ---: | ---: | ---: |
-| 32 x 32 square · RGB · 4 x 3 components | 10.9 µs | 5.19 ms | 150 µs |
-| 64 x 64 square · RGB · 4 x 3 components | 31.3 µs | 20.5 ms | 586 µs |
-| 128 x 128 square · RGB · 4 x 3 components | 111 µs | 81.6 ms | 2.31 ms |
-| 96 x 54 landscape · RGB · 4 x 3 components | 37.7 µs | 26.5 ms | 733 µs |
-| 54 x 96 portrait · RGB · 3 x 4 components | 38.2 µs | 26.6 ms | 725 µs |
-| 32 x 32 square · RGB · 1 x 1 component | 4.26 µs | 1.27 ms | 44.2 µs |
-| 32 x 32 square · RGB · 9 x 9 components | 12.8 µs | 30.5 ms | 856 µs |
+| 32 x 32 square · RGB · 4 x 3 components | 13.4 µs | 6.49 ms | 193 µs |
+| 64 x 64 square · RGB · 4 x 3 components | 34.4 µs | 21 ms | 895 µs |
+| 128 x 128 square · RGB · 4 x 3 components | 127 µs | 109 ms | 3.65 ms |
+| 96 x 54 landscape · RGB · 4 x 3 components | 43.8 µs | 32.4 ms | 1.13 ms |
+| 54 x 96 portrait · RGB · 3 x 4 components | 45.2 µs | 30.9 ms | 1.01 ms |
+| 32 x 32 square · RGB · 1 x 1 component | 5.78 µs | 1.38 ms | 62.4 µs |
+| 32 x 32 square · RGB · 9 x 9 components | 15.4 µs | 36.1 ms | 995 µs |
