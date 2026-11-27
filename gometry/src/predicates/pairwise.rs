@@ -243,13 +243,12 @@ pub(crate) fn shortest_line(
 /// Raises
 /// ------
 /// CRSError
-///     If the CRS lacks linear axis units for a metric result.
+///     If the CRS lacks linear axis units for a metric result, or if
+///     ``path='rhumb'`` is used without a geographic CRS.
 /// CRSMismatchError
 ///     If the operands' CRS or coordinate-epoch metadata differ.
 /// GeometryTypeError
 ///     If ``path='rhumb'`` is used with non-point operands.
-/// CRSError
-///     If ``path='rhumb'`` is used without a geographic CRS.
 /// GeometryError
 ///     If ``unit='meters'`` is requested for a CRS-free geometry or a unit
 ///     override is supplied with ``path='rhumb'``.

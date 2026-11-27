@@ -315,6 +315,13 @@ fn decode_features_top(
             FeatureGeometryInput::Json(value) => {
                 shapes.try_push(io::parse_geojson_at(value, &row.geometry_path)?)?;
             },
+            FeatureGeometryInput::Raw(raw) => {
+                shapes.try_push(io::parse_geojson_bytes_streaming_with_legacy_crs(
+                    raw.get().as_bytes(),
+                    &row.geometry_path,
+                    &mut declarations,
+                )?)?;
+            },
         }
         validate_text_side_data(&row)?;
         side_rows.push((row.properties, row.id));
@@ -424,6 +431,7 @@ fn reconcile_legacy_crs_detached(
 enum FeatureGeometryInput {
     Null,
     Json(Value),
+    Raw(Box<RawValue>),
 }
 
 enum FeatureSideData {
@@ -486,9 +494,7 @@ fn feature_row_from_meta(
             return Err(io::IoError::geojson("each feature must have a geometry"));
         },
         FeatureGeometryValue::Null => FeatureGeometryInput::Null,
-        FeatureGeometryValue::Value(raw) => {
-            FeatureGeometryInput::Json(support::parse_geojson_text(raw.get())?)
-        },
+        FeatureGeometryValue::Value(raw) => FeatureGeometryInput::Raw(raw),
     };
     Ok(FeatureRow {
         geometry,
@@ -683,8 +689,9 @@ fn build_python_features(
         None,
         move |(geometry, path, legacy), _row| {
             let policy = io::LegacyGeoJsonCrsPolicy::Fixed(parse_crs.as_deref());
+            let mut declarations = io::GeoJsonCrs::new(policy);
             if let Some(legacy) = legacy {
-                io::GeoJsonCrs::new(policy).reconcile_declaration(legacy)?;
+                declarations.reconcile_declaration(legacy)?;
             }
             match geometry {
                 FeatureGeometryInput::Null => Ok(StreamedShape::Missing),
@@ -699,6 +706,18 @@ fn build_python_features(
                     else {
                         return Ok(StreamedShape::Missing);
                     };
+                    Ok(StreamedShape::Present {
+                        shape,
+                        crs: None,
+                        epoch: None,
+                    })
+                },
+                FeatureGeometryInput::Raw(raw) => {
+                    let shape = io::parse_geojson_bytes_streaming_with_legacy_crs(
+                        raw.get().as_bytes(),
+                        path,
+                        &mut declarations,
+                    )?;
                     Ok(StreamedShape::Present {
                         shape,
                         crs: None,
@@ -986,6 +1005,15 @@ fn build_features(
                 },
                 FeatureGeometryInput::Json(value) => {
                     shapes.try_push(io::parse_geojson_at(&value, &geometry_path)?)?;
+                },
+                FeatureGeometryInput::Raw(raw) => {
+                    let mut declarations =
+                        io::GeoJsonCrs::new(io::LegacyGeoJsonCrsPolicy::Fixed(None));
+                    shapes.try_push(io::parse_geojson_bytes_streaming_with_legacy_crs(
+                        raw.get().as_bytes(),
+                        &geometry_path,
+                        &mut declarations,
+                    )?)?;
                 },
             }
             Ok(shapes)

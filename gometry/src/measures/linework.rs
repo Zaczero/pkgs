@@ -73,12 +73,12 @@ pub(crate) fn shared_paths(
 ///
 /// Returns
 /// -------
-/// GeometryArray or Groups[GeometryArray]
+/// GeometryArray or ListArray[GeometryArray]
 ///     A scalar line returns all split parts in one `GeometryArray`, even when
-///     its cutter is an array of points. A line array returns one `Groups` row
+///     its cutter is an array of points. A line array returns one `ListArray` row
 ///     per source line; an array cutter is paired row by row. Missing line or
-///     cutter rows produce ``None`` groups; present rows with no split parts
-///     produce empty groups.
+///     cutter rows produce ``None`` rows; present rows with no split parts
+///     produce empty rows.
 ///
 /// Raises
 /// ------

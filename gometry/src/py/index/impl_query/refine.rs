@@ -253,10 +253,40 @@ impl PySpatialIndex {
         }
         let spec = predicate.spec();
         let domain = self.domain();
-        if matches!(domain, TopologyDomain::Cartesian) && self.cover_counts.is_empty() {
+        if self.cover_counts.is_empty() {
             let cover = index_envelopes(shape.shape(), query_bounds, domain)?;
             let windows = cover.windows(candidate_policy(&spec));
             if let [window] = windows {
+                let ordinary_geo = match domain {
+                    TopologyDomain::Cartesian => None,
+                    TopologyDomain::Geographic(frame)
+                        if frame.bounds_certify_ordinary_support(query_bounds) =>
+                    {
+                        Some(frame)
+                    },
+                    TopologyDomain::Geographic(_) => {
+                        // Fall through to full geographic cover/refinement when
+                        // the query itself approaches seams or poles.
+                        self.collect_cover_candidates_with_scratch(
+                            shape.shape(),
+                            query_bounds,
+                            candidate_policy(&spec),
+                            out,
+                            bitmap_scratch,
+                        )?;
+                        let mut products = self.rows.operation();
+                        retain_topological(
+                            shape,
+                            query_cache,
+                            &spec,
+                            domain,
+                            &mut products,
+                            out,
+                            row_start,
+                        )?;
+                        return Ok(());
+                    },
+                };
                 entry_scratch.clear();
                 self.collect_intersecting_entries(window, entry_scratch);
                 if entry_scratch.is_empty() {
@@ -268,9 +298,33 @@ impl PySpatialIndex {
                 let evaluator = crate::predicates::engine::FixedPredicate::new(&spec, shape, true);
                 let element_count = entry_scratch.len();
                 let mut products = self.rows.operation();
+                let mut query_prepared = None;
                 for &(idx, entry_bounds) in entry_scratch.iter() {
                     let mut source = products.resolve_live(idx)?;
                     let row = source.row();
+                    if let Some(frame) = ordinary_geo
+                        && !frame.bounds_certify_ordinary_support(entry_bounds)
+                    {
+                        if let Some(verdict) = evaluator.kind_gate(row) {
+                            if verdict {
+                                out.push(idx);
+                            }
+                            continue;
+                        }
+                        let query_cache = query_cache
+                            .expect("geographic topological refinement has a query cache");
+                        let query = admitted_query(&mut query_prepared, shape, query_cache, frame)?;
+                        let data = source.prepared()?;
+                        let cache = source.frame_cache();
+                        if evaluator.geographic(
+                            query,
+                            crate::geometry::GeographicPrepared::try_new(&data, &cache, frame)?,
+                            element_count,
+                        )? {
+                            out.push(idx);
+                        }
+                        continue;
+                    }
                     if let Some(rect) = query_rect
                         && let Some(verdict) =
                             rect_entry_shortcut(spec.predicate, rect, entry_bounds, row)
@@ -335,6 +389,13 @@ pub(super) fn retain_topological(
             TopologyDomain::Geographic(frame) => {
                 if let Some(verdict) = evaluator.kind_gate(row) {
                     return Ok(verdict);
+                }
+                if let Some(verdict) =
+                    evaluator.geographic_ordinary_fast(frame, row, None, element_count, || {
+                        source.prepared()
+                    })
+                {
+                    return Ok(verdict?);
                 }
                 let query_cache =
                     query_cache.expect("geographic topological refinement has a query cache");

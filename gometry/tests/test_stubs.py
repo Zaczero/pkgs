@@ -16,6 +16,15 @@ if sysconfig.get_config_var('Py_GIL_DISABLED'):
         pass
 
 else:
+    import importlib.util
+
     from pyo3stubs.testing import gate_test
 
-    test_pyo3stubs_gate = gate_test('tools/stubs/stubconfig.py')
+    _run_gate = gate_test('tools/stubs/stubconfig.py')
+
+    def test_pyo3stubs_gate(name: str) -> None:
+        if name in {'validity', 'pyright'} and importlib.util.find_spec('lonboard') is None:
+            pytest.skip('lonboard is unavailable on this Python version; typecheck runs on 3.14')
+        _run_gate(name)
+
+    test_pyo3stubs_gate.pytestmark = _run_gate.pytestmark  # type: ignore[attr-defined]

@@ -54,13 +54,6 @@ pub(crate) fn parse_geojson_bytes_streaming(bytes: &[u8], path: &str) -> Result<
 
 /// Stream-parse a GeoJSON Geometry JSON byte slice while reconciling any
 /// embedded legacy `"crs"` members against `crs_tracker`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exposed as a pub(crate) streaming entrypoint for Wave 2 py/geometry_io wiring"
-    )
-)]
 pub(crate) fn parse_geojson_bytes_streaming_with_legacy_crs(
     bytes: &[u8],
     path: &str,
@@ -78,6 +71,7 @@ fn parse_geojson_bytes_streaming_inner(
         input: bytes,
         nesting_checked: false,
         error: None,
+        syntax_error: None,
         crs_tracker,
     };
     let root_path = JsonPath::Root(path);
@@ -94,14 +88,21 @@ fn parse_geojson_bytes_streaming_inner(
     match result {
         Ok(shape) => {
             if let Err(error) = deserializer.end() {
-                return Err(classify_serde_json_error(bytes, &error).with_parse_path(path));
+                return Err(classify_serde_json_error(bytes, &error));
             }
             Ok(shape)
         },
-        Err(error) => Err(state.error.take().map_or_else(
-            || classify_serde_json_error(bytes, &error).with_parse_path(path),
-            |domain_error| parse_content(ParseFormat::GeoJson, domain_error).with_parse_path(path),
-        )),
+        Err(error) => {
+            if let Some(syntax_error) = state.syntax_error.take() {
+                return Err(syntax_error);
+            }
+            Err(state.error.take().map_or_else(
+                || classify_serde_json_error(bytes, &error),
+                |domain_error| {
+                    parse_content(ParseFormat::GeoJson, domain_error).with_parse_path(path)
+                },
+            ))
+        },
     }
 }
 
@@ -109,12 +110,18 @@ struct StreamState<'input, 't, 'crs> {
     input: &'input [u8],
     nesting_checked: bool,
     error: Option<crate::error::Error>,
+    syntax_error: Option<crate::error::Error>,
     crs_tracker: Option<&'t mut GeoJsonCrs<'crs>>,
 }
 
 impl StreamState<'_, '_, '_> {
     fn fail<E: de::Error>(&mut self, error: crate::error::Error) -> E {
         self.error.get_or_insert(error);
+        E::custom("geojson")
+    }
+
+    fn fail_syntax<E: de::Error>(&mut self, error: crate::error::Error) -> E {
+        self.syntax_error.get_or_insert(error);
         E::custom("geojson")
     }
 
@@ -506,8 +513,12 @@ impl<'de> Visitor<'de> for GeometryVisitor<'_, '_, '_, '_, '_> {
                     Err(err) => {
                         if let Some(domain_err) = self.state.error.take() {
                             Err(self.state.fail(domain_err))
+                        } else if let Some(syntax_err) = self.state.syntax_error.take() {
+                            Err(self.state.fail_syntax(syntax_err))
                         } else {
-                            Err(self.state.fail(classify_serde_json_error(raw_bytes, &err)))
+                            Err(self
+                                .state
+                                .fail_syntax(classify_serde_json_error(raw_bytes, &err)))
                         }
                     },
                 }
@@ -539,8 +550,12 @@ impl<'de> Visitor<'de> for GeometryVisitor<'_, '_, '_, '_, '_> {
                     Err(err) => {
                         if let Some(domain_err) = self.state.error.take() {
                             Err(self.state.fail(domain_err))
+                        } else if let Some(syntax_err) = self.state.syntax_error.take() {
+                            Err(self.state.fail_syntax(syntax_err))
                         } else {
-                            Err(self.state.fail(classify_serde_json_error(raw_bytes, &err)))
+                            Err(self
+                                .state
+                                .fail_syntax(classify_serde_json_error(raw_bytes, &err)))
                         }
                     },
                 }
