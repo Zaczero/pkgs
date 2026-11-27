@@ -1,6 +1,10 @@
 use super::buffers::{OwnedBuffer, OwnedBufferSlots, snapshot_native_buffers};
 use super::layout::{ArrowFormat, NullCount};
-use super::*;
+use super::{
+    AdmittedArrowSchema, Arc, CaptureLayout, ClassifiedGeometrySchema, GeometryEncoding,
+    NativeArrowClassification, NativeNode, PyResult, PyTypeError, WkbOffsetWidth, arc_from_str,
+    arc_from_vec, arrow, arrow_c, storage, union_many,
+};
 
 impl NativeArrowClassification {
     pub(crate) fn new(
@@ -367,37 +371,4 @@ pub(super) fn merge_owned_row_missing(
         len,
     );
     Ok(union_many([ancestor.as_ref(), own.as_ref()]))
-}
-
-pub(super) fn owned_or_raw_row_valid(
-    array: &CaptureLayout,
-    buffers: &OwnedBufferSlots,
-    row: usize,
-) -> PyResult<bool> {
-    match array.null_count {
-        NullCount::Known(0) => Ok(true),
-        NullCount::Known(_) | NullCount::Unknown => {
-            let Some(OwnedBuffer::Bytes(bitmap)) = buffers.get(0) else {
-                if matches!(array.null_count, NullCount::Known(n) if n > 0) {
-                    return Err(PyTypeError::new_err(
-                        "Arrow validity bitmap is required when null_count > 0",
-                    ));
-                }
-                return Ok(true);
-            };
-            if bitmap.is_empty() {
-                return Ok(true);
-            }
-            let bit = array
-                .offset
-                .rem_euclid(8)
-                .checked_add(row)
-                .ok_or_else(|| PyTypeError::new_err("Arrow validity index overflows"))?;
-            let byte_index = bit / 8;
-            let byte = bitmap.get(byte_index).copied().ok_or_else(|| {
-                PyTypeError::new_err("Arrow validity bitmap is shorter than declared")
-            })?;
-            Ok((byte & (1 << (bit % 8))) != 0)
-        },
-    }
 }

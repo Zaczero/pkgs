@@ -881,13 +881,8 @@ impl ListArray {
                 .get(this.rows.start..=this.rows.end)
                 .expect("ListArray rows are bounded by their admitted offsets");
             offsets
-                .windows(2)
-                .map(|pair| {
-                    let [start, end] = pair else {
-                        unreachable!("two-offset windows contain two values");
-                    };
-                    end.wrapping_sub(*start)
-                })
+                .array_windows::<2>()
+                .map(|&[start, end]| end.wrapping_sub(start))
                 .collect()
         });
         int64_array(slf.py(), counts)

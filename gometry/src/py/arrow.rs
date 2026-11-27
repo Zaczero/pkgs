@@ -467,11 +467,8 @@ fn combine_packed_parts(
                 else {
                     unreachable!("packed parts have one line family")
                 };
-                for source_window in source_offsets.as_slice().windows(2) {
-                    let [start, end] = source_window else {
-                        unreachable!("offset windows contain two endpoints")
-                    };
-                    let window = *start as usize..*end as usize;
+                for &[start, end] in source_offsets.as_slice().array_windows::<2>() {
+                    let window = start as usize..end as usize;
                     builder.extend_window(source, window);
                     offsets.push_end(builder.len(), i32::MAX as usize)?;
                 }
@@ -501,20 +498,16 @@ fn combine_packed_parts(
                 else {
                     unreachable!("packed parts have one polygon family")
                 };
-                let mut source_rings = source_ring_offsets.as_slice().windows(2);
-                for source_polygon in source_polygon_offsets.as_slice().windows(2) {
-                    let [ring_start, ring_end] = source_polygon else {
-                        unreachable!("offset windows contain two endpoints")
-                    };
-                    let ring_count = (*ring_end as usize).wrapping_sub(*ring_start as usize);
+                let mut source_rings = source_ring_offsets.as_slice().array_windows::<2>();
+                for &[ring_start, ring_end] in
+                    source_polygon_offsets.as_slice().array_windows::<2>()
+                {
+                    let ring_count = (ring_end as usize).wrapping_sub(ring_start as usize);
                     for _ in 0..ring_count {
-                        let source_window = source_rings
+                        let &[start, end] = source_rings
                             .next()
                             .expect("admitted polygon offsets cover every ring");
-                        let [start, end] = source_window else {
-                            unreachable!("offset windows contain two endpoints")
-                        };
-                        let window = *start as usize..*end as usize;
+                        let window = start as usize..end as usize;
                         builder.extend_window(source, window);
                         ring_offsets.push_end(builder.len(), i32::MAX as usize)?;
                         rings = rings.wrapping_add(1);

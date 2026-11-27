@@ -4,8 +4,9 @@ use super::{
     PySpatialIndex, Shape, ShapeRow, bounds_envelope, crs, global_geographic_candidate_envelope,
     index_envelopes, point_from_bounds, sort_unique_row_ids, sort_unique_row_ids_with_scratch,
 };
-use crate::CsrBuilder;
+use crate::geometry::storage::PackedStorage;
 use crate::py::list_array::ListArray;
+use crate::{CsrBuilder, GeometryArrayStorage};
 
 impl PySpatialIndex {
     /// Every live entry — the STR bulk (row liveness skipped) then the
@@ -402,7 +403,17 @@ impl PySpatialIndex {
                 let end = builder.len();
                 builder.push_end(end).map_err(Into::into)
             };
-            let visited = match array.existing_element_bounds() {
+            let cached_bounds = if matches!(
+                array.storage(),
+                GeometryArrayStorage::Packed(
+                    PackedStorage::Lines { .. } | PackedStorage::Polygons { .. }
+                )
+            ) {
+                array.element_bounds()
+            } else {
+                array.existing_element_bounds()
+            };
+            let visited = match cached_bounds {
                 Some(bounds) => {
                     bounds.iter().try_for_each(|&bounds| append(bounds))?;
                     true

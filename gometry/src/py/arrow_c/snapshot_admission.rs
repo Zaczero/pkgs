@@ -49,34 +49,45 @@ unsafe fn copy_bytes(pointer: *const c_void, range: Range<usize>) -> Result<Buff
 }
 
 fn offsets(bytes: &Buffer, width: usize) -> Result<Vec<usize>> {
-    bytes
-        .as_slice()
-        .chunks_exact(width)
-        .map(|value| {
-            let signed = if width == 4 {
-                i64::from(i32::from_ne_bytes(
-                    value.try_into().expect("four-byte offset"),
-                ))
-            } else {
-                i64::from_ne_bytes(value.try_into().expect("eight-byte offset"))
-            };
-            usize::try_from(signed).map_err(|_| malformed("Arrow offsets must be non-negative"))
-        })
-        .collect()
+    if width == 4 {
+        bytes
+            .as_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|value| {
+                usize::try_from(i32::from_ne_bytes(*value))
+                    .map_err(|_| malformed("Arrow offsets must be non-negative"))
+            })
+            .collect()
+    } else {
+        bytes
+            .as_slice()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|value| {
+                usize::try_from(i64::from_ne_bytes(*value))
+                    .map_err(|_| malformed("Arrow offsets must be non-negative"))
+            })
+            .collect()
+    }
 }
 
 fn offset_buffer(values: &[usize], width: usize) -> Result<Buffer> {
     let mut output = Vec::with_capacity(span(0, values.len(), width)?.len());
-    for &value in values {
-        if width == 4 {
-            output.extend(
-                i32::try_from(value)
+    if width == 4 {
+        for &value in values {
+            output.extend_from_slice(
+                &i32::try_from(value)
                     .map_err(|_| Overflow("Arrow offset exceeds i32"))?
                     .to_ne_bytes(),
             );
-        } else {
-            output.extend(
-                i64::try_from(value)
+        }
+    } else {
+        for &value in values {
+            output.extend_from_slice(
+                &i64::try_from(value)
                     .map_err(|_| Overflow("Arrow offset exceeds i64"))?
                     .to_ne_bytes(),
             );

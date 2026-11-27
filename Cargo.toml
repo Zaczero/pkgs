@@ -264,6 +264,7 @@ rustflags = ["--cap-lints", "allow"]
 inherits = "release"
 debug = "full"
 trim-paths = "none"
+rustflags = ["-Cforce-frame-pointers=yes"]
 
 # Distribution builds retain symbol names for backtraces without generating DWARF.
 # With `debug` off, Cargo already strips debug information, including the prebuilt standard library's.

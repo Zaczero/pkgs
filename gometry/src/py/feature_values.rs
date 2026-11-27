@@ -1,7 +1,5 @@
 //! Admission of ordinary feature property values into owned snapshots.
 
-use std::collections::HashSet;
-
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -9,6 +7,7 @@ use pyo3::types::{
 };
 
 use crate::GeometryError;
+use crate::collections::{HashSet, try_hash_set};
 use crate::py::support::is_mapping_like;
 
 fn atomic(value: &Bound<'_, PyAny>) -> bool {
@@ -179,7 +178,7 @@ fn snapshot(
 
 #[pyfunction(name = "_snapshot_feature_value")]
 pub(crate) fn snapshot_feature_value(value: &Bound<'_, PyAny>, path: &str) -> PyResult<Py<PyAny>> {
-    snapshot(value, path, &mut HashSet::new())
+    snapshot(value, path, &mut try_hash_set()?)
 }
 
 #[pyfunction(name = "_snapshot_feature_rows")]
@@ -189,7 +188,7 @@ pub(crate) fn snapshot_feature_rows(
     expected: usize,
 ) -> PyResult<Py<PyTuple>> {
     let mut index = 0_usize;
-    let mut active = HashSet::new();
+    let mut active = try_hash_set()?;
     let rows = crate::collect_py_iter_exact(
         values,
         expected,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::{Bound, PyAny, PyResult};
 
-use crate::collections::{HashMap, HashMapExt as _};
+use crate::collections::IndexMap;
 use crate::crs::frame;
 use crate::geometry::storage;
 use crate::geometry::storage::validity::union_many;

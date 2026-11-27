@@ -213,19 +213,85 @@ impl StaticStrTree {
         self.levels.len().saturating_sub(1)
     }
 
-    pub(super) fn node(&self, level: usize, index: u32) -> &StrNode {
-        self.levels
-            .get(level)
-            .and_then(|nodes| nodes.get(index as usize))
-            .expect("frontier node was admitted from this tree's root or child range")
+    /// Return the node at `(level, index)` in this immutable tree.
+    ///
+    /// # Safety
+    ///
+    /// `level < self.levels.len()` and `(index as usize) < self.levels[level].len()`.
+    #[inline]
+    pub(super) unsafe fn node(&self, level: usize, index: u32) -> &StrNode {
+        debug_assert!(level < self.levels.len());
+        // SAFETY: caller upholds `level < self.levels.len()`.
+        let nodes = unsafe { self.levels.get_unchecked(level) };
+        debug_assert!((index as usize) < nodes.len());
+        // SAFETY: caller upholds `(index as usize) < nodes.len()`.
+        unsafe { nodes.get_unchecked(index as usize) }
     }
 
     /// The level-0-children entries of a LEAF node.
-    pub(super) fn leaf_entries(&self, node: &StrNode) -> &[IndexEntry] {
+    ///
+    /// # Safety
+    ///
+    /// `node` must be a level-0 node produced by `Self::build` on `self`, so
+    /// `node.children.start <= node.children.end <= self.entries.len()`.
+    #[inline]
+    pub(super) unsafe fn leaf_entries(&self, node: &StrNode) -> &[IndexEntry] {
         let range = node.children.start as usize..node.children.end as usize;
-        self.entries
-            .get(range)
-            .expect("leaf child range was admitted when the tree was built")
+        debug_assert!(range.start <= range.end && range.end <= self.entries.len());
+        // SAFETY: `StaticStrTree` is immutable after `build()`, which assigns
+        // every level-0 `children` range from `entries.chunks(NODE_CAP)`.
+        unsafe { self.entries.get_unchecked(range) }
+    }
+
+    /// Children of a non-leaf node in `self.levels[child_level]`.
+    ///
+    /// # Safety
+    ///
+    /// `node` must be a node from `self.levels[child_level + 1]` produced by
+    /// `Self::build` on `self`.
+    #[inline]
+    unsafe fn child_nodes(&self, child_level: usize, node: &StrNode) -> &[StrNode] {
+        debug_assert!(child_level < self.levels.len());
+        // SAFETY: `child_level + 1 < self.levels.len()` implies `child_level < self.levels.len()`.
+        let nodes = unsafe { self.levels.get_unchecked(child_level) };
+        let range = node.children.start as usize..node.children.end as usize;
+        debug_assert!(range.start <= range.end && range.end <= nodes.len());
+        // SAFETY: `StaticStrTree` is immutable after `build()`, which assigns
+        // every upper-level `children` range from `levels[child_level].chunks(NODE_CAP)`.
+        unsafe { nodes.get_unchecked(range) }
+    }
+
+    /// Contiguous entry slice covered by `node` at `level`, resolved in O(height).
+    ///
+    /// # Safety
+    ///
+    /// `node` must be a node from `self.levels[level]` produced by `Self::build`
+    /// on `self`.
+    #[inline]
+    unsafe fn subtree_entries(&self, mut level: usize, node: &StrNode) -> &[IndexEntry] {
+        let mut lo = node;
+        let mut hi = node;
+        while level > 0 {
+            level = level.wrapping_sub(1);
+            debug_assert!(level < self.levels.len());
+            // SAFETY: `level` descends strictly from a valid level of `self.levels`.
+            let child_level = unsafe { self.levels.get_unchecked(level) };
+            let first = lo.children.start as usize;
+            let last = hi.children.end.wrapping_sub(1) as usize;
+            debug_assert!(first <= last && last < child_level.len());
+            // SAFETY: `build()` constructs every non-leaf node from a non-empty
+            // contiguous `chunks(NODE_CAP)` slice of `child_level`, preserving
+            // `lo.children.start < lo.children.end <= hi.children.end <= child_level.len()`.
+            lo = unsafe { child_level.get_unchecked(first) };
+            // SAFETY: same contiguous non-empty chunk invariant guarantees `last < child_level.len()`.
+            hi = unsafe { child_level.get_unchecked(last) };
+        }
+        let range = lo.children.start as usize..hi.children.end as usize;
+        debug_assert!(range.start <= range.end && range.end <= self.entries.len());
+        // SAFETY: `lo` and `hi` are level-0 nodes built from consecutive
+        // `chunks(NODE_CAP)` slices of `self.entries`, so `lo.children.start..hi.children.end`
+        // spans every entry in `node`'s subtree and lies within `self.entries`.
+        unsafe { self.entries.get_unchecked(range) }
     }
 
     /// Append the live handles whose envelope intersects `query`.
@@ -324,7 +390,9 @@ impl StaticStrTree {
         out: &mut Vec<usize>,
     ) {
         if level == 0 {
-            let entries = self.leaf_entries(node);
+            // SAFETY: `visit_intersecting` descends from `self.roots()` through
+            // `child_nodes`, so `node` is a level-0 node produced by `build()` on `self`.
+            let entries = unsafe { self.leaf_entries(node) };
             out.reserve(entries.len());
             for entry in entries {
                 if intersects(&entry.envelope, query) && (ALL_LIVE || live.contains(entry.idx)) {
@@ -334,12 +402,8 @@ impl StaticStrTree {
             return;
         }
         let child_level = level.wrapping_sub(1);
-        let children = self
-            .levels
-            .get(child_level)
-            .expect("non-leaf node has a child level")
-            .get(node.children.start as usize..node.children.end as usize)
-            .expect("node child range was admitted when the tree was built");
+        // SAFETY: `level > 0` and `node` came from `self.levels[level]` via `roots()`/`child_nodes()`.
+        let children = unsafe { self.child_nodes(child_level, node) };
         for child in children {
             if intersects(&child.envelope, query) {
                 if covers_aabb(query, &child.envelope) {
@@ -360,7 +424,9 @@ impl StaticStrTree {
         out: &mut Vec<(usize, crate::Bounds)>,
     ) {
         if level == 0 {
-            let entries = self.leaf_entries(node);
+            // SAFETY: `visit_intersecting_entries` descends from `self.roots()` through
+            // `child_nodes`, so `node` is a level-0 node produced by `build()` on `self`.
+            let entries = unsafe { self.leaf_entries(node) };
             out.reserve(entries.len());
             for entry in entries {
                 if intersects(&entry.envelope, query) && (ALL_LIVE || live.contains(entry.idx)) {
@@ -370,12 +436,8 @@ impl StaticStrTree {
             return;
         }
         let child_level = level.wrapping_sub(1);
-        let children = self
-            .levels
-            .get(child_level)
-            .expect("non-leaf node has a child level")
-            .get(node.children.start as usize..node.children.end as usize)
-            .expect("node child range was admitted when the tree was built");
+        // SAFETY: `level > 0` and `node` came from `self.levels[level]` via `roots()`/`child_nodes()`.
+        let children = unsafe { self.child_nodes(child_level, node) };
         for child in children {
             if intersects(&child.envelope, query) {
                 if covers_aabb(query, &child.envelope) {
@@ -400,20 +462,9 @@ impl StaticStrTree {
         live: &LiveHandles,
         out: &mut Vec<usize>,
     ) {
-        if level == 0 {
-            append_all_live::<ALL_LIVE>(self.leaf_entries(node), live, out);
-            return;
-        }
-        let child_level = level.wrapping_sub(1);
-        let children = self
-            .levels
-            .get(child_level)
-            .expect("non-leaf node has a child level")
-            .get(node.children.start as usize..node.children.end as usize)
-            .expect("node child range was admitted when the tree was built");
-        for child in children {
-            self.append_subtree_live::<ALL_LIVE>(child_level, child, live, out);
-        }
+        // SAFETY: callers only pass nodes admitted from `self.levels[level]`.
+        let span = unsafe { self.subtree_entries(level, node) };
+        append_all_live::<ALL_LIVE>(span, live, out);
     }
 
     fn append_subtree_live_entries<const ALL_LIVE: bool>(
@@ -423,20 +474,9 @@ impl StaticStrTree {
         live: &LiveHandles,
         out: &mut Vec<(usize, crate::Bounds)>,
     ) {
-        if level == 0 {
-            append_all_live_entries::<ALL_LIVE>(self.leaf_entries(node), live, out);
-            return;
-        }
-        let child_level = level.wrapping_sub(1);
-        let children = self
-            .levels
-            .get(child_level)
-            .expect("non-leaf node has a child level")
-            .get(node.children.start as usize..node.children.end as usize)
-            .expect("node child range was admitted when the tree was built");
-        for child in children {
-            self.append_subtree_live_entries::<ALL_LIVE>(child_level, child, live, out);
-        }
+        // SAFETY: callers only pass nodes admitted from `self.levels[level]`.
+        let span = unsafe { self.subtree_entries(level, node) };
+        append_all_live_entries::<ALL_LIVE>(span, live, out);
     }
 
     /// Append the live handles whose envelope lies within squared distance
@@ -449,10 +489,24 @@ impl StaticStrTree {
         max_distance_2: f64,
         out: &mut Vec<usize>,
     ) {
+        if live.contains_all_up_to(self.initial_len) {
+            self.append_within_distance_2_impl::<true>(live, point, max_distance_2, out);
+        } else {
+            self.append_within_distance_2_impl::<false>(live, point, max_distance_2, out);
+        }
+    }
+
+    fn append_within_distance_2_impl<const ALL_LIVE: bool>(
+        &self,
+        live: &LiveHandles,
+        point: [f64; 2],
+        max_distance_2: f64,
+        out: &mut Vec<usize>,
+    ) {
         self.descend(
             |envelope| distance_2(envelope, point) <= max_distance_2,
             |entries| {
-                append_live(entries, live, out, |entry| {
+                append_live::<ALL_LIVE>(entries, live, out, |entry| {
                     distance_2(&entry.envelope, point) <= max_distance_2
                 });
             },
@@ -490,16 +544,14 @@ impl StaticStrTree {
         leaf: &mut impl FnMut(&[IndexEntry]),
     ) {
         if level == 0 {
-            leaf(self.leaf_entries(node));
+            // SAFETY: `visit` descends from `self.roots()` through `child_nodes`,
+            // so `node` is a level-0 node produced by `build()` on `self`.
+            leaf(unsafe { self.leaf_entries(node) });
             return;
         }
         let child_level = level.wrapping_sub(1);
-        let children = self
-            .levels
-            .get(child_level)
-            .expect("non-leaf node has a child level")
-            .get(node.children.start as usize..node.children.end as usize)
-            .expect("node child range was admitted when the tree was built");
+        // SAFETY: `level > 0` and `node` came from `self.levels[level]` via `roots()`/`child_nodes()`.
+        let children = unsafe { self.child_nodes(child_level, node) };
         for child in children {
             if enter(&child.envelope) {
                 self.visit(child_level, child, enter, leaf);
@@ -511,7 +563,7 @@ impl StaticStrTree {
 /// Append the handle of each live entry of one leaf that `keep` accepts. A
 /// leaf holds at most [`NODE_CAP`] entries, so one reservation covers the
 /// whole leaf and the pushes stay in capacity.
-fn append_live(
+fn append_live<const ALL_LIVE: bool>(
     entries: &[IndexEntry],
     live: &LiveHandles,
     out: &mut Vec<usize>,
@@ -519,7 +571,7 @@ fn append_live(
 ) {
     out.reserve(entries.len());
     for entry in entries {
-        if live.contains(entry.idx) && keep(entry) {
+        if keep(entry) && (ALL_LIVE || live.contains(entry.idx)) {
             out.push(entry.idx);
         }
     }
@@ -590,23 +642,22 @@ fn intersects(left: &AABB<[f64; 2]>, right: &AABB<[f64; 2]>) -> bool {
         & (left_upper[1] >= right_lower[1])
 }
 
+#[inline]
+fn ordered_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+#[inline]
+fn ordered_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+#[inline]
 fn distance_2(envelope: &AABB<[f64; 2]>, point: [f64; 2]) -> f64 {
     let lower = envelope.lower();
     let upper = envelope.upper();
-    let dx = if point[0] < lower[0] {
-        lower[0] - point[0]
-    } else if point[0] > upper[0] {
-        point[0] - upper[0]
-    } else {
-        0.0
-    };
-    let dy = if point[1] < lower[1] {
-        lower[1] - point[1]
-    } else if point[1] > upper[1] {
-        point[1] - upper[1]
-    } else {
-        0.0
-    };
+    let dx = point[0] - ordered_min(ordered_max(point[0], lower[0]), upper[0]);
+    let dy = point[1] - ordered_min(ordered_max(point[1], lower[1]), upper[1]);
     dx * dx + dy * dy
 }
 
@@ -1072,7 +1123,7 @@ mod tests {
     ) -> Vec<usize> {
         let mut ids: Vec<usize> = entries
             .iter()
-            .filter(|entry| !removed.contains(&entry.idx) && keep(entry))
+            .filter(|entry| removed.binary_search(&entry.idx).is_err() && keep(entry))
             .map(|entry| entry.idx)
             .collect();
         ids.sort_unstable();
@@ -1096,7 +1147,9 @@ mod tests {
         let entries = fixture(count);
         let tree = StaticStrTree::build(entries.clone(), entries.len()).expect("tree");
         let removed: Vec<usize> = (0..count).filter(|idx| idx % 7 == 3).collect();
-        let live = LiveHandles::from_sorted((0..count).filter(|handle| !removed.contains(handle)));
+        let live = LiveHandles::from_sorted(
+            (0..count).filter(|handle| removed.binary_search(handle).is_err()),
+        );
         assert_eq!(
             sorted(tree.live_entries(&live).map(|entry| entry.idx).collect()),
             brute(&entries, &removed, |_| true)
@@ -1125,6 +1178,46 @@ mod tests {
                 brute(&entries, &removed, |entry| entry
                     .envelope
                     .distance_2(&point)
+                    <= radius_2)
+            );
+        }
+    }
+
+    #[test]
+    fn subtree_span_and_all_live_queries_match_brute_force() {
+        // 300 entries produce 19 leaves under 2 root nodes, exercising O(height)
+        // contiguous subtree emission (`subtree_entries`) and both `ALL_LIVE`
+        // specializations without exceeding the Miri per-test budget.
+        let count = 300;
+        let entries = fixture(count);
+        let tree = StaticStrTree::build(entries.clone(), count).expect("tree");
+        let removed: Vec<usize> = (0..count).filter(|idx| idx % 7 == 3).collect();
+        let partial = LiveHandles::from_sorted(
+            (0..count).filter(|handle| removed.binary_search(handle).is_err()),
+        );
+        let all_live = LiveHandles::from_sorted(0..count);
+        let query = AABB::from_corners([0.0, 0.0], [200.0, 200.0]);
+
+        for (live, dropped) in [(&all_live, &[][..]), (&partial, removed.as_slice())] {
+            let expected = brute(&entries, dropped, |entry| entry.envelope.intersects(&query));
+            let mut hits = Vec::new();
+            tree.append_intersecting(live, &query, &mut hits);
+            assert_eq!(sorted(hits), expected);
+
+            let mut entry_hits = Vec::new();
+            tree.append_intersecting_entries(live, &query, &mut entry_hits);
+            assert_eq!(
+                sorted(entry_hits.iter().map(|&(idx, _)| idx).collect()),
+                expected
+            );
+
+            let point = [120.0, 90.0];
+            let radius_2 = 1_000.0;
+            let mut near = Vec::new();
+            tree.append_within_distance_2(live, point, radius_2, &mut near);
+            assert_eq!(
+                sorted(near),
+                brute(&entries, dropped, |entry| entry.envelope.distance_2(&point)
                     <= radius_2)
             );
         }

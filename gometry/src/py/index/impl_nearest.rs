@@ -182,12 +182,10 @@ impl HeapLeafPolicy<'_> {
         B: Fn(&AABB<[f64; 2]>) -> f64,
     {
         self.leaf_frontier.clear();
-        self.leaf_frontier.reserve(tree.leaf_entries(node).len());
-        for entry in tree
-            .leaf_entries(node)
-            .iter()
-            .filter(|entry| live.contains(entry.idx))
-        {
+        // SAFETY: `node` was read from `tree`'s level-0 layer via its own roots/children.
+        let entries = unsafe { tree.leaf_entries(node) };
+        self.leaf_frontier.reserve(entries.len());
+        for entry in entries.iter().filter(|entry| live.contains(entry.idx)) {
             self.leaf_frontier.push(LeafFrontierEntry {
                 bound: bound(&entry.envelope),
                 idx: entry.idx,
@@ -616,7 +614,9 @@ impl PySpatialIndex {
             }
             match node.node {
                 Frontier::Bulk(level, index) => {
-                    let bulk_node = self.bulk.node(level, index);
+                    // SAFETY: `Frontier::Bulk` entries are seeded only from `self.bulk.roots()`
+                    // and each node's admitted `children` range at `level - 1`.
+                    let bulk_node = unsafe { self.bulk.node(level, index) };
                     if level == 0 {
                         leaf_policy.visit_leaf(
                             &self.bulk,
@@ -629,8 +629,11 @@ impl PySpatialIndex {
                     } else {
                         let child_level = level.wrapping_sub(1);
                         for child in bulk_node.children.clone() {
+                            // SAFETY: `child` came from `bulk_node.children` at `level > 0`,
+                            // so `(child_level, child)` is in bounds of `self.bulk`.
+                            let child_node = unsafe { self.bulk.node(child_level, child) };
                             frontier.push(FrontierNode {
-                                bound: bound(&self.bulk.node(child_level, child).envelope),
+                                bound: bound(&child_node.envelope),
                                 node: Frontier::Bulk(child_level, child),
                             });
                         }
@@ -638,7 +641,9 @@ impl PySpatialIndex {
                 },
                 Frontier::Run(run, level, index) => {
                     let tree = self.overflow.run(run);
-                    let run_node = tree.node(level, index);
+                    // SAFETY: `Frontier::Run` entries are seeded only from `tree.roots()`
+                    // and each node's admitted `children` range at `level - 1`.
+                    let run_node = unsafe { tree.node(level, index) };
                     if level == 0 {
                         leaf_policy.visit_leaf(
                             tree,
@@ -651,7 +656,9 @@ impl PySpatialIndex {
                     } else {
                         let child_level = level.wrapping_sub(1);
                         for child in run_node.children.clone() {
-                            let child_node = tree.node(child_level, child);
+                            // SAFETY: `child` came from `run_node.children` at `level > 0`,
+                            // so `(child_level, child)` is in bounds of `tree`.
+                            let child_node = unsafe { tree.node(child_level, child) };
                             frontier.push(FrontierNode {
                                 bound: bound(&child_node.envelope),
                                 node: Frontier::Run(run, child_level, child),

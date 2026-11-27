@@ -47,29 +47,32 @@ fn scale(value: f64, factor: f64) -> i64 {
     rounded as i64
 }
 
-fn push_encoded_char(out: &mut String, value: char) {
-    out.push(value);
-}
-
-/// Append one signed value as zig-zag 5-bit chunks offset by 63.
-fn encode_value(value: i64, out: &mut String) {
-    let mut bits = value.wrapping_shl(1);
-    if value < 0 {
-        bits = !bits;
-    }
+/// Append one signed value as zig-zag 5-bit ASCII chunks offset by 63.
+fn encode_value(value: i64, out: &mut Vec<u8>) {
+    let mut bits = (value.wrapping_shl(1) ^ (value >> 63)).cast_unsigned();
+    let mut buf = [0_u8; 13];
+    let mut len = 0_usize;
     while bits >= 0x20 {
         let digit = (0x20 | (bits & 0x1F)) as u8;
-        push_encoded_char(out, char::from(digit.wrapping_add(63)));
+        *buf.get_mut(len)
+            .expect("64-bit zig-zag fits in 13 5-bit chunks") = digit.wrapping_add(63);
+        len = len.wrapping_add(1);
         bits >>= 5;
     }
-    push_encoded_char(out, char::from((bits as u8).wrapping_add(63)));
+    *buf.get_mut(len)
+        .expect("64-bit zig-zag fits in 13 5-bit chunks") = (bits as u8).wrapping_add(63);
+    len = len.wrapping_add(1);
+    out.extend_from_slice(
+        buf.get(..len)
+            .expect("encoded chunk count fits stack buffer"),
+    );
 }
 
 fn encode_xy(
     x: f64,
     y: f64,
     factor: f64,
-    out: &mut String,
+    out: &mut Vec<u8>,
     previous: &mut (i64, i64),
 ) -> PyResult<()> {
     // The format is WGS84 by definition: out-of-domain coordinates
@@ -90,20 +93,20 @@ fn encode_xy(
 }
 
 fn encode_line<C: Coordinates + ?Sized>(points: &C, factor: f64) -> PyResult<String> {
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(points.coord_count().saturating_mul(8));
     let mut previous = (0_i64, 0_i64);
     for point in points.iter_coords() {
         encode_xy(point.x, point.y, factor, &mut out, &mut previous)?;
     }
-    Ok(out)
+    Ok(String::from_utf8(out).expect("encoded polyline chunks are ASCII"))
 }
 
 fn encode_point(point: Point, factor: f64) -> PyResult<String> {
     // Construct the encoding directly — no Point→Vec→CoordSeq detour.
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(16);
     let mut previous = (0_i64, 0_i64);
     encode_xy(point.x, point.y, factor, &mut out, &mut previous)?;
-    Ok(out)
+    Ok(String::from_utf8(out).expect("encoded polyline chunks are ASCII"))
 }
 
 fn encode_shape(shape: &Shape, factor: f64) -> PyResult<String> {

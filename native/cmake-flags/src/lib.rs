@@ -44,45 +44,187 @@ pub fn add_file_prefix_map<M: std::fmt::Display>(config: &mut cmake::Config, map
     config.cflag(&flag).cxxflag(&flag);
 }
 
+/// Default x86-64 microarchitecture level matching `.cargo/config.toml`.
+const DEFAULT_X86_64_ARCH_FLAG: &str = "-march=x86-64-v2";
+
 /// Apply the release flags the workspace declares through
 /// `GOMETRY_RELEASE_CFLAGS` and `GOMETRY_RELEASE_CXXFLAGS`, unless the caller
 /// set the ambient variables cmake-rs reads itself.
+///
+/// When no explicit `GOMETRY_RELEASE_*`, ambient `CFLAGS`/`CXXFLAGS`, or
+/// target-suffixed override is set on non-MSVC `x86_64` targets, defaults to
+/// `-march=x86-64-v2` so bundled native libraries match `.cargo/config.toml`.
 pub fn configure_release_native_flags(config: &mut cmake::Config) -> Result<(), Box<dyn Error>> {
-    if let Some(flags) = release_native_flags("CFLAGS")?
-        && env::var_os("CFLAGS").is_none()
-        && !flags.is_empty()
-    {
+    if let Some(flags) = resolve_env_native_flags("CFLAGS")? {
         config.cflag(&flags);
     }
-    if let Some(flags) = release_native_flags("CXXFLAGS")?
-        && env::var_os("CXXFLAGS").is_none()
-        && !flags.is_empty()
-    {
+    if let Some(flags) = resolve_env_native_flags("CXXFLAGS")? {
         config.cxxflag(&flags);
     }
     Ok(())
 }
 
-fn release_native_flags(name: &str) -> Result<Option<String>, Box<dyn Error>> {
+fn resolve_env_native_flags(name: &str) -> Result<Option<String>, Box<dyn Error>> {
     let declared_name = format!("GOMETRY_RELEASE_{name}");
     println!("cargo:rerun-if-env-changed={declared_name}");
+    println!("cargo:rerun-if-env-changed={name}");
     let target_suffix = env::var("TARGET").unwrap_or_default().replace('-', "_");
     let target_name = format!("{name}_{target_suffix}");
-    let Some(declared) = env::var_os(&declared_name) else {
-        return Ok(None);
-    };
-    let declared = declared.to_string_lossy().into_owned();
-    for ambient_name in [name.to_owned(), target_name] {
-        if let Some(ambient) = env::var_os(&ambient_name) {
-            let ambient = ambient.to_string_lossy();
-            if ambient != declared {
+    if !target_suffix.is_empty() {
+        println!("cargo:rerun-if-env-changed={target_name}");
+    }
+    let declared = env::var_os(&declared_name).map(|v| v.to_string_lossy().into_owned());
+    let ambient = env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+    let target_ambient = (!target_suffix.is_empty())
+        .then(|| env::var_os(&target_name).map(|v| v.to_string_lossy().into_owned()))
+        .flatten();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").ok();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").ok();
+    resolve_native_flags(
+        name,
+        &declared_name,
+        &target_name,
+        declared.as_deref(),
+        ambient.as_deref(),
+        target_ambient.as_deref(),
+        target_arch.as_deref(),
+        target_env.as_deref(),
+    )
+    .map_err(Into::into)
+}
+
+fn resolve_native_flags(
+    name: &str,
+    declared_name: &str,
+    target_name: &str,
+    declared: Option<&str>,
+    ambient: Option<&str>,
+    target_ambient: Option<&str>,
+    target_arch: Option<&str>,
+    target_env: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(declared) = declared {
+        for (ambient_name, value) in [(name, ambient), (target_name, target_ambient)] {
+            if let Some(ambient) = value
+                && ambient != declared
+            {
                 return Err(format!(
                     "release native flags disagree: {declared_name}={declared:?}, \
                      {ambient_name}={ambient:?}"
-                )
-                .into());
+                ));
             }
         }
+        return Ok((ambient.is_none() && !declared.is_empty()).then(|| declared.to_owned()));
     }
-    Ok(Some(declared))
+    if ambient.is_some() || target_ambient.is_some() {
+        return Ok(None);
+    }
+    if target_arch == Some("x86_64") && target_env != Some("msvc") {
+        return Ok(Some(DEFAULT_X86_64_ARCH_FLAG.to_owned()));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_X86_64_ARCH_FLAG, resolve_native_flags};
+
+    #[test]
+    fn defaults_to_x86_64_v2_on_non_msvc_x86_64_without_overrides() {
+        assert_eq!(
+            resolve_native_flags(
+                "CFLAGS",
+                "GOMETRY_RELEASE_CFLAGS",
+                "CFLAGS_x86_64_unknown_linux_gnu",
+                None,
+                None,
+                None,
+                Some("x86_64"),
+                Some("gnu"),
+            )
+            .unwrap(),
+            Some(DEFAULT_X86_64_ARCH_FLAG.to_owned()),
+        );
+    }
+
+    #[test]
+    fn skips_default_arch_on_msvc_and_non_x86_64() {
+        for (arch, env) in [
+            (Some("x86_64"), Some("msvc")),
+            (Some("aarch64"), Some("gnu")),
+            (None, Some("gnu")),
+        ] {
+            assert_eq!(
+                resolve_native_flags(
+                    "CFLAGS",
+                    "GOMETRY_RELEASE_CFLAGS",
+                    "CFLAGS_target",
+                    None,
+                    None,
+                    None,
+                    arch,
+                    env,
+                )
+                .unwrap(),
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn respects_explicit_ambient_or_release_overrides() {
+        assert_eq!(
+            resolve_native_flags(
+                "CFLAGS",
+                "GOMETRY_RELEASE_CFLAGS",
+                "CFLAGS_x86_64_unknown_linux_gnu",
+                None,
+                Some("-march=native"),
+                None,
+                Some("x86_64"),
+                Some("gnu"),
+            )
+            .unwrap(),
+            None,
+        );
+        assert_eq!(
+            resolve_native_flags(
+                "CXXFLAGS",
+                "GOMETRY_RELEASE_CXXFLAGS",
+                "CXXFLAGS_x86_64_unknown_linux_gnu",
+                None,
+                None,
+                Some("-O3"),
+                Some("x86_64"),
+                Some("gnu"),
+            )
+            .unwrap(),
+            None,
+        );
+        assert_eq!(
+            resolve_native_flags(
+                "CFLAGS",
+                "GOMETRY_RELEASE_CFLAGS",
+                "CFLAGS_x86_64_unknown_linux_gnu",
+                Some("-march=x86-64-v3"),
+                None,
+                None,
+                Some("x86_64"),
+                Some("gnu"),
+            )
+            .unwrap(),
+            Some("-march=x86-64-v3".to_owned()),
+        );
+        resolve_native_flags(
+            "CFLAGS",
+            "GOMETRY_RELEASE_CFLAGS",
+            "CFLAGS_x86_64_unknown_linux_gnu",
+            Some("-march=x86-64-v3"),
+            Some("-march=x86-64-v2"),
+            None,
+            Some("x86_64"),
+            Some("gnu"),
+        )
+        .unwrap_err();
+    }
 }

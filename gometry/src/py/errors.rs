@@ -115,7 +115,7 @@ pub(crate) fn note_geometry_type_got(err: PyErr, got: &str) -> PyErr {
     Python::attach(|py| {
         if err.is_instance_of::<GeometryTypeError>(py) {
             let value = err.value(py);
-            let missing_got = value.getattr("got").map_or(true, |attr| attr.is_none());
+            let missing_got = value.getattr("got").ok().is_none_or(|attr| attr.is_none());
             if missing_got {
                 drop(value.setattr("got", got));
             }
@@ -138,7 +138,7 @@ pub(crate) fn note_array_geometry_type_got(err: PyErr, array: &crate::PyGeometry
             return;
         }
         let value = err.value(py);
-        let missing_got = value.getattr("got").map_or(true, |attr| attr.is_none());
+        let missing_got = value.getattr("got").ok().is_none_or(|attr| attr.is_none());
         if !missing_got {
             return;
         }

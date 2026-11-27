@@ -6,8 +6,10 @@ use super::binary_view::{
     validate_binary_view_prefixes,
 };
 use super::layout::{ArrowFormat, NullCount};
-use super::node::owned_or_raw_row_valid;
-use super::*;
+use super::{
+    Arc, CaptureLayout, ForeignArrowBuffer, IndexMap, PyOverflowError, PyResult, PyTypeError,
+    arc_from_vec, arc_new, arrow, storage,
+};
 
 /// Snapshot every schema-sized buffer once for this native node, then run
 /// content validation **only on the owned copies** (design-1: never
@@ -45,7 +47,7 @@ pub(super) enum OwnedBufferSlots {
     BinaryView {
         validity: OwnedBuffer,
         views: OwnedBuffer,
-        data: Arc<HashMap<usize, OwnedBuffer>>,
+        data: Arc<IndexMap<usize, OwnedBuffer>>,
         n_buffers: usize,
     },
 }
@@ -102,7 +104,7 @@ pub(super) fn snapshot_native_buffers(array: &mut CaptureLayout) -> PyResult<Own
         // Phase 3: each referenced payload retains only its selected envelope
         // (not the physical parent prefix), after the owned descriptors have
         // been rebased to that local origin.
-        let mut data = HashMap::new();
+        let mut data = IndexMap::default();
         data.reserve(ranges.len());
         for (&data_index, range) in &ranges {
             let len = range
@@ -312,12 +314,21 @@ fn owned_f64_from_le_bytes(bytes: &[u8]) -> PyResult<Arc<Vec<f64>>> {
             "Arrow float64 values length is not a multiple of 8",
         ));
     }
-    let (chunks, rest) = bytes.as_chunks::<8>();
-    debug_assert!(rest.is_empty());
-    let mut values = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        values.push(f64::from_le_bytes(*chunk));
-    }
+    let count = bytes.len() / 8;
+    let values = if cfg!(target_endian = "little") {
+        use zerocopy::IntoBytes as _;
+        let mut values = vec![0.0_f64; count];
+        values.as_mut_bytes().copy_from_slice(bytes);
+        values
+    } else {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        debug_assert!(rest.is_empty());
+        let mut values = Vec::with_capacity(count);
+        for chunk in chunks {
+            values.push(f64::from_le_bytes(*chunk));
+        }
+        values
+    };
     Ok(arc_from_vec(values))
 }
 
@@ -329,12 +340,32 @@ fn validate_owned_null_count(array: &CaptureLayout, buffers: &OwnedBufferSlots) 
     if expected == 0 {
         return Ok(());
     }
-    let mut actual = 0_usize;
-    for row in 0..array.length {
-        if !owned_or_raw_row_valid(array, buffers, row)? {
-            actual = actual.wrapping_add(1);
+    let Some(OwnedBuffer::Bytes(bitmap)) = buffers.get(0) else {
+        return Err(PyTypeError::new_err(
+            "Arrow validity bitmap is required when null_count > 0",
+        ));
+    };
+    let actual = if bitmap.is_empty() {
+        0
+    } else {
+        let bit_offset = array.offset % 8;
+        let end = bit_offset
+            .checked_add(array.length)
+            .ok_or_else(|| PyTypeError::new_err("Arrow validity index overflows"))?;
+        if end.div_ceil(8) > bitmap.len() {
+            return Err(PyTypeError::new_err(
+                "Arrow validity bitmap is shorter than declared",
+            ));
         }
-    }
+        let present = storage::ValidityMask::from_bitmap(
+            crate::geometry::SharedSlice::from_arc_vec(Arc::clone(bitmap)),
+            bit_offset,
+            array.length,
+        )
+        .as_ref()
+        .map_or(array.length, storage::ValidityMask::present_count);
+        array.length.wrapping_sub(present)
+    };
     if actual != expected {
         return Err(arrow::geoarrow_parse_error(format!(
             "Arrow null_count ({expected}) does not match validity bitmap ({actual} null rows)"

@@ -97,15 +97,26 @@ def reject_overriding_flags() -> None:
             )
 
 
+_ATOMIC_COUNTER_FLAG = '-Cllvm-args=-instrprof-atomic-counter-update-all=true'
+
+
 def flags(phase: str, config: dict, adapter, profile: Path | None) -> list[str]:
     common = pipeline_flags(config)
     if phase == 'baseline':
         return list(common)
     if phase == 'generate':
+        atomic_counters = (
+            getattr(
+                adapter,
+                'ATOMIC_COUNTERS',
+                Path(getattr(adapter, 'PACKAGE', '')).name == 'h2corn',
+            )
+            and _ATOMIC_COUNTER_FLAG not in adapter.GENERATE_FLAGS
+        )
         return [
             *common,
             '-Cprofile-generate=/tmp/pgo-parent',
-            '-Cllvm-args=-instrprof-atomic-counter-update-all=true',
+            *((_ATOMIC_COUNTER_FLAG,) if atomic_counters else ()),
             *adapter.GENERATE_FLAGS,
         ]
     if profile is None:
@@ -260,7 +271,7 @@ def release(
         'CIBW_TEST_SKIP': '',
         'CIBW_CONTAINER_ENGINE': engine + f' --volume {work}:/pgo',
         'CIBW_BEFORE_ALL_LINUX': os.environ['CIBW_BEFORE_ALL_LINUX']
-        + ' && rustup component add llvm-tools-preview --toolchain "$RUSTUP_TOOLCHAIN"',
+        + ' && rustup component add llvm-tools --toolchain "$RUSTUP_TOOLCHAIN"',
     }
     wheels = {}
     profile = None

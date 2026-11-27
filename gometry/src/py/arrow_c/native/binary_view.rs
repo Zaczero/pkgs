@@ -3,7 +3,7 @@ use zerocopy::{ByteOrder, FromBytes, Immutable, IntoBytes, KnownLayout, LittleEn
 
 use super::buffers::{OwnedBuffer, checked_byte_span, snapshot_one_buffer_range};
 use super::layout::NullCount;
-use super::*;
+use super::{Arc, CaptureLayout, IndexMap, PyResult, PyTypeError, arc_from_vec};
 
 /// 16-byte Arrow BinaryView / StringView descriptor.
 ///
@@ -47,7 +47,7 @@ impl<O: ByteOrder> BinaryViewDescriptor<O> {
 pub(super) fn validate_binary_view_prefixes(
     validity: &OwnedBuffer,
     views: &OwnedBuffer,
-    data: &HashMap<usize, OwnedBuffer>,
+    data: &IndexMap<usize, OwnedBuffer>,
     array: &CaptureLayout,
 ) -> PyResult<()> {
     let OwnedBuffer::Bytes(validity) = validity else {
@@ -122,8 +122,8 @@ pub(super) fn scan_binary_view_data_ranges_owned(
     array: &CaptureLayout,
     validity: &OwnedBuffer,
     views: &OwnedBuffer,
-) -> PyResult<HashMap<usize, std::ops::Range<usize>>> {
-    let mut ranges = HashMap::new();
+) -> PyResult<IndexMap<usize, std::ops::Range<usize>>> {
+    let mut ranges = IndexMap::default();
     if array.length == 0 {
         return Ok(ranges);
     }
@@ -136,7 +136,7 @@ pub(super) fn scan_binary_view_data_ranges_owned(
         return Ok(ranges);
     }
     let sizes_index = array.n_buffers.wrapping_sub(1);
-    let mut declared_sizes = HashMap::new();
+    let mut declared_sizes = IndexMap::default();
     let descriptors = BinaryViewDescriptor::<LittleEndian>::slice_from_bytes(views);
     if descriptors.len() < array.length {
         return Err(PyTypeError::new_err(
@@ -219,7 +219,7 @@ pub(super) fn rebase_owned_binary_view_offsets(
     array: &CaptureLayout,
     validity: &OwnedBuffer,
     views: &OwnedBuffer,
-    ranges: &HashMap<usize, std::ops::Range<usize>>,
+    ranges: &IndexMap<usize, std::ops::Range<usize>>,
 ) -> PyResult<OwnedBuffer> {
     let OwnedBuffer::Bytes(views) = views else {
         return Ok(views.clone());

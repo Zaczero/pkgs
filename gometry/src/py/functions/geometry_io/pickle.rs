@@ -296,9 +296,18 @@ fn pickled_csr_offsets<Level>(
             "packed-array pickle offset byte length is not a multiple of four",
         ));
     }
-    let chunks = bytes.as_chunks::<4>().0;
-    let mut offsets = Vec::with_capacity(chunks.len());
-    offsets.extend(chunks.iter().map(|chunk| i32::from_le_bytes(*chunk)));
+    let count = bytes.len() / 4;
+    let offsets = if cfg!(target_endian = "little") {
+        use zerocopy::IntoBytes as _;
+        let mut offsets = vec![0_i32; count];
+        offsets.as_mut_bytes().copy_from_slice(bytes);
+        offsets
+    } else {
+        let chunks = bytes.as_chunks::<4>().0;
+        let mut offsets = Vec::with_capacity(count);
+        offsets.extend(chunks.iter().map(|chunk| i32::from_le_bytes(*chunk)));
+        offsets
+    };
     CsrOffsetColumn::try_from_shared_i32(SharedSlice::from_vec(offsets), end_cap).map_err(|error| {
         match error.kind() {
             crate::error::ErrorKind::Geometry(
@@ -329,9 +338,18 @@ fn pickled_coordseq(
                 "packed-array pickle coordinate byte length is not a multiple of eight",
             ));
         }
-        let chunks = bytes.as_chunks::<8>().0;
-        let mut values = Vec::with_capacity(chunks.len());
-        values.extend(chunks.iter().map(|chunk| f64::from_le_bytes(*chunk)));
+        let count = bytes.len() / 8;
+        let values = if cfg!(target_endian = "little") {
+            use zerocopy::IntoBytes as _;
+            let mut values = vec![0.0_f64; count];
+            values.as_mut_bytes().copy_from_slice(bytes);
+            values
+        } else {
+            let chunks = bytes.as_chunks::<8>().0;
+            let mut values = Vec::with_capacity(count);
+            values.extend(chunks.iter().map(|chunk| f64::from_le_bytes(*chunk)));
+            values
+        };
         Ok(values)
     };
     let xs = column(xs)?;

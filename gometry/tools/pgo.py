@@ -10,12 +10,27 @@ from pathlib import Path
 import pgo_process
 
 GENERATE_FLAGS = ()
+ATOMIC_COUNTERS = False
 PACKAGE = Path(__file__).resolve().parents[1]
-OPERATIONS = 120
+OPERATIONS = 209
 EXPECTED_FUNCTIONS = [
     '15geographic_area12polygon_area',
     '7overlay',
     '13segment_index',
+    '8str_tree',
+    '8delaunay',
+    '7voronoi',
+    '6relate',
+    '9hausdorff',
+    '7frechet',
+    '9polylabel',
+    '9subdivide',
+    '4snap',
+    '8polyline',
+    '8coverage',
+    '3wkb',
+    '3wkt',
+    '7geojson',
 ]
 stage_generator = pgo_process.stage_generator
 verify_runtime = pgo_process.verify_runtime
@@ -65,7 +80,7 @@ def train() -> None:
     units = 0
 
     # 1. Projected Cartesian geometries: packed points, lines, rectangles,
-    #    irregular polygons, and holed polygons (independent synthetic layout).
+    #    irregular polygons, holed polygons, and self-intersecting polygons.
     n_pts = 8_000
     px = np.array([rng.uniform(0.0, 50_000.0) for _ in range(n_pts)], dtype=np.float64)
     py = np.array([rng.uniform(0.0, 50_000.0) for _ in range(n_pts)], dtype=np.float64)
@@ -83,11 +98,14 @@ def train() -> None:
     parcels = gm.GeometryArray(parcels_list, crs=3857)
     units += 1
 
-    # Irregular & holed polygons + lines for predicates, overlay, and measurements.
+    # Irregular, holed, and bowtie polygons + lines for predicates, overlay,
+    # validity repair, tessellation, and measurements.
     poly_a_list = []
     poly_b_list = []
     lines_list = []
+    lines_b_list = []
     holed_list = []
+    invalid_list = []
     for i in range(400):
         cx = rng.uniform(1_000.0, 48_000.0)
         cy = rng.uniform(1_000.0, 48_000.0)
@@ -102,15 +120,36 @@ def train() -> None:
         if i % 3 == 0:
             hole = _regular_ngon(cx, cy, rad * 0.42, 6, 0.2)
             holed_list.append(gm.Polygon(shell, [hole], crs=3857))
+        if i < 60:
+            invalid_list.append(
+                gm.Polygon(
+                    [
+                        (cx - rad, cy - rad),
+                        (cx + rad, cy + rad),
+                        (cx + rad, cy - rad),
+                        (cx - rad, cy + rad),
+                        (cx - rad, cy - rad),
+                    ],
+                    crs=3857,
+                )
+            )
         line_pts = [
             (cx + rng.uniform(-rad, rad), cy + rng.uniform(-rad, rad))
             for _ in range(4 + (i % 6))
         ]
         lines_list.append(gm.LineString(line_pts, crs=3857))
+        lines_b_list.append(
+            gm.LineString(
+                [(x + rad * 0.15, y - rad * 0.1) for x, y in line_pts], crs=3857
+            )
+        )
 
     polys_a = gm.GeometryArray(poly_a_list, crs=3857)
     polys_b = gm.GeometryArray(poly_b_list, crs=3857)
     lines = gm.GeometryArray(lines_list, crs=3857)
+    lines_b = gm.GeometryArray(lines_b_list, crs=3857)
+    holed_polys = gm.GeometryArray(holed_list, crs=3857)
+    invalid_polys = gm.GeometryArray(invalid_list, crs=3857)
     mixed_proj = gm.GeometryArray(
         [
             *[gm.Point(float(px[i]), float(py[i]), crs=3857) for i in range(250)],
@@ -120,14 +159,18 @@ def train() -> None:
         ],
         crs=3857,
     )
-    units += 4
+    site_cloud = gm.MultiPoint(
+        [(float(px[i]), float(py[i])) for i in range(180)], crs=3857
+    )
+    units += 6
 
-    # 2. Spatial indexing, viewport queries, nearest neighbor, and joins (projected).
+    # 2. Spatial indexing, exact rectangle queries, nearest neighbor, and joins.
     vx0 = np.array([rng.uniform(0.0, 44_000.0) for _ in range(128)])
     vy0 = np.array([rng.uniform(0.0, 44_000.0) for _ in range(128)])
     vw = np.array([rng.uniform(1_200.0, 5_500.0) for _ in range(128)])
     vh = np.array([rng.uniform(1_200.0, 5_500.0) for _ in range(128)])
     viewports = gm.boxes(vx0, vy0, vx0 + vw, vy0 + vh, crs=3857)
+    scalar_rect = gm.box(5_000.0, 5_000.0, 22_000.0, 22_000.0, crs=3857)
 
     idx_mixed = gm.SpatialIndex(mixed_proj)
     idx_parcels = gm.SpatialIndex(parcels)
@@ -135,15 +178,21 @@ def train() -> None:
         _ = idx_mixed.candidates(viewports).to_pairs()
         _ = idx_mixed.query(viewports, predicate='intersects')
         _ = idx_parcels.query(viewports, predicate='intersects')
+        _ = idx_mixed.query(scalar_rect, predicate='intersects')
         _ = idx_parcels.nearest(pts_proj[:1_000], k=1)
         _ = gm.join(pts_proj[:2_000], parcels, predicate='within')
-        units += 5
+        units += 6
 
-    # 3. Pairwise predicates, prepared topology, measurements, and constructive/overlay.
+    # 3. Pairwise predicates, DE-9IM relate, validity, distances, linear
+    #    referencing, hulls, constructive editing, overlay, and tessellation.
+    affine_matrix = (1.0, 0.1, -0.1, 1.0, 10.0, -5.0)
     for _ in range(4):
         _ = gm.intersects(polys_a, polys_b)
         _ = gm.contains(parcels[:400], pts_proj[:400])
+        _ = gm.relate(polys_a[:100], polys_b[:100])
         _ = gm.distance(polys_a[:200], polys_b[:200])
+        _ = gm.hausdorff_distance(polys_a[:120], polys_b[:120])
+        _ = gm.frechet_distance(lines[:120], lines_b[:120])
         _ = polys_a.area
         _ = lines.length
         _ = gm.intersection(polys_a[:120], polys_b[:120])
@@ -152,7 +201,25 @@ def train() -> None:
         _ = gm.coverage_union_all(parcels[:256])
         _ = lines[:150].buffer(120.0)
         _ = polys_a[:200].simplify(25.0)
-        units += 11
+        _ = polys_a[:200].is_valid
+        _ = invalid_polys.is_valid
+        _ = invalid_polys.make_valid()
+        _ = lines[:150].line_interpolate(0.5, normalized=True)
+        _ = lines[:150].line_locate(pts_proj[:150])
+        _ = polys_a[:150].convex_hull()
+        _ = site_cloud.concave_hull(concavity=2.0)
+        _ = polys_a[:80].subdivide(max_vertices=12)
+        _ = gm.snap(polys_a[:80], polys_b[:80], 15.0)
+        _ = polys_a[:200].affine_transform(affine_matrix)
+        _ = polys_a[:150].minimum_rotated_rectangle()
+        _ = holed_polys[:60].polylabel(tolerance=1.0)
+        units += 26
+
+    for _ in range(3):
+        _ = site_cloud.triangulate(method='delaunay')
+        _ = site_cloud.voronoi()
+        _ = polys_a[:40].triangulate(method='constrained')
+        units += 3
 
     # 4. Geographic (EPSG:4326) operations: geodesic distance, ellipsoidal chart-edge
     #    area, geographic spatial index & joins, and CRS reprojection.
@@ -164,6 +231,7 @@ def train() -> None:
     gpts_b = gm.points(lons_b, lats_b, crs=4326)
 
     geo_polys_list = []
+    geo_lines_list = []
     for i in range(180):
         lon0 = rng.uniform(-160.0, 160.0)
         lat0 = rng.uniform(-58.0, 58.0)
@@ -174,7 +242,17 @@ def train() -> None:
             geo_polys_list.append(gm.Polygon(shell, [hole], crs=4326))
         else:
             geo_polys_list.append(gm.Polygon(shell, crs=4326))
+        geo_lines_list.append(
+            gm.LineString(
+                [
+                    (lon0 + k * 0.05, lat0 + math.sin(k + i) * 0.04)
+                    for k in range(6 + (i % 5))
+                ],
+                crs=4326,
+            )
+        )
     geo_polys = gm.GeometryArray(geo_polys_list, crs=4326)
+    geo_lines = gm.GeometryArray(geo_lines_list, crs=4326)
     gvx0 = np.array([rng.uniform(-155.0, 145.0) for _ in range(64)])
     gvy0 = np.array([rng.uniform(-55.0, 45.0) for _ in range(64)])
     geo_viewports = gm.boxes(gvx0, gvy0, gvx0 + 6.0, gvy0 + 5.0, crs=4326)
@@ -201,10 +279,15 @@ def train() -> None:
         _ = gm.tile_cover(cover_region, 9)
         units += 6
 
-    # 6. Serialization & interchange: WKB, WKT, GeoJSON, Arrow, and MVT.
+    # 6. Serialization & interchange: 2D/3D/4D WKB/WKT/GeoJSON, Polylines,
+    #    Arrow, and MVT.
     wkb = polys_a.to_wkb()
     wkt = polys_a[:200].to_wkt()
     geojson = geo_polys[:80].to_geojson()
+    geojson_features = gm.Features(
+        geo_polys[:80],
+        [{'z_key': i, 'a_key': f'item-{i}', 'name': f'parcel-{i}'} for i in range(80)],
+    ).to_geojson()
     arrow_arr = polys_a.to_arrow()
     mvt_tile = gm.Tile(x=532, y=348, zoom=10)
     layer_geom = gm.GeometryArray(
@@ -220,14 +303,46 @@ def train() -> None:
     mvt_features = gm.Features(layer_geom, [{'height': i} for i in range(60)])
     prepared_mvt = gm.mvt_prepare(mvt_features, tile=mvt_tile)
     mvt_bytes = gm.to_mvt(prepared_mvt, layer='buildings')
+
+    geoms_z = gm.from_wkt(
+        [
+            f'LINESTRING Z ({i * 0.1} {48.0 + i * 0.01} {100.0 + i}, '
+            f'{i * 0.1 + 0.05} {48.02 + i * 0.01} {105.0 + i})'
+            for i in range(80)
+        ],
+        crs=4326,
+    )
+    geoms_zm = gm.from_wkt(
+        [
+            f'LINESTRING ZM ({i * 10.0} {i * 5.0} {10.0 + i} {i * 0.5}, '
+            f'{i * 10.0 + 4.0} {i * 5.0 + 3.0} {12.0 + i} {i * 0.5 + 1.0})'
+            for i in range(80)
+        ],
+        crs=3857,
+    )
     for _ in range(2):
         _ = gm.from_wkb(wkb)
         _ = gm.from_wkt(wkt)
         _ = gm.from_geojson(geojson, as_features=False)
+        _ = gm.from_geojson(geojson_features, as_features=True)
         _ = gm.from_arrow(arrow_arr)
         _ = gm.from_mvt(mvt_bytes, tile=mvt_tile)
-        units += 5
+        polylines = geo_lines.to_polyline()
+        _ = gm.from_polyline(polylines)
+        wkb_z = geoms_z.to_wkb()
+        wkb_zm = geoms_zm.to_wkb()
+        _ = gm.from_wkb(wkb_z)
+        _ = gm.from_wkb(wkb_zm)
+        wkt_z = geoms_z.to_wkt()
+        wkt_zm = geoms_zm.to_wkt()
+        _ = gm.from_wkt(wkt_z)
+        _ = gm.from_wkt(wkt_zm)
+        geojson_z = geoms_z.to_geojson()
+        _ = gm.from_geojson(geojson_z, as_features=False)
+        units += 11
 
+    if units != OPERATIONS:
+        raise RuntimeError(f'PGO unit count mismatch: {units} != {OPERATIONS}')
     pgo_process.completed(units, Path(_lib.__file__))
 
 

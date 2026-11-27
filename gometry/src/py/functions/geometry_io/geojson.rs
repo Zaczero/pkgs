@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fmt;
 
 use pyo3::exceptions::PyTypeError;
@@ -10,6 +9,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::collections::{HashMap, try_hash_map};
 use crate::py::functions::bulk_rows::{StreamedShape, batch_bulk};
 use crate::py::{errors, support};
 use crate::{
@@ -368,7 +368,7 @@ fn materialize_text_features(py: Python<'_>, output: TextFeatureOutput) -> PyRes
     let geometries = output.geometries.into_pyobject(py)?.into_any();
     let mut properties = Vec::with_capacity(output.side_rows.len());
     let mut ids = Vec::with_capacity(output.side_rows.len());
-    let mut key_intern: HashMap<String, Py<PyString>> = HashMap::new();
+    let mut key_intern: HashMap<String, Py<PyString>> = try_hash_map()?;
     for (property, id) in output.side_rows {
         let (property, id) = normalize_feature_side_data(py, property, id, &mut key_intern)?;
         properties.push(property);
@@ -668,7 +668,7 @@ fn build_python_features(
     let mut properties = Vec::new();
     let mut ids = Vec::new();
     let mut has_feature = false;
-    let mut key_intern: HashMap<String, Py<PyString>> = HashMap::new();
+    let mut key_intern: HashMap<String, Py<PyString>> = try_hash_map()?;
     let row_crs = crs.clone();
     let parse_crs = crs.clone();
     let geometries = batch_bulk(
@@ -985,7 +985,7 @@ fn build_features(
     let mut ids = Vec::new();
     let mut shapes = crate::array::StreamingShapes::new();
     let mut has_feature = false;
-    let mut key_intern: HashMap<String, Py<PyString>> = HashMap::new();
+    let mut key_intern: HashMap<String, Py<PyString>> = try_hash_map()?;
     for (row_index, row) in rows.enumerate() {
         let row = row?;
         crate::check_python_signals(py, row_index)?;
@@ -1624,16 +1624,21 @@ impl<'text> RawJsonToPy<'_, 'text, '_> {
             }
         }
         self.consume(b'}')?;
-        if let Some(entries) = spilled {
-            let mut deduped: HashMap<std::borrow::Cow<'text, str>, Py<PyAny>> =
-                HashMap::with_capacity(entries.len());
-            for (k, v) in entries {
-                deduped.insert(k, v);
-            }
-            let mut sorted: Vec<_> = deduped.into_iter().collect();
-            sorted.sort_unstable_by(|left, right| left.0.as_ref().cmp(right.0.as_ref()));
+        if let Some(mut entries) = spilled {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "stable sort preserves arrival order for duplicate JSON keys so keep-last dedup honors last-wins semantics"
+            )]
+            entries.sort_by(|left, right| left.0.as_ref().cmp(right.0.as_ref()));
+            let mut iter = entries.into_iter().peekable();
             let out = PyDict::new(self.py);
-            for (key, value) in sorted {
+            while let Some((key, value)) = iter.next() {
+                if iter
+                    .peek()
+                    .is_some_and(|(next_key, _)| next_key.as_ref() == key.as_ref())
+                {
+                    continue;
+                }
                 let py_key = self.intern_key(key.as_ref());
                 out.set_item(py_key.bind(self.py), value)?;
             }

@@ -278,23 +278,22 @@ fn table_child(root: &ArrayData, child_index: usize) -> PyResult<ArrayData> {
     let child = normalize_offset(child).map_err(|error| arrow_error(&error))?;
     let mut output = MutableArrayData::try_new(vec![&child], true, root.len())
         .map_err(|error| arrow_error(&error))?;
-    let mut start = 0_usize;
-    while start < root.len() {
-        let valid = nulls.is_valid(start);
-        let mut end = start.saturating_add(1);
-        while end < root.len() && nulls.is_valid(end) == valid {
-            end = end.saturating_add(1);
-        }
-        if valid {
+    let mut cursor = 0_usize;
+    for (start, end) in nulls.valid_slices() {
+        if start > cursor {
             output
-                .try_extend(0, start, end)
-                .map_err(|error| arrow_error(&error))?;
-        } else {
-            output
-                .try_extend_nulls(end.wrapping_sub(start))
+                .try_extend_nulls(start.wrapping_sub(cursor))
                 .map_err(|error| arrow_error(&error))?;
         }
-        start = end;
+        output
+            .try_extend(0, start, end)
+            .map_err(|error| arrow_error(&error))?;
+        cursor = end;
+    }
+    if cursor < root.len() {
+        output
+            .try_extend_nulls(root.len().wrapping_sub(cursor))
+            .map_err(|error| arrow_error(&error))?;
     }
     snapshot(&output.freeze()).map_err(|error| arrow_error(&error))
 }
