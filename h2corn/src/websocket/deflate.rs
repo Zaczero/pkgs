@@ -176,13 +176,11 @@ impl MessageInflater {
         loop {
             let before = self.decoder.total_out();
             let consumed_before = self.decoder.total_in();
+            let window = inflate_window(&mut self.out, max_message_size);
+            let window_len = window.len();
             let status = self
                 .decoder
-                .decompress_uninit(
-                    input,
-                    inflate_window(&mut self.out, max_message_size),
-                    flush,
-                )
+                .decompress_uninit(input, window, flush)
                 .map_err(|_| WebSocketProtocolError::InvalidCompressedPayload)?;
             let written = usize::try_from(
                 self.decoder
@@ -210,7 +208,7 @@ impl MessageInflater {
             *input = input
                 .get(consumed..)
                 .expect("decompressor consumes only supplied input");
-            if input.is_empty() || status == Status::StreamEnd {
+            if status == Status::StreamEnd || (input.is_empty() && written < window_len) {
                 return Ok(status);
             }
             if consumed == 0 && written == 0 {
@@ -684,5 +682,36 @@ mod tests {
     #[case::permessage_deflate_8(b"permessage-deflate; =8")]
     fn deflate_offer_parser_rejects_incompatible_parameters(#[case] offer: &[u8]) {
         assert!(!offers_compatible_permessage_deflate(offer), "{offer:?}");
+    }
+
+    #[test]
+    fn inflater_drains_high_ratio_payload_when_window_fills_on_final_bytes() {
+        // RFC 7692 message with trailing 00 00 ff ff stripped whose compressed
+        // length is tiny compared to its decompressed size (4 KiB of 'a').
+        let original = vec![b'a'; 4096];
+        let mut deflater = None;
+        let compressed = PerMessageDeflateEnabled::compress(&mut deflater, &original)
+            .unwrap()
+            .expect("highly compressible payload compresses");
+        assert!(compressed.len() < 64);
+
+        let mut inflater = MessageInflater::new();
+        inflater.push(&compressed, None).unwrap();
+        let inflated = inflater.finish(None).unwrap();
+        assert_eq!(inflated.as_ref(), original.as_slice());
+
+        // Also verify with an explicit max_message_size bound matching exact size.
+        let mut bounded = MessageInflater::new();
+        bounded.push(&compressed, Some(original.len())).unwrap();
+        let inflated_bounded = bounded.finish(Some(original.len())).unwrap();
+        assert_eq!(inflated_bounded.as_ref(), original.as_slice());
+
+        // And verify exceeding max_message_size by 1 byte is rejected.
+        let mut too_small = MessageInflater::new();
+        let err = too_small
+            .push(&compressed, Some(original.len() - 1))
+            .and_then(|()| too_small.finish(Some(original.len() - 1)))
+            .unwrap_err();
+        assert!(matches!(err, WebSocketProtocolError::MessageTooLarge));
     }
 }

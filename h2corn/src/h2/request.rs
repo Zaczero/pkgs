@@ -7,8 +7,8 @@ use crate::error::{ErrorExt as _, H2CornError, H2Error};
 use crate::h2::frame::{self, ErrorCode, RawFrame, StreamId};
 use crate::hpack::{DecodeBlockError, Decoder, DecoderError, HpackField};
 use crate::http::header::{
-    header_is_single_token, parse_content_length_header, request_authority_is_valid,
-    request_scheme_is_valid, trailer_field_name_is_forbidden,
+    parse_content_length_header, request_authority_is_valid, request_scheme_is_valid,
+    trailer_field_name_is_forbidden,
 };
 use crate::http::header_meta::RequestHeaderMeta;
 use crate::http::header_value::header_value_is_valid;
@@ -527,9 +527,7 @@ fn validate_regular_h2_field(
             | KnownRequestHeaderName::TransferEncoding
             | KnownRequestHeaderName::Upgrade,
         ) => return Err(H2Error::InvalidRequestField),
-        Some(KnownRequestHeaderName::Te)
-            if !header_is_single_token(value.as_ref(), b"trailers") =>
-        {
+        Some(KnownRequestHeaderName::Te) if !value.as_ref().eq_ignore_ascii_case(b"trailers") => {
             return Err(H2Error::InvalidRequestField);
         },
         _ => {},

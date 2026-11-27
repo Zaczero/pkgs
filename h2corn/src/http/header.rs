@@ -400,21 +400,6 @@ pub(crate) fn parse_connection_header_tokens(value: &[u8]) -> ConnectionHeaderTo
     tokens
 }
 
-pub(crate) fn header_is_single_token(value: &[u8], token: &[u8]) -> bool {
-    let mut found = None;
-    for current in split_commas_bytes(value) {
-        let current = current.trim_ascii();
-        if current.is_empty() {
-            continue;
-        }
-        if found.is_some() {
-            return false;
-        }
-        found = Some(current);
-    }
-    found.is_some_and(|current| current.eq_ignore_ascii_case(token))
-}
-
 pub(crate) fn parse_content_length_header(value: &[u8]) -> Option<u64> {
     let mut parsed = None;
     for member in split_commas_bytes(value) {

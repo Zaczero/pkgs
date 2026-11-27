@@ -576,7 +576,17 @@ impl<'py> AsgiMessage<'py> {
             // substitute a fallback.
             let flags = rustix::fs::fcntl_getfl(&duplicated)
                 .map_err(|err| H2CornError::from(io::Error::from(err)))?;
-            if flags & rustix::fs::OFlags::ACCMODE == rustix::fs::OFlags::WRONLY {
+            let is_path_only = {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    flags.contains(rustix::fs::OFlags::PATH)
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    false
+                }
+            };
+            if flags & rustix::fs::OFlags::ACCMODE == rustix::fs::OFlags::WRONLY || is_path_only {
                 return HttpResponseError::ZeroCopySendNotReadable.err();
             }
             let file = File::from(duplicated);

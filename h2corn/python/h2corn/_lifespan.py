@@ -229,9 +229,9 @@ class LifespanRunner:
     async def shutdown(self):
         if not self._active or self._task is None:
             return
-        # A cancelled startup exchange may leave its completion queued.
-        # It must not be mistaken for the response to shutdown.
-        if not self._send.empty():
+        # A cancelled startup exchange may leave completions queued.
+        # They must not be mistaken for the response to shutdown.
+        while not self._send.empty():
             self._send.get_nowait()
         message = await self._exchange({'type': 'lifespan.shutdown'})
         if message is None:
@@ -396,7 +396,7 @@ async def stop_prepared_application(
             'lifespan shutdown timed out',
         )
     except BaseException:
-        await runner.discard_task(shutdown_timeout)
-        await runner.wait_retained_task()
+        if await runner.discard_task(shutdown_timeout):
+            await runner.wait_retained_task()
         raise
     await runner.wait_retained_task()

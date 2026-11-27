@@ -280,7 +280,12 @@ impl FileStreamer {
 
         let joined = match &mut self.read {
             PathReadState::Reading(task) => std::task::ready!(std::pin::Pin::new(task).poll(cx)),
-            PathReadState::Ready { .. } | PathReadState::Failed => {
+            PathReadState::Failed => {
+                return std::task::Poll::Ready(Err(
+                    io::Error::other("pathsend read task already failed").into(),
+                ));
+            },
+            PathReadState::Ready { .. } => {
                 unreachable!("fill always owns or resumes one read task")
             },
         };
