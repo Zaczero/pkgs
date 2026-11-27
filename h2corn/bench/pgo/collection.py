@@ -55,7 +55,6 @@ def server(
             'timeout_graceful_shutdown': 30,
             'access_log': False,
             'log_format': 'json',
-            'max_requests': 0,
             **config,
         }
         config_path = root / 'server.toml'
