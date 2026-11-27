@@ -1,6 +1,6 @@
 use super::owners::{reserve_owner_map, shape_may_repeat_coord_run};
 use super::{
-    CoordSeq, CoordinateAxes, HasM, HasZ, Hash, HashMap, Point, Shape, ShapeOwnerKey,
+    CoordSeq, CoordinateAxes, FastHashMap, HasM, HasZ, Hash, Point, Shape, ShapeOwnerKey,
     SharedShapeOwners, column_minmax,
 };
 
@@ -19,7 +19,7 @@ enum OrdinateExtremaOwner {
 
 #[derive(Default)]
 struct OrdinateExtremaMemo {
-    owners: HashMap<OrdinateExtremaOwner, Option<(f64, f64)>>,
+    owners: FastHashMap<OrdinateExtremaOwner, Option<(f64, f64)>>,
     owner_capacity_hint: usize,
     track_runs: bool,
 }

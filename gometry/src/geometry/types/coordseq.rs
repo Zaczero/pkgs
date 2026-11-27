@@ -133,15 +133,18 @@ impl CoordSeq {
         Some(start as usize..stop as usize)
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.range.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.range.is_empty()
     }
 
     /// The axes carried by every coordinate.
+    #[inline]
     pub const fn axes(&self) -> CoordinateAxes {
         self.axes
     }

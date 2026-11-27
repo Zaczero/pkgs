@@ -111,11 +111,8 @@ pub(in crate::geometry::topology::q_embedding) fn source_span_range_index(
                 .then(left.span.cmp(&right.span))
                 .then(left.owner.cmp(&right.owner)))
         })?;
-        for adjacent in row.windows(2) {
+        for [left, right] in row.array_windows::<2>() {
             budget.charge_into_error(1)?;
-            let [left, right] = adjacent else {
-                unreachable!("windows(2) contains two Q source ranges");
-            };
             if right.end.try_cmp_with_work(&left.end, budget)?.is_lt() {
                 return Err(GeometryErrorKind::Invalid(
                     "Q source-edge span ranges are not ordered".into(),

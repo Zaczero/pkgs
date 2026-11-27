@@ -53,6 +53,7 @@ impl CoordSeqBuilder {
     /// Append one point. Every live builder column is written (`Point` always
     /// carries z/m fields). Axes and finiteness are validated on
     /// [`finish`](Self::finish).
+    #[inline]
     pub(crate) fn push(&mut self, point: Point) {
         if self.xs.len() == self.xs.capacity() {
             self.reserve(1);
@@ -71,6 +72,7 @@ impl CoordSeqBuilder {
     }
 
     /// Propagate a callback error before appending its point.
+    #[inline]
     pub(crate) fn try_push<E>(
         &mut self,
         result: std::result::Result<Point, E>,
@@ -81,6 +83,7 @@ impl CoordSeqBuilder {
 
     /// Append one coordinate from a [`CoordSeq`] by vertex index (gather paths).
     /// Axes and finiteness are validated on [`finish`](Self::finish).
+    #[inline]
     #[expect(
         clippy::indexing_slicing,
         reason = "the gather caller admits this row; direct lane reads preserve column-wise publication and error order"
@@ -105,6 +108,7 @@ impl CoordSeqBuilder {
     /// Append one contiguous coordinate window column-wise. The caller owns
     /// row/CSR validation; axes and finiteness are checked when the builder is
     /// finished.
+    #[inline]
     #[expect(
         clippy::indexing_slicing,
         reason = "the caller admits this contiguous window against the source's parallel coordinate columns"
@@ -127,6 +131,7 @@ impl CoordSeqBuilder {
     /// Append one coordinate from raw ordinates. `z`/`m` must be `Some`
     /// exactly when the declared axes carry them; axes and finiteness are
     /// validated on [`finish`](Self::finish).
+    #[inline]
     pub(crate) fn push_xyzm(&mut self, x: f64, y: f64, z: Option<f64>, m: Option<f64>) {
         if self.xs.len() == self.xs.capacity() {
             self.reserve(1);

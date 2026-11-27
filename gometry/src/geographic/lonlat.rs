@@ -1,9 +1,9 @@
 //! Degree-based longitude/latitude admission and physical-pole normalization.
 
-use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use super::{GeodeticPole, GeographicDiagnostic, GeographicError};
+use crate::collections::FastHashMap;
 use crate::geometry::ShapeOwnerKey;
 use crate::{GeometryErrorKind, Shape};
 
@@ -92,10 +92,13 @@ pub(crate) fn normalize_accepted_geographic_latitudes(shape: &Shape) -> Shape {
     if !changes {
         return shape.clone();
     }
-    normalize_grid_shape(shape, &mut HashMap::new())
+    normalize_grid_shape(shape, &mut FastHashMap::default())
 }
 
-fn normalize_grid_shape(shape: &Shape, collections: &mut HashMap<ShapeOwnerKey, Shape>) -> Shape {
+fn normalize_grid_shape(
+    shape: &Shape,
+    collections: &mut FastHashMap<ShapeOwnerKey, Shape>,
+) -> Shape {
     match shape {
         Shape::GeometryCollection(collection) => {
             let owner = collection

@@ -185,10 +185,10 @@ impl CoordSeq {
         zs: Option<SharedSlice<f64>>,
         ms: Option<MColumn>,
     ) -> Self {
-        debug_assert_eq!(xs.len(), ys.len());
-        debug_assert!(zs.as_ref().is_none_or(|column| column.len() == xs.len()));
-        debug_assert!(admit_m_column(ms.as_ref(), xs.len(), xs.len()).is_ok());
-        debug_assert!(ensure_coordseq_vertex_capacity(xs.len()).is_ok());
+        assert_eq!(xs.len(), ys.len());
+        assert!(zs.as_ref().is_none_or(|column| column.len() == xs.len()));
+        admit_m_column(ms.as_ref(), xs.len(), xs.len()).expect("admitted M column covers xy rows");
+        ensure_coordseq_vertex_capacity(xs.len()).expect("admitted vertex count fits u32 window");
         let range = 0..xs.len() as u32;
         let axes = CoordinateAxes::new(HasZ(zs.is_some()), HasM(ms.is_some()));
         let zs = zs.unwrap_or_else(SharedSlice::empty);
@@ -215,10 +215,23 @@ impl CoordSeq {
         ms: Option<MColumn>,
         window: CoordWindow,
     ) -> Result<Self> {
-        debug_assert_eq!(xs.len(), ys.len());
-        debug_assert!(zs.as_ref().is_none_or(|column| column.len() == xs.len()));
-        debug_assert!(window.end() <= xs.len());
-        debug_assert!(ensure_coordseq_vertex_capacity(xs.len()).is_ok());
+        ensure_coordseq_vertex_capacity(xs.len())?;
+        if ys.len() != xs.len() {
+            return Err(GeometryErrorKind::CoordinateLength(xs.len(), ys.len()).into());
+        }
+        if let Some(zs) = &zs
+            && zs.len() != xs.len()
+        {
+            return Err(GeometryErrorKind::CoordinateLength(xs.len(), zs.len()).into());
+        }
+        if window.end() > xs.len() {
+            return Err(GeometryErrorKind::CoordinateRange {
+                start: window.start(),
+                end: window.end(),
+                length: xs.len(),
+            }
+            .into());
+        }
         admit_m_column(ms.as_ref(), xs.len(), window.len())?;
         let start = window.start() as u32;
         let axes = CoordinateAxes::new(HasZ(zs.is_some()), HasM(ms.is_some()));

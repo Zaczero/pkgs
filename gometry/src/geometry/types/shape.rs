@@ -10,12 +10,12 @@ use multipart::MultipartMembers;
 pub(crate) use ownership::{ShapeHeapMemo, ShapeOwnerKey};
 #[cfg(test)]
 mod tests;
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::num::NonZeroU8;
 use std::ops::Deref;
 
 use crate::HeapSize;
+use crate::collections::FastHashMap;
 use crate::error::Result;
 use crate::geometry::types::{
     CoordIter, CoordSeq, CoordSeqBuilder, CoordWindow, CoordinateAxes, Coordinates,

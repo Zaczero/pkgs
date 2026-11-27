@@ -1,5 +1,5 @@
 use super::ownership::ShapeOwnerKind;
-use super::{CoordSeq, HashMap, PhantomData, Polygon, Shape, ShapeOwnerKey};
+use super::{CoordSeq, FastHashMap, PhantomData, Polygon, Shape, ShapeOwnerKey};
 
 #[derive(Clone, Copy, Debug)]
 struct ShapeCountSummary {
@@ -49,8 +49,8 @@ impl ShapeCountSummary {
 /// addresses from being reused while the memo can still be queried.
 #[derive(Default)]
 pub(crate) struct ShapeCountQuery<'source> {
-    owners: Option<HashMap<ShapeOwnerKey, ShapeCountSummary>>,
-    segment_presence: Option<HashMap<ShapeOwnerKey, bool>>,
+    owners: Option<FastHashMap<ShapeOwnerKey, ShapeCountSummary>>,
+    segment_presence: Option<FastHashMap<ShapeOwnerKey, bool>>,
     // Cached slice addresses stay valid only while every borrowed source lives.
     _source: PhantomData<&'source Shape>,
 }
@@ -147,7 +147,7 @@ impl<'source> ShapeCountQuery<'source> {
         let summary = summarize(self, values);
         if let Some(key) = key {
             self.owners
-                .get_or_insert_with(HashMap::new)
+                .get_or_insert_with(FastHashMap::default)
                 .insert(key, summary);
         }
         summary
@@ -170,7 +170,7 @@ impl<'source> ShapeCountQuery<'source> {
         let contains_segments = contains_segments(self, values);
         if let Some(key) = key {
             self.segment_presence
-                .get_or_insert_with(HashMap::new)
+                .get_or_insert_with(FastHashMap::default)
                 .insert(key, contains_segments);
         }
         contains_segments

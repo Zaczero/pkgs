@@ -1,5 +1,5 @@
 use super::{
-    HashMap, Polygon, Result, Shape, ShapeOwnerKey, compare_point_slices, compare_points,
+    FastHashMap, Polygon, Result, Shape, ShapeOwnerKey, compare_point_slices, compare_points,
     compare_polygons, compare_shapes,
 };
 
@@ -42,7 +42,7 @@ impl Shape {
     fn orient_polygons_with_owners(
         &self,
         exterior_cw: bool,
-        owners: &mut Option<HashMap<ShapeOwnerKey, Self>>,
+        owners: &mut Option<FastHashMap<ShapeOwnerKey, Self>>,
     ) -> Result<Self> {
         Ok(match self {
             Self::Polygon(polygon) => Self::Polygon(polygon.orient(exterior_cw)?),
@@ -65,7 +65,7 @@ impl Shape {
                     })?);
                 if let Some(owner) = owner {
                     owners
-                        .get_or_insert_with(HashMap::new)
+                        .get_or_insert_with(FastHashMap::default)
                         .insert(owner, oriented.clone());
                 }
                 oriented

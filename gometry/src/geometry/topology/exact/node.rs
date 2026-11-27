@@ -417,21 +417,18 @@ impl ExactGeographicChartInventory {
             u64::try_from(atom_occurrences.len()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
         let mut atoms = Vec::with_capacity(atom_occurrences.len());
-        let mut cursor = 0;
-        while cursor < atom_occurrences.len() {
+        for group in atom_occurrences.chunk_by(|left, right| left.0 == right.0) {
             work.charge_into_error(1)?;
-            let endpoints = atom_occurrences[cursor].0;
-            let mut owners = Vec::new();
-            while cursor < atom_occurrences.len() && atom_occurrences[cursor].0 == endpoints {
+            let endpoints = group[0].0;
+            let mut owners = Vec::with_capacity(group.len());
+            for (_, source_edge, source_range, lift, reversed) in group {
                 work.charge_into_error(1)?;
-                let (_, source_edge, source_range, lift, reversed) = &atom_occurrences[cursor];
                 owners.push(ExactSpanOwner {
                     source_edge: *source_edge,
                     source_range: source_range.clone(),
                     reversed: *reversed,
                     lift: *lift,
                 });
-                cursor += 1;
             }
             atoms.push(ExactChartAtom {
                 ports: endpoints,

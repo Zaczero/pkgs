@@ -1,6 +1,5 @@
-use std::collections::HashMap;
-
 use crate::NonNegative;
+use crate::collections::FastHashMap;
 use crate::geometry::constructive::{
     Result, SegmentPlacement, normalized_line, quantize_column, remove_repeated_line_points,
     remove_repeated_points, remove_repeated_ring_points, segmentize_points_budgeted,

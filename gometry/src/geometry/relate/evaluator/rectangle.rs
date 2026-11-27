@@ -639,9 +639,10 @@ fn rectangle_intersects_shape(
     match shape {
         Shape::Empty(..) => Some(false),
         Shape::Point(point) => Some(rect.contains_point(point.xy())),
-        Shape::MultiPoint(points) => {
-            Some(points.points().any(|point| rect.contains_point(point.xy())))
-        },
+        Shape::MultiPoint(points) => Some(
+            std::iter::zip(points.xs(), points.ys())
+                .any(|(&x, &y)| rect.contains_point(XY::new(x, y))),
+        ),
         Shape::LineString(line) => Some(coords_intersect_rect(line, rect)),
         Shape::MultiLineString(lines) => {
             Some(lines.iter().any(|line| coords_intersect_rect(line, rect)))

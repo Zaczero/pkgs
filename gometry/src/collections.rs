@@ -58,6 +58,43 @@ impl Hasher for IndexHasher {
 /// [`std::collections::HashMap`] keyed by a crate-produced integer.
 pub(crate) type IndexMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IndexHasher>>;
 
+/// Zero-sized `BuildHasher` backed by the process-wide `OnceLock<ahash::RandomState>`.
+///
+/// Unlike `ahash::RandomState::new()`, constructing an empty map or set with
+/// `FastBuildHasher` performs zero heap allocations and zero entropy syscalls
+/// even on cold start, and shrinks empty memo maps by 32 bytes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastBuildHasher;
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = ahash::AHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        fast_hash_state().build_hasher()
+    }
+}
+
+/// Crate-internal `ahash` map with zero-sized, zero-allocation default state.
+pub(crate) type FastHashMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
+
+/// Crate-internal `ahash` set with zero-sized, zero-allocation default state.
+pub(crate) type FastHashSet<T> = std::collections::HashSet<T, FastBuildHasher>;
+
+/// Process-seeded `ahash` state that initializes without heap allocation.
+/// Falls back to fixed Pi-derived seeds only if OS entropy fails.
+#[inline]
+pub(crate) fn fast_hash_state() -> ahash::RandomState {
+    collection_hash_state().cloned().unwrap_or_else(|_| {
+        ahash::RandomState::with_seeds(
+            0x243F_6A88_85A3_08D3,
+            0x1319_8A2E_0370_7344,
+            0xA409_3822_299F_31D0,
+            0x082E_FA98_EC4E_6C89,
+        )
+    })
+}
+
 /// Reinterpret a `Vec<A>` as `Vec<B>` in place when both element types are
 /// plain byte-compatible types with identical size and alignment.
 pub(crate) fn try_cast_vec_in_place<A, B>(values: Vec<A>) -> Result<Vec<B>, Vec<A>>

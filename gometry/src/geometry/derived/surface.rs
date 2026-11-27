@@ -588,10 +588,7 @@ mod tests {
     fn exact_ring_location(ring: &Ring, point: Point) -> RingClass {
         let vertices: Vec<_> = ring.coords().iter_coords().collect();
         let mut inside = false;
-        for edge in vertices.windows(2) {
-            let [a, b] = edge else {
-                unreachable!("window size is two");
-            };
+        for [a, b] in vertices.array_windows::<2>() {
             let orientation = exact_orientation(*a, *b, point);
             if orientation.is_eq()
                 && point.x >= a.x.min(b.x)

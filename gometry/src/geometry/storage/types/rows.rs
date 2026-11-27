@@ -121,6 +121,7 @@ pub(crate) enum PackedRow<'a> {
 }
 
 impl<'a> PackedRow<'a> {
+    #[inline]
     pub(crate) const fn point_at(logical: usize, coords: &'a CoordSeq, physical: usize) -> Self {
         Self::Points {
             logical,
@@ -129,6 +130,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) const fn selected_point(
         logical: usize,
         coords: &'a CoordSeq,
@@ -137,6 +139,7 @@ impl<'a> PackedRow<'a> {
         Self::point_at(logical, coords, row_map.physical(logical))
     }
 
+    #[inline]
     pub(crate) fn line(
         logical: usize,
         coords: &'a CoordSeq,
@@ -146,6 +149,7 @@ impl<'a> PackedRow<'a> {
         packed_line_row!(logical, coords, offsets.as_slice(), row_map)
     }
 
+    #[inline]
     pub(crate) fn polygon(
         logical: usize,
         coords: &'a CoordSeq,
@@ -157,6 +161,7 @@ impl<'a> PackedRow<'a> {
         Self::polygon_window(logical, coords, ring_offsets, rings)
     }
 
+    #[inline]
     pub(crate) const fn polygon_window(
         logical: usize,
         coords: &'a CoordSeq,
@@ -172,6 +177,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn from_storage(storage: &'a PackedStorage, logical: usize) -> Self {
         match storage {
             PackedStorage::Points { coords, row_map } => {
@@ -197,6 +203,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) const fn index(&self) -> usize {
         match self {
             Self::Points { logical, .. }
@@ -205,6 +212,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) const fn kind(&self) -> GeometryKind {
         match self {
             Self::Points { .. } => GeometryKind::Point,
@@ -213,6 +221,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) const fn axes(&self) -> crate::geometry::CoordinateAxes {
         match self {
             Self::Points { coords, .. }
@@ -221,6 +230,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn point_value(&self) -> Option<Point> {
         match self {
             Self::Points {
@@ -230,6 +240,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn coordinate_window(&self) -> Option<CoordWindow> {
         match self {
             Self::Points {
@@ -261,6 +272,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn vertex_window(&self) -> Option<std::ops::Range<usize>> {
         match self {
             Self::Points { physical, .. } => Some(*physical..physical.wrapping_add(1)),
@@ -282,6 +294,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) const fn polygon_rings(&self) -> Option<std::ops::Range<usize>> {
         match self {
             Self::Polygons {
@@ -293,6 +306,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn polygon_ring_window(&self, ring: usize) -> Option<std::ops::Range<usize>> {
         match self {
             Self::Polygons {
@@ -307,6 +321,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn coord_count(&self) -> usize {
         match self {
             Self::Points { .. } => 1,
@@ -319,6 +334,7 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Points { .. } => false,
@@ -335,13 +351,15 @@ impl<'a> PackedRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn quick_bounds(&self) -> Option<Bounds> {
         match self {
             Self::Points {
                 coords, physical, ..
             } => {
-                let point = coords.point_at(*physical);
-                (point.x.is_finite() && point.y.is_finite()).then_some(Bounds::from_point(point))
+                let xy = coords.xy_at(*physical);
+                (xy.x.is_finite() && xy.y.is_finite())
+                    .then_some(Bounds::new_raw(xy.x, xy.y, xy.x, xy.y))
             },
             Self::Lines {
                 coords,

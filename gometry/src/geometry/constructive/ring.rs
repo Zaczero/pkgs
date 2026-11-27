@@ -772,84 +772,87 @@ macro_rules! vw_keep_body {
             .collect();
         let mut next: Vec<_> = (1..=count as u32).collect();
         let mut current = vec![0_u64; count];
-        let mut heap = BinaryHeap::with_capacity(count);
         // Interior indices 1..count-1: batch the initial heap fill with f64x8
-        // shoelace crosses; neighbor refresh stays scalar (irregular indices)
-        // and only re-queues vertices still below tolerance (cuts heap churn).
+        // shoelace crosses and build the heap in O(n) via `BinaryHeap::from`;
+        // neighbor refresh stays scalar (irregular indices) and only re-queues
+        // vertices still below tolerance (cuts heap churn).
         let interior_end = count.wrapping_sub(1);
         let interior_count = count.wrapping_sub(2);
-        let simd_lanes = interior_count.wrapping_sub(interior_count % REDUCE_LANES);
+        let mut entries = Vec::with_capacity(interior_count);
         let half = ReduceSimd::splat(0.5);
+        let left_xs = xs
+            .get(..interior_count)
+            .expect("VW left span belongs to the input column");
+        let middle_xs = xs
+            .get(1..interior_end)
+            .expect("VW middle span belongs to the input column");
+        let right_xs = xs
+            .get(2..count)
+            .expect("VW right span belongs to the input column");
+        let left_ys = ys
+            .get(..interior_count)
+            .expect("VW left span belongs to the input column");
+        let middle_ys = ys
+            .get(1..interior_end)
+            .expect("VW middle span belongs to the input column");
+        let right_ys = ys
+            .get(2..count)
+            .expect("VW right span belongs to the input column");
+        let (left_x_chunks, _) = left_xs.as_chunks::<REDUCE_LANES>();
+        let (middle_x_chunks, _) = middle_xs.as_chunks::<REDUCE_LANES>();
+        let (right_x_chunks, _) = right_xs.as_chunks::<REDUCE_LANES>();
+        let (left_y_chunks, _) = left_ys.as_chunks::<REDUCE_LANES>();
+        let (middle_y_chunks, _) = middle_ys.as_chunks::<REDUCE_LANES>();
+        let (right_y_chunks, _) = right_ys.as_chunks::<REDUCE_LANES>();
+        let x_batches = left_x_chunks
+            .iter()
+            .zip(middle_x_chunks)
+            .zip(right_x_chunks);
+        let y_batches = left_y_chunks
+            .iter()
+            .zip(middle_y_chunks)
+            .zip(right_y_chunks);
         let mut index = 1_usize;
-        if simd_lanes != 0 {
-            let middle_end = 1_usize.wrapping_add(simd_lanes);
-            let right_end = 2_usize.wrapping_add(simd_lanes);
-            let left_xs = xs
-                .get(..simd_lanes)
-                .expect("VW left SIMD span belongs to the input column");
-            let middle_xs = xs
-                .get(1..middle_end)
-                .expect("VW middle SIMD span belongs to the input column");
-            let right_xs = xs
-                .get(2..right_end)
-                .expect("VW right SIMD span belongs to the input column");
-            let left_ys = ys
-                .get(..simd_lanes)
-                .expect("VW left SIMD span belongs to the input column");
-            let middle_ys = ys
-                .get(1..middle_end)
-                .expect("VW middle SIMD span belongs to the input column");
-            let right_ys = ys
-                .get(2..right_end)
-                .expect("VW right SIMD span belongs to the input column");
-            let x_batches = left_xs
-                .chunks_exact(REDUCE_LANES)
-                .zip(middle_xs.chunks_exact(REDUCE_LANES))
-                .zip(right_xs.chunks_exact(REDUCE_LANES));
-            let y_batches = left_ys
-                .chunks_exact(REDUCE_LANES)
-                .zip(middle_ys.chunks_exact(REDUCE_LANES))
-                .zip(right_ys.chunks_exact(REDUCE_LANES));
-            for (((xa_values, xb_values), xc_values), ((ya_values, yb_values), yc_values)) in
-                x_batches.zip(y_batches)
-            {
-                let xa = ReduceSimd::from_slice(xa_values);
-                let xb = ReduceSimd::from_slice(xb_values);
-                let xc = ReduceSimd::from_slice(xc_values);
-                let ya = ReduceSimd::from_slice(ya_values);
-                let yb = ReduceSimd::from_slice(yb_values);
-                let yc = ReduceSimd::from_slice(yc_values);
-                #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "VW's lane-wise shoelace cross preserves its binary64 score"
-                )]
-                let cross = (xb - xa) * (yc - ya) - (yb - ya) * (xc - xa);
-                #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "VW's lane-wise half-area preserves the public area threshold"
-                )]
-                let areas = (cross * half).abs();
-                for (lane, area_value) in areas.to_array().into_iter().enumerate() {
-                    let vertex = index.wrapping_add(lane);
-                    let bits = area_value.to_bits();
-                    *current
-                        .get_mut(vertex)
-                        .expect("VW SIMD vertex belongs to the keep columns") = bits;
-                    heap.push(std::cmp::Reverse((bits, vertex as u32)));
-                }
-                index = index.wrapping_add(REDUCE_LANES);
+        for (((&xa_values, &xb_values), &xc_values), ((&ya_values, &yb_values), &yc_values)) in
+            x_batches.zip(y_batches)
+        {
+            let xa = ReduceSimd::from_array(xa_values);
+            let xb = ReduceSimd::from_array(xb_values);
+            let xc = ReduceSimd::from_array(xc_values);
+            let ya = ReduceSimd::from_array(ya_values);
+            let yb = ReduceSimd::from_array(yb_values);
+            let yc = ReduceSimd::from_array(yc_values);
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "VW's lane-wise shoelace cross preserves its binary64 score"
+            )]
+            let cross = (xb - xa) * (yc - ya) - (yb - ya) * (xc - xa);
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "VW's lane-wise half-area preserves the public area threshold"
+            )]
+            let areas = (cross * half).abs();
+            for (lane, area_value) in areas.to_array().into_iter().enumerate() {
+                let vertex = index.wrapping_add(lane);
+                let bits = area_value.to_bits();
+                *current
+                    .get_mut(vertex)
+                    .expect("VW SIMD vertex belongs to the keep columns") = bits;
+                entries.push(std::cmp::Reverse((bits, vertex as u32)));
             }
+            index = index.wrapping_add(REDUCE_LANES);
         }
         for (index, slot) in current
             .iter_mut()
             .enumerate()
             .take(interior_end)
-            .skip(1_usize.wrapping_add(simd_lanes))
+            .skip(index)
         {
             let bits = area(index.wrapping_sub(1), index, index.wrapping_add(1)).to_bits();
             *slot = bits;
-            heap.push(std::cmp::Reverse((bits, index as u32)));
+            entries.push(std::cmp::Reverse((bits, index as u32)));
         }
+        let mut heap = BinaryHeap::from(entries);
         let tolerance_bits = area_tolerance.to_bits();
         while let Some(std::cmp::Reverse((bits, index))) = heap.pop() {
             let index = index as usize;

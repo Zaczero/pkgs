@@ -52,10 +52,12 @@ pub(in crate::geometry) trait PointQuery: Copy {
 pub(in crate::geometry) struct StoredQuery(pub(super) XY);
 
 impl PointQuery for StoredQuery {
+    #[inline]
     fn misses_height(self, start: f64, end: f64) -> bool {
         (start < self.0.y && end < self.0.y) || (start > self.0.y && end > self.0.y)
     }
 
+    #[inline]
     #[expect(
         clippy::float_cmp,
         reason = "exact source-coordinate equality distinguishes contact from an open ray crossing"
@@ -71,6 +73,7 @@ impl PointQuery for StoredQuery {
         })
     }
 
+    #[inline]
     fn compare_axis(self, axis: QueryAxis, value: f64) -> Result<Ordering> {
         let query = match axis {
             QueryAxis::X => self.0.x,
@@ -87,12 +90,14 @@ impl PointQuery for StoredQuery {
         })
     }
 
+    #[inline]
     fn orientation(self, start: XY, end: XY) -> Result<ExactSign> {
         Ok(stored_orientation_sign(
             start.x, start.y, end.x, end.y, self.0.x, self.0.y,
         ))
     }
 
+    #[inline]
     fn index_coordinate(self, axis: QueryAxis) -> f64 {
         match axis {
             QueryAxis::X => self.0.x,

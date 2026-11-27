@@ -13,29 +13,36 @@ pub(crate) struct CoordRow<'a> {
 }
 
 impl<'a> CoordRow<'a> {
-    pub(crate) const fn new(coords: &'a CoordSeq, window: std::ops::Range<usize>) -> Self {
+    #[inline]
+    pub(crate) fn new(coords: &'a CoordSeq, window: std::ops::Range<usize>) -> Self {
+        assert!(
+            window.start <= window.end && window.end <= coords.len(),
+            "coord row window must lie within its coordinate sequence"
+        );
         Self { coords, window }
     }
 
+    #[inline]
     fn columns(&self) -> (&'a [f64], &'a [f64]) {
-        (
-            self.coords
-                .xs()
-                .get(self.window.clone())
-                .expect("admitted row x window"),
-            self.coords
-                .ys()
-                .get(self.window.clone())
-                .expect("admitted row y window"),
-        )
+        let range = self.window.clone();
+        // SAFETY: `CoordRow::new` proved `window.start <= window.end <= coords.len()`,
+        // and `coords.xs()` / `coords.ys()` both have length `coords.len()`.
+        unsafe {
+            (
+                self.coords.xs().get_unchecked(range.clone()),
+                self.coords.ys().get_unchecked(range),
+            )
+        }
     }
 }
 
 impl Coordinates for CoordRow<'_> {
+    #[inline]
     fn coord_count(&self) -> usize {
         self.window.len()
     }
 
+    #[inline]
     fn nth_coord(&self, index: usize) -> Point {
         self.coords.point_at(
             self.window
@@ -45,23 +52,26 @@ impl Coordinates for CoordRow<'_> {
         )
     }
 
+    #[inline]
     fn xy_columns(&self) -> Option<(&[f64], &[f64])> {
         Some(self.columns())
     }
 
+    #[inline]
     fn z_column(&self) -> Option<&[f64]> {
         self.coords.zs().map(|values| {
-            values
-                .get(self.window.clone())
-                .expect("admitted row z window")
+            // SAFETY: `CoordRow::new` proved `window.start <= window.end <= coords.len()`,
+            // and active `zs` has length `coords.len()`.
+            unsafe { values.get_unchecked(self.window.clone()) }
         })
     }
 
+    #[inline]
     fn m_column(&self) -> Option<&[f64]> {
         self.coords.ms().map(|values| {
-            values
-                .get(self.window.clone())
-                .expect("admitted row m window")
+            // SAFETY: `CoordRow::new` proved `window.start <= window.end <= coords.len()`,
+            // and active `ms` has length `coords.len()`.
+            unsafe { values.get_unchecked(self.window.clone()) }
         })
     }
 }
@@ -118,10 +128,12 @@ impl<'a> From<&'a Shape> for ShapeRow<'a> {
 }
 
 impl<'a> ShapeRow<'a> {
+    #[inline]
     pub(crate) fn from_packed(row: PackedRow<'a>) -> Self {
         row.point_value().map_or(Self::Packed(row), Self::Point)
     }
 
+    #[inline]
     pub(crate) fn kind(self) -> GeometryKind {
         match self {
             Self::Handle(handle) => GeometryKind::of(handle.shape()),
@@ -131,6 +143,7 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn axes(self) -> CoordinateAxes {
         match self {
             Self::Handle(handle) => handle.shape().axes(),
@@ -140,6 +153,7 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn point(self) -> Option<Point> {
         match self {
             Self::Point(point) => Some(point),
@@ -167,6 +181,7 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn is_empty(self) -> bool {
         match self {
             Self::Handle(handle) => handle.shape().is_empty(),
@@ -176,6 +191,7 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn has_area_parts(self) -> bool {
         match self {
             Self::Handle(plan) => plan.shape().has_area_parts(),
@@ -185,10 +201,12 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn line_columns(self) -> Option<(&'a [f64], &'a [f64])> {
         self.line_coords().map(|coords| coords.columns())
     }
 
+    #[inline]
     pub(crate) fn line_coords(self) -> Option<CoordRow<'a>> {
         match self {
             Self::Handle(plan) => Self::Shape(plan.shape()).line_coords(),
@@ -216,6 +234,7 @@ impl<'a> ShapeRow<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn polygon_rings(self) -> Option<PolygonRings<'a>> {
         match self {
             Self::Handle(plan) => Self::Shape(plan.shape()).polygon_rings(),
@@ -394,6 +413,7 @@ impl<'a> ShapeRow<'a> {
             .and_then(|result| result)
     }
 
+    #[inline]
     pub(crate) fn quick_bounds(self) -> Option<Bounds> {
         match self {
             Self::Handle(handle) => handle.bounds(),

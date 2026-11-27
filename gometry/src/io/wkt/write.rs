@@ -162,22 +162,13 @@ impl WktNumberFormat {
                 scratch.clear();
                 write!(scratch, "{value:.*}", usize::from(precision))
                     .expect("writing a formatted number to String");
-                let mut end = scratch.len();
-                if scratch.as_bytes().contains(&b'.') {
-                    while let Some(index) = end
-                        .checked_sub(1)
-                        .filter(|&index| scratch.as_bytes().get(index) == Some(&b'0'))
-                    {
-                        end = index;
-                    }
-                    if let Some(index) = end.checked_sub(1)
-                        && scratch.as_bytes().get(index) == Some(&b'.')
-                    {
-                        end = index;
-                    }
-                }
-                scratch.truncate(end);
-                out.push_str(scratch)?;
+                let trimmed = if scratch.contains('.') {
+                    let s = scratch.trim_end_matches('0');
+                    s.strip_suffix('.').unwrap_or(s)
+                } else {
+                    scratch.as_str()
+                };
+                out.push_str(trimmed)?;
             },
         }
         Ok(())

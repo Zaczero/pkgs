@@ -485,10 +485,7 @@ fn charted_point_chain(
             }
             let coordinates = CoordSeq::try_from_points(&source_chain)?;
             let mut edges = Vec::with_capacity(source_chain.len().saturating_sub(1));
-            for pair in indices.windows(2) {
-                let [start, end] = pair else {
-                    unreachable!("windows(2) yields two hull ordinals");
-                };
+            for [start, end] in indices.array_windows::<2>() {
                 let start = *sites
                     .get(*start)
                     .expect("hull start belongs to chart sites");

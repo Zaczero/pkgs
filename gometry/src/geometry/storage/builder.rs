@@ -301,10 +301,7 @@ pub(crate) fn concat_packed_line_columns(
         if n_lines == 0 {
             continue;
         }
-        for ends in offsets.as_slice().windows(2) {
-            let [start, end] = ends else {
-                unreachable!("CSR windows have exactly two boundaries");
-            };
+        for [start, end] in offsets.as_slice().array_windows::<2>() {
             builder.push_window_admitted(&coords, *start as usize..*end as usize)?;
         }
     }

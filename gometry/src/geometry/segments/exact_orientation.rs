@@ -13,10 +13,7 @@ use crate::geometry::{Orientation, XY};
 
 /// Exact sign of the orientation of `c` relative to `a -> b` over the stored
 /// binary64 coordinates.
-#[expect(
-    clippy::float_cmp,
-    reason = "an exact predicate's degeneracy test: these operands are compared for identity, not proximity, and a tolerance would make the predicate inexact"
-)]
+#[inline]
 pub(in crate::geometry) fn stored_orientation_sign(
     ax: f64,
     ay: f64,
@@ -37,6 +34,16 @@ pub(in crate::geometry) fn stored_orientation_sign(
             ExactSign::Negative
         };
     }
+    stored_orientation_sign_slow(ax, ay, bx, by, cx, cy)
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::float_cmp,
+    reason = "an exact predicate's degeneracy test: these operands are compared for identity, not proximity, and a tolerance would make the predicate inexact"
+)]
+fn stored_orientation_sign_slow(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> ExactSign {
     if (ax == bx && ax == cx)
         || (ay == by && ay == cy)
         || (cx == ax && cy == ay)
@@ -75,6 +82,7 @@ pub(in crate::geometry) fn stored_orientation_sign(
 /// `orient2d`'s shape — two products of rounded differences, one subtraction
 /// — so the same A-stage bound certifies it; eight exact products of the
 /// original coordinates decide the rest.
+#[inline]
 pub(in crate::geometry) fn stored_cross_sign(a: XY, b: XY, c: XY, d: XY) -> ExactSign {
     let left = (b.x - a.x) * (d.y - c.y);
     let right = (b.y - a.y) * (d.x - c.x);
@@ -86,6 +94,12 @@ pub(in crate::geometry) fn stored_cross_sign(a: XY, b: XY, c: XY, d: XY) -> Exac
             ExactSign::Negative
         };
     }
+    stored_cross_sign_slow(a, b, c, d)
+}
+
+#[cold]
+#[inline(never)]
+fn stored_cross_sign_slow(a: XY, b: XY, c: XY, d: XY) -> ExactSign {
     let mut sum = ExactSum::zero();
     sum.add_product(b.x, d.y);
     sum.subtract_product(b.x, c.y);
@@ -102,6 +116,7 @@ pub(in crate::geometry) fn stored_cross_sign(a: XY, b: XY, c: XY, d: XY) -> Exac
     }
 }
 
+#[inline]
 pub(super) fn orientation_xy(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> Orientation {
     match stored_orientation_sign(ax, ay, bx, by, cx, cy) {
         ExactSign::Negative => Orientation::Clockwise,

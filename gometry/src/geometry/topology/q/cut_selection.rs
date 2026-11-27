@@ -278,10 +278,7 @@ pub(in crate::geometry::topology::q) fn select_edge_free_cut(
     let negative_half = ExactRational::from_f64(-axis.half_period());
     let period = ExactRational::from_f64(axis.period());
     let mut widest = None;
-    for adjacent in intervals.windows(2) {
-        let [(.., low), (high, ..)] = adjacent else {
-            unreachable!("windows(2) yields adjacent longitude intervals");
-        };
+    for [(.., low), (high, ..)] in intervals.array_windows::<2>() {
         consider_edge_free_gap(low, high, &half, &negative_half, &period, &mut widest)?;
     }
     let (first_low, _) = intervals
@@ -357,10 +354,7 @@ pub(in crate::geometry::topology::q) fn select_cut_from_ports(
 
     let mut largest_gap: Option<ExactRational> = None;
     let mut cut: Option<ExactRational> = None;
-    for adjacent in unique.windows(2) {
-        let [low, high] = adjacent else {
-            unreachable!("windows(2) yields adjacent longitudes");
-        };
+    for [low, high] in unique.array_windows::<2>() {
         consider_cut_gap(
             low,
             high,

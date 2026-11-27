@@ -70,10 +70,7 @@ pub(in crate::geometry) fn polygonize_grid(
             ring_kinds.push(RingKind::Winding);
             ring_polygons.push(polygon_id);
             ring_holes.push(ring_offset != 0);
-            for pair in ring.windows(2) {
-                let [start, end] = pair else {
-                    unreachable!("a two-point window has two entries");
-                };
+            for [start, end] in ring.array_windows::<2>() {
                 if start == end {
                     continue;
                 }

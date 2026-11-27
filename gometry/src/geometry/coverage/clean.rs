@@ -311,10 +311,7 @@ pub(crate) fn coverage_union_packed_polygons_cartesian(
     let mut non_empty_rows = 0_usize;
     let mut any_shared = false;
 
-    for (row_idx, pair) in poly_offs.windows(2).enumerate() {
-        let [p_start, p_end] = pair else {
-            unreachable!("two-offset windows contain two values");
-        };
+    for (row_idx, [p_start, p_end]) in poly_offs.array_windows::<2>().enumerate() {
         let r_start = *p_start as usize;
         let r_end = *p_end as usize;
         let seg_start = all_segments.len();
@@ -337,14 +334,11 @@ pub(crate) fn coverage_union_packed_polygons_cartesian(
         );
         row_bounds.push(Some(Bounds::new_raw(minx, miny, maxx, maxy)));
         let row_u32 = row_idx as u32;
-        for ring_pair in rings
+        for [rs, re] in rings
             .get(r_start..=r_end)
             .expect("admitted polygon ring slice")
-            .windows(2)
+            .array_windows::<2>()
         {
-            let [rs, re] = ring_pair else {
-                unreachable!("two-offset windows contain two values");
-            };
             let rs = *rs as usize;
             let re = *re as usize;
             if re.saturating_sub(rs) < 2 {
@@ -469,9 +463,7 @@ pub(crate) fn coverage_union_packed_polygons_cartesian(
             return Ok(true);
         }
         let &(s0, s1) = seg_ranges.get(candidate_row).expect("candidate seg range");
-        let other_segs = all_segments
-            .get(s0..s1)
-            .expect("candidate seg slice");
+        let other_segs = all_segments.get(s0..s1).expect("candidate seg slice");
         Ok(segment_crosses_any(segment, other_segs))
     };
 
@@ -539,9 +531,7 @@ pub(crate) fn coverage_union_packed_polygons_cartesian(
     if survivors.is_empty() {
         return Ok(Some(Shape::empty_polygon()));
     }
-    if !has_high_multiplicity
-        && let Some(shape) = fast_dissolve_survivors(&survivors)?
-    {
+    if !has_high_multiplicity && let Some(shape) = fast_dissolve_survivors(&survivors)? {
         return Ok(Some(shape));
     }
     Ok(None)
@@ -948,7 +938,7 @@ fn fast_dissolve_survivors(survivors: &[crate::geometry::Segment]) -> Result<Opt
         let mut depths: Vec<usize> = vec![0; entries.len()];
         let entry_polys: Vec<Polygon> = entries
             .iter()
-            .map(|(ring, _, _)| Polygon::new(ring.clone(), Vec::new()))
+            .map(|(ring, ..)| Polygon::new(ring.clone(), Vec::new()))
             .collect();
 
         for i in 0..entries.len() {
@@ -979,7 +969,7 @@ fn fast_dissolve_survivors(survivors: &[crate::geometry::Segment]) -> Result<Opt
         }
 
         let mut entry_to_shell: Vec<Option<usize>> = vec![None; entries.len()];
-        for (i, ((ring, _, _), (&depth, &parent))) in entries
+        for (i, ((ring, ..), (&depth, &parent))) in entries
             .into_iter()
             .zip(depths.iter().zip(parents.iter()))
             .enumerate()
@@ -994,11 +984,7 @@ fn fast_dissolve_survivors(survivors: &[crate::geometry::Segment]) -> Result<Opt
                 let Some(parent_idx) = parent else {
                     return Ok(None);
                 };
-                let Some(shell_idx) = entry_to_shell
-                    .get(parent_idx)
-                    .copied()
-                    .flatten()
-                else {
+                let Some(shell_idx) = entry_to_shell.get(parent_idx).copied().flatten() else {
                     return Ok(None);
                 };
                 let Some(hole) = orient_ring(ring, false)? else {
@@ -1048,9 +1034,7 @@ fn dissolve_edge_incidences(
     if survivors.is_empty() {
         return Ok(Shape::empty_polygon());
     }
-    if !has_high_multiplicity
-        && let Some(shape) = fast_dissolve_survivors(&survivors)?
-    {
+    if !has_high_multiplicity && let Some(shape) = fast_dissolve_survivors(&survivors)? {
         return Ok(shape);
     }
     survivors

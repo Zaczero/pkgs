@@ -329,7 +329,11 @@ impl<Q: PointQuery> StreamingLocation<Q> {
             ShapeRow::Packed(PackedRow::Points {
                 coords, physical, ..
             }) => {
-                self.visit_row(ShapeRow::Point(coords.point_at(physical)), owners)?;
+                if self.mode == LocationMode::Full
+                    && self.query.same_point(coords.xy_at(physical))?
+                {
+                    self.point_support = true;
+                }
             },
             ShapeRow::Packed(row @ PackedRow::Lines { coords, .. }) => {
                 if self.mode == LocationMode::Full {
@@ -382,8 +386,8 @@ impl<Q: PointQuery> StreamingLocation<Q> {
                 }
             },
             Shape::MultiPoint(points) if self.mode == LocationMode::Full => {
-                for point in points.points() {
-                    if self.query.same_point(point.xy())? {
+                for (&x, &y) in std::iter::zip(points.xs(), points.ys()) {
+                    if self.query.same_point(XY::new(x, y))? {
                         self.point_support = true;
                         break;
                     }

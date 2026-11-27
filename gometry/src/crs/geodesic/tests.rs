@@ -268,10 +268,7 @@ fn prolate_lower_bound_is_zero_and_cached_chart_paths_match_edge_queries() -> Re
     let mut expected_nearest = None;
     let mut point_edge_scratch = PointEdgeScratch::default();
     for probe in left_points {
-        for endpoints in right_points.windows(2) {
-            let [start, end] = endpoints else {
-                unreachable!("a two-point window has exactly two entries")
-            };
+        for [start, end] in right_points.array_windows::<2>() {
             let edge = metric.chart_edge(*start, *end)?;
             let bounds = edge.bounds();
             let result = metric.point_edge_query(

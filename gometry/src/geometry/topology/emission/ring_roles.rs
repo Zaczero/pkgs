@@ -363,11 +363,8 @@ pub(in crate::geometry::topology) fn exact_ring_winding_with_work(
         .first()
         .ok_or_else(|| GeometryErrorKind::Invalid("Q lifted ring has no points".into()))?;
     let mut twice_area = ExactRational::zero();
-    for pair in points.windows(2) {
+    for [start, end] in points.array_windows::<2>() {
         work.charge_into_error(1)?;
-        let [start, end] = pair else {
-            unreachable!("windows(2) contains two exact ring points");
-        };
         let start_x = start.x.try_subtract_with_work(&origin.x, work)?;
         let start_y = start.y.try_subtract_with_work(&origin.y, work)?;
         let end_x = end.x.try_subtract_with_work(&origin.x, work)?;

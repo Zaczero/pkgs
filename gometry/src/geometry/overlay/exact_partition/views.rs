@@ -105,10 +105,7 @@ impl ExactPartition<'_> {
         {
             return Ok(false);
         }
-        for pair in view.windows(2) {
-            let [left, right] = pair else {
-                continue;
-            };
+        for [left, right] in view.array_windows::<2>() {
             if exit(*left)? != entry(*right)? {
                 return Ok(false);
             }

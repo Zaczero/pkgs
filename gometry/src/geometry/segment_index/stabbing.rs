@@ -23,6 +23,7 @@ pub(crate) fn checked_index_count(count: usize) -> Result<u32> {
 pub(crate) struct EdgeId(u32);
 
 impl EdgeId {
+    #[inline]
     pub(crate) const fn as_usize(self) -> usize {
         self.0 as usize
     }
@@ -56,6 +57,7 @@ impl ITreeNodeId {
         Self(raw)
     }
 
+    #[inline]
     const fn index(self) -> usize {
         self.0.get().wrapping_sub(1) as usize
     }
@@ -142,10 +144,7 @@ impl<T> YStabbingIndex<T> {
     /// Visit every item whose Y-interval contains `y` (closed).
     ///
     /// Stops early when `visit` returns [`ControlFlow::Break`].
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "band ranges and item/tree IDs are emitted by this admitted Y plan"
-    )]
+    #[inline]
     pub(crate) fn for_each_at_y<B>(
         &self,
         y: f64,
@@ -171,27 +170,40 @@ impl<T> YStabbingIndex<T> {
                 band_offsets,
                 band_items,
             } => {
-                let band = band_of(y, *min_y, *inv_band_height, band_count.get());
-                let start = band_offsets[band] as usize;
-                let next = band.wrapping_add(1);
-                let end = band_offsets[next] as usize;
+                // SAFETY: `build_dense` allocates `band_offsets` of length `band_count + 1`
+                // with monotonic CSR offsets ending at `band_items.len()`, and every entry
+                // in `band_items` is an index in `0..self.items.len() == self.spans.len()`.
+                let range = unsafe {
+                    dense_band_range(y, *min_y, *inv_band_height, band_count.get(), band_offsets)
+                };
+                // SAFETY: `range` is an adjacent CSR slice within `band_items`.
+                let slice = unsafe { band_items.get_unchecked(range) };
                 // Band placement is a conservative superset of closed Y-spans.
                 // Re-filter to the closed interval so non-edge callers (holes /
                 // parts) never see a non-covering candidate. Edge raycasts
                 // still pay a cheap compare before the exact straddle test.
-                for &idx in &band_items[start..end] {
-                    let (lo, hi) = self.spans[idx as usize];
-                    if lo <= y
-                        && y <= hi
-                        && let ControlFlow::Break(b) = visit(&self.items[idx as usize])
-                    {
-                        return Some(b);
+                for &idx in slice {
+                    let i = idx as usize;
+                    // SAFETY: `i < self.spans.len() == self.items.len()` by `build_dense`.
+                    let (lo, hi) = unsafe { *self.spans.get_unchecked(i) };
+                    if lo <= y && y <= hi {
+                        // SAFETY: Same index bound as `self.spans` above.
+                        let item = unsafe { self.items.get_unchecked(i) };
+                        if let ControlFlow::Break(b) = visit(item) {
+                            return Some(b);
+                        }
                     }
                 }
                 None
             },
             YPlan::IntervalTree { nodes, root } => {
-                query_itree(nodes, *root, y, &mut |idx| visit(&self.items[idx as usize]))
+                // SAFETY: `build_itree` stores valid arena handles in `nodes` and
+                // item indices in `0..self.items.len()`.
+                unsafe {
+                    query_itree(nodes, *root, y, &mut |idx| {
+                        visit(self.items.get_unchecked(idx as usize))
+                    })
+                }
             },
         }
     }
@@ -199,27 +211,24 @@ impl<T> YStabbingIndex<T> {
     /// Visit every item whose closed envelope contains `(x, y)`.
     ///
     /// Stops early when `visit` returns [`ControlFlow::Break`].
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "the callback index is emitted by this same admitted item vector"
-    )]
+    #[inline]
     pub(crate) fn for_each_at_point<B>(
         &self,
         x: f64,
         y: f64,
         mut visit: impl FnMut(&T) -> std::ops::ControlFlow<B>,
     ) -> Option<B> {
-        self.for_each_at_point_index(x, y, |index| visit(&self.items[index]))
+        self.for_each_at_point_index(x, y, |index| {
+            // SAFETY: `for_each_at_point_index` yields only indices in `0..self.items.len()`.
+            visit(unsafe { self.items.get_unchecked(index) })
+        })
     }
 
     /// Visit every item index whose closed envelope contains `(x, y)`.
     ///
     /// This keeps the index's callback lifetime from constraining callers that
     /// need to borrow a view from the selected item after the traversal.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "the Y-plan index addresses the X-span vector built with the same items"
-    )]
+    #[inline]
     pub(crate) fn for_each_at_point_index<B>(
         &self,
         x: f64,
@@ -228,7 +237,8 @@ impl<T> YStabbingIndex<T> {
     ) -> Option<B> {
         use std::ops::ControlFlow;
         self.for_each_at_y_indexed(y, |item_index| {
-            let (min_x, max_x) = self.x_spans[item_index];
+            // SAFETY: `for_each_at_y_indexed` yields indices in `0..self.spans.len() == self.x_spans.len()`.
+            let (min_x, max_x) = unsafe { *self.x_spans.get_unchecked(item_index) };
             if x < min_x || x > max_x {
                 return ControlFlow::Continue(());
             }
@@ -242,10 +252,7 @@ impl<T> YStabbingIndex<T> {
 
     /// The Y walk, handing the caller each surviving item's index so a filter
     /// can run before the item itself is touched.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "band and item indices are generated by this admitted Y plan"
-    )]
+    #[inline]
     fn for_each_at_y_indexed<B>(
         &self,
         y: f64,
@@ -271,15 +278,20 @@ impl<T> YStabbingIndex<T> {
                 band_offsets,
                 band_items,
             } => {
-                let band = band_of(y, *min_y, *inv_band_height, band_count.get());
-                let start = band_offsets[band] as usize;
-                let next = band.wrapping_add(1);
-                let end = band_offsets[next] as usize;
-                for &idx in &band_items[start..end] {
-                    let (lo, hi) = self.spans[idx as usize];
+                // SAFETY: `build_dense` allocates `band_offsets` of length `band_count + 1`
+                // with monotonic CSR offsets ending at `band_items.len()`.
+                let range = unsafe {
+                    dense_band_range(y, *min_y, *inv_band_height, band_count.get(), band_offsets)
+                };
+                // SAFETY: `range` is an adjacent CSR slice within `band_items`.
+                let slice = unsafe { band_items.get_unchecked(range) };
+                for &idx in slice {
+                    let i = idx as usize;
+                    // SAFETY: Every entry in `band_items` is in `0..self.spans.len()`.
+                    let (lo, hi) = unsafe { *self.spans.get_unchecked(i) };
                     if lo <= y
                         && y <= hi
-                        && let ControlFlow::Break(b) = visit(idx as usize)
+                        && let ControlFlow::Break(b) = visit(i)
                     {
                         return Some(b);
                     }
@@ -287,7 +299,8 @@ impl<T> YStabbingIndex<T> {
                 None
             },
             YPlan::IntervalTree { nodes, root } => {
-                query_itree(nodes, *root, y, &mut |idx| visit(idx as usize))
+                // SAFETY: `build_itree` stores valid arena handles in `nodes`.
+                unsafe { query_itree(nodes, *root, y, &mut |idx| visit(idx as usize)) }
             },
         }
     }
@@ -340,10 +353,7 @@ impl EdgeYIndex {
 
     /// Borrow the dense CSR candidates for probe `y` without exposing the
     /// coordinate columns owned by the caller.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "dense_band_range is derived from this plan's admitted terminal-offset CSR"
-    )]
+    #[inline]
     pub(crate) fn dense_band_edges(&self, y: f64) -> Option<impl Iterator<Item = EdgeId> + '_> {
         match &self.plan {
             YPlan::DenseBands {
@@ -353,9 +363,14 @@ impl EdgeYIndex {
                 band_offsets,
                 band_items,
             } => {
-                let range =
-                    dense_band_range(y, *min_y, *inv_band_height, band_count.get(), band_offsets);
-                Some(band_items[range].iter().copied().map(EdgeId))
+                // SAFETY: `build_dense` allocates `band_offsets` of length `band_count + 1`
+                // with monotonic CSR offsets ending at `band_items.len()`.
+                let range = unsafe {
+                    dense_band_range(y, *min_y, *inv_band_height, band_count.get(), band_offsets)
+                };
+                // SAFETY: `range` is an adjacent CSR slice within `band_items`.
+                let slice = unsafe { band_items.get_unchecked(range) };
+                Some(slice.iter().copied().map(EdgeId))
             },
             YPlan::Linear | YPlan::IntervalTree { .. } => None,
         }
@@ -365,10 +380,7 @@ impl EdgeYIndex {
     ///
     /// Dense bands walk the same CSR range as [`Self::dense_band_edges`].
     /// Stops early when `visit` returns [`ControlFlow::Break`].
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "the dense candidate range and tree edge IDs are emitted by this admitted edge plan"
-    )]
+    #[inline]
     pub(crate) fn for_each_edge<B>(
         &self,
         y: f64,
@@ -391,9 +403,14 @@ impl EdgeYIndex {
                 band_offsets,
                 band_items,
             } => {
-                let range =
-                    dense_band_range(y, *min_y, *inv_band_height, band_count.get(), band_offsets);
-                for &id in &band_items[range] {
+                // SAFETY: `build_dense` allocates `band_offsets` of length `band_count + 1`
+                // with monotonic CSR offsets ending at `band_items.len()`.
+                let range = unsafe {
+                    dense_band_range(y, *min_y, *inv_band_height, band_count.get(), band_offsets)
+                };
+                // SAFETY: `range` is an adjacent CSR slice within `band_items`.
+                let slice = unsafe { band_items.get_unchecked(range) };
+                for &id in slice {
                     if let ControlFlow::Break(b) = visit(EdgeId(id)) {
                         return Some(b);
                     }
@@ -401,7 +418,8 @@ impl EdgeYIndex {
                 None
             },
             YPlan::IntervalTree { nodes, root } => {
-                query_itree(nodes, *root, y, &mut |edge| visit(EdgeId(edge)))
+                // SAFETY: `build_itree` stores valid arena handles in `nodes`.
+                unsafe { query_itree(nodes, *root, y, &mut |edge| visit(EdgeId(edge))) }
             },
         }
     }
@@ -465,12 +483,17 @@ impl HeapSize for ITreeNode {
     }
 }
 
+#[inline]
 fn band_of(y: f64, min_y: f64, inv_band_height: f64, band_count: usize) -> usize {
     // Float→usize saturates out-of-range; negatives become 0.
     (((y - min_y) * inv_band_height) as usize).min(band_count.saturating_sub(1))
 }
 
-fn dense_band_range(
+/// # Safety
+///
+/// `band_count >= 1` and `offsets.len() > band_count`.
+#[inline]
+unsafe fn dense_band_range(
     y: f64,
     min_y: f64,
     inv_band_height: f64,
@@ -479,13 +502,9 @@ fn dense_band_range(
 ) -> std::ops::Range<usize> {
     let band = band_of(y, min_y, inv_band_height, band_count);
     let next = band.wrapping_add(1);
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "band_of clamps below the admitted count and offsets contains its terminal entry"
-    )]
-    {
-        offsets[band] as usize..offsets[next] as usize
-    }
+    debug_assert!(next < offsets.len());
+    // SAFETY: `band_of` clamps to `0..band_count`, so `band < next <= band_count < offsets.len()`.
+    unsafe { *offsets.get_unchecked(band) as usize..*offsets.get_unchecked(next) as usize }
 }
 
 /// Checked dense-band sizing. Returns `Some((min_y, inv, band_count, total_refs))`
@@ -662,33 +681,43 @@ fn build_itree_node(
 /// height O(log n)); a hit returning [`ControlFlow::Break`] aborts descent
 /// immediately — the old `Vec` stack could not stop mid-query and paid one
 /// heap alloc/free per probe.
-fn query_itree<B>(
+///
+/// # Safety
+///
+/// `root` and every `left`/`right` child stored in `nodes` must satisfy
+/// `id.index() < nodes.len()`.
+#[inline]
+unsafe fn query_itree<B>(
     nodes: &[ITreeNode],
     root: Option<ITreeNodeId>,
     y: f64,
     visit: &mut impl FnMut(u32) -> std::ops::ControlFlow<B>,
 ) -> Option<B> {
-    query_itree_node(nodes, root?, y, visit)
+    // SAFETY: Precondition matches `query_itree_node`.
+    unsafe { query_itree_node(nodes, root?, y, visit) }
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "the query node ID is emitted by this interval-tree arena's median build"
-)]
-fn query_itree_node<B>(
+/// # Safety
+///
+/// `idx` and every `left`/`right` child stored in `nodes` must satisfy
+/// `id.index() < nodes.len()`.
+unsafe fn query_itree_node<B>(
     nodes: &[ITreeNode],
     idx: ITreeNodeId,
     y: f64,
     visit: &mut impl FnMut(u32) -> std::ops::ControlFlow<B>,
 ) -> Option<B> {
     use std::ops::ControlFlow;
-    let node = &nodes[idx.index()];
+    debug_assert!(idx.index() < nodes.len());
+    // SAFETY: Caller guarantees every arena handle in `nodes` has `index() < nodes.len()`.
+    let node = unsafe { nodes.get_unchecked(idx.index()) };
     if node.max_hi < y {
         return None;
     }
     // Left first (lower lo values) — same visit order as the prior stack walk.
     if let Some(left) = node.left
-        && let Some(b) = query_itree_node(nodes, left, y, visit)
+        // SAFETY: Same arena invariant for child handles.
+        && let Some(b) = unsafe { query_itree_node(nodes, left, y, visit) }
     {
         return Some(b);
     }
@@ -702,7 +731,8 @@ fn query_itree_node<B>(
         return Some(b);
     }
     if let Some(right) = node.right {
-        return query_itree_node(nodes, right, y, visit);
+        // SAFETY: Same arena invariant for child handles.
+        return unsafe { query_itree_node(nodes, right, y, visit) };
     }
     None
 }

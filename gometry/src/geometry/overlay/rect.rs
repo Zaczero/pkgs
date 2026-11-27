@@ -32,24 +32,18 @@ pub(crate) fn rectangle_bounds(shape: &Shape) -> Option<Bounds> {
     if ring.len() != 5 {
         return None;
     }
-    let (lower_left, lower_right, upper_right, upper_left, close) = (
-        ring.point_at(0),
-        ring.point_at(1),
-        ring.point_at(2),
-        ring.point_at(3),
-        ring.point_at(4),
-    );
-    (lower_left == close
-        && lower_left.y == lower_right.y
-        && lower_right.x == upper_right.x
-        && upper_right.y == upper_left.y
-        && upper_left.x == lower_left.x
-        && lower_left.x <= lower_right.x
-        && lower_left.y <= upper_left.y)
-        .then_some(Bounds::new_raw(
-            lower_left.x,
-            lower_left.y,
-            lower_right.x,
-            upper_right.y,
-        ))
+    let (Some(&[x0, x1, x2, x3, x4]), Some(&[y0, y1, y2, y3, y4])) =
+        (ring.xs().first_chunk::<5>(), ring.ys().first_chunk::<5>())
+    else {
+        return None;
+    };
+    (x0.to_bits() == x4.to_bits()
+        && y0.to_bits() == y4.to_bits()
+        && y0 == y1
+        && x1 == x2
+        && y2 == y3
+        && x3 == x0
+        && x0 <= x1
+        && y0 <= y3)
+        .then_some(Bounds::new_raw(x0, y0, x1, y2))
 }

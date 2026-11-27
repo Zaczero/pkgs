@@ -1165,10 +1165,7 @@ fn request_at<'rows>(
 
 fn unique_request_indices(requests: &[RootRequest], work: &mut impl Work) -> Result<Vec<usize>> {
     let mut ordered = true;
-    for pair in requests.windows(2) {
-        let [left, right] = pair else {
-            continue;
-        };
+    for [left, right] in requests.array_windows::<2>() {
         work.charge_into_error(1)?;
         let root_order = left.root.cmp(&right.root);
         let order = if root_order.is_eq() {

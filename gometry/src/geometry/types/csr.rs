@@ -90,6 +90,7 @@ impl CsrOffsetBuilder {
 
     /// Append the end offset of the next row; `vertex_index` must not exceed
     /// `vertex_cap`.
+    #[inline]
     pub(crate) fn push_end(&mut self, vertex_index: usize, vertex_cap: usize) -> Result<()> {
         if vertex_index > vertex_cap {
             return Err(GeometryErrorKind::OffsetCapacityExceeded.into());
@@ -142,6 +143,7 @@ pub(crate) struct CsrOffsetColumn<Level = ()> {
 impl<Level> std::ops::Deref for CsrOffsetColumn<Level> {
     type Target = [i32];
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         self.as_slice()
     }
@@ -155,6 +157,7 @@ impl<Level> crate::HeapSize for CsrOffsetColumn<Level> {
 
 impl<Level> CsrOffsetColumn<Level> {
     /// Borrow the validated `i32` CSR ends.
+    #[inline]
     pub(crate) fn as_slice(&self) -> &[i32] {
         &self.offsets
     }

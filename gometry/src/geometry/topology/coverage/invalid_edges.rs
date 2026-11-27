@@ -331,10 +331,7 @@ mod tests {
                 Some(&one),
                 "the captured ranges end at the original source endpoint",
             );
-            for pair in edge_ranges.windows(2) {
-                let [left, right] = pair else {
-                    unreachable!("two ranges form a pair");
-                };
+            for [left, right] in edge_ranges.array_windows::<2>() {
                 assert_eq!(
                     left.end, right.start,
                     "captured source ranges cover the edge without a gap",

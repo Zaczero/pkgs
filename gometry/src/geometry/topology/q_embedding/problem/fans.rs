@@ -70,11 +70,8 @@ impl<M: ChartMetric> QEmbeddingProblem<'_, '_, '_, '_, M> {
                 })
             })
         })?;
-        for adjacent in candidate_order.windows(2) {
+        for [left, right] in candidate_order.array_windows::<2>() {
             budget.charge_into_error(1)?;
-            let [left, right] = adjacent else {
-                unreachable!("windows(2) contains two Q fan darts");
-            };
             if compare_q_darts_with_points(chart, &q.darts, *left, *right, |port| {
                 budget.charge_into_error(1)?;
                 let index = points

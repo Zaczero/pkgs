@@ -1,5 +1,6 @@
 use super::{
-    CoordSeq, Hash, HashMap, HashSet, Shape, ShapeOwnerKey, VisiblePointRunKey, VisibleXYKey,
+    CoordSeq, FastHashMap, FastHashSet, Hash, Shape, ShapeOwnerKey, VisiblePointRunKey,
+    VisibleXYKey,
 };
 
 #[derive(Clone, Copy)]
@@ -28,10 +29,10 @@ enum SupportRunOwner {
 /// A single coordinate run cannot recur within a simple Point, MultiPoint,
 /// or LineString query. Avoid a per-query owner table on those ordinary paths.
 pub(crate) struct SharedShapeOwners {
-    collections: HashSet<ShapeOwnerKey>,
-    xy_runs: HashSet<VisibleXYKey>,
-    full_runs: HashSet<VisiblePointRunKey>,
-    support_runs: HashSet<SupportRunOwner>,
+    collections: FastHashSet<ShapeOwnerKey>,
+    xy_runs: FastHashSet<VisibleXYKey>,
+    full_runs: FastHashSet<VisiblePointRunKey>,
+    support_runs: FastHashSet<SupportRunOwner>,
     collection_capacity_hint: usize,
     track_runs: bool,
     repeated_owner: bool,
@@ -40,10 +41,10 @@ pub(crate) struct SharedShapeOwners {
 impl SharedShapeOwners {
     pub(crate) fn for_collections() -> Self {
         Self {
-            collections: HashSet::new(),
-            xy_runs: HashSet::new(),
-            full_runs: HashSet::new(),
-            support_runs: HashSet::new(),
+            collections: FastHashSet::default(),
+            xy_runs: FastHashSet::default(),
+            full_runs: FastHashSet::default(),
+            support_runs: FastHashSet::default(),
             collection_capacity_hint: 0,
             track_runs: false,
             repeated_owner: false,
@@ -53,10 +54,10 @@ impl SharedShapeOwners {
     pub(crate) fn for_shape(shape: &Shape) -> Option<Self> {
         let track_runs = shape_may_repeat_coord_run(shape);
         track_runs.then(|| Self {
-            collections: HashSet::new(),
-            xy_runs: HashSet::new(),
-            full_runs: HashSet::new(),
-            support_runs: HashSet::new(),
+            collections: FastHashSet::default(),
+            xy_runs: FastHashSet::default(),
+            full_runs: FastHashSet::default(),
+            support_runs: FastHashSet::default(),
             collection_capacity_hint: shape.nesting_depth(),
             track_runs,
             repeated_owner: false,
@@ -144,7 +145,7 @@ pub(super) fn shape_may_repeat_coord_run(shape: &Shape) -> bool {
 }
 
 pub(super) fn reserve_owner_map<K: Hash + Eq, V>(
-    owners: &mut HashMap<K, V>,
+    owners: &mut FastHashMap<K, V>,
     capacity_hint: &mut usize,
 ) {
     if owners.is_empty() && *capacity_hint > 0 {

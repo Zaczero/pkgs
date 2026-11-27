@@ -516,7 +516,7 @@ impl Shape {
         if let Self::Point(point) = self {
             return vec![*point];
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_hasher(fast_hash_state());
         let mut unique = Vec::new();
         if let Some(capacity) = self.point_set_capacity_hint(RunIdentity::Full) {
             reserve_unique_points_capacity(capacity, &mut seen, &mut unique);

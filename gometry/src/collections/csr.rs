@@ -117,6 +117,8 @@ impl<T> CsrBuilder<T, i32> {
         let Some(first) = ends.next() else {
             return;
         };
+        let last = self.offsets.last().copied().unwrap_or_default();
+        assert!(first >= last, "rebased CSR offsets must be nondecreasing");
         if self.offsets.is_empty() {
             self.offsets.push(i32::default());
         }

@@ -390,10 +390,7 @@ pub(super) fn assert_public_hausdorff_work_scaling(
         rows.push((vertex_count, work));
     }
 
-    for pair in rows.windows(2) {
-        let [(small_vertices, small), (large_vertices, large)] = pair else {
-            unreachable!("adjacent work-scaling pairs have two rows");
-        };
+    for [(small_vertices, small), (large_vertices, large)] in rows.array_windows::<2>() {
         for (counter, small_work, large_work) in [
             ("source", small.source_evaluations, large.source_evaluations),
             ("moving", small.moving_evaluations, large.moving_evaluations),

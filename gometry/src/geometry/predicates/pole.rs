@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use crate::collections::FastHashMap;
 use crate::geographic::{
     ChartPole, GeographicFrame, GeographicRing, RingSummary, RingTurn, ScalarGeographicView,
     SeamIdentity,
@@ -16,10 +15,10 @@ fn summary_encloses_pole(summary: &RingSummary, pole: ChartPole) -> bool {
 
 #[derive(Default)]
 struct PoleMemo {
-    rings: HashMap<VisibleXYKey, Option<RingSummary>>,
-    north_enclosure: HashMap<ShapeOwnerKey, bool>,
-    south_enclosure: HashMap<ShapeOwnerKey, bool>,
-    polar_ring: HashMap<ShapeOwnerKey, bool>,
+    rings: FastHashMap<VisibleXYKey, Option<RingSummary>>,
+    north_enclosure: FastHashMap<ShapeOwnerKey, bool>,
+    south_enclosure: FastHashMap<ShapeOwnerKey, bool>,
+    polar_ring: FastHashMap<ShapeOwnerKey, bool>,
 }
 
 impl PoleMemo {

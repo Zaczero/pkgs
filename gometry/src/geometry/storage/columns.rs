@@ -2,6 +2,7 @@ use crate::error::Result;
 use crate::geometry::{Bounds, OriginSpec, Point, storage};
 
 /// Planar bounds of one row's contiguous vertex columns; `None` when empty.
+#[inline]
 pub(crate) fn row_bounds(xs: &[f64], ys: &[f64]) -> Option<Bounds> {
     debug_assert_eq!(xs.len(), ys.len());
     (!xs.is_empty()).then(|| {
@@ -11,6 +12,7 @@ pub(crate) fn row_bounds(xs: &[f64], ys: &[f64]) -> Option<Bounds> {
 }
 
 /// Borrow a CSR column window admitted by the source offsets.
+#[inline]
 pub(crate) fn column_window<'a, T>(data: &'a [T], range: &std::ops::Range<usize>) -> &'a [T] {
     data.get(range.start..range.end)
         .expect("column window is bounded by its admitted offsets")

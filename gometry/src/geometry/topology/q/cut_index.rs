@@ -81,10 +81,7 @@ impl QCutIndex {
             }
         }
         try_sort_by(&mut events, |left, right| left.y.try_cmp(&right.y))?;
-        for pair in events.windows(2) {
-            let [left, right] = pair else {
-                unreachable!("windows(2) yields adjacent Q cut events");
-            };
+        for [left, right] in events.array_windows::<2>() {
             if left.y.try_cmp(&right.y)?.is_eq() {
                 return Err(GeometryErrorKind::Invalid(
                     "two exact Q cut events have the same quotient latitude".into(),

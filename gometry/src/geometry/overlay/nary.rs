@@ -1285,7 +1285,7 @@ fn canonical_geographic_rectangle_bounds(
     }
     let ring = polygon.shell.coords();
     let coordinate_count = ring.coord_count();
-    if coordinate_count < 5 || coordinate_count.wrapping_sub(3) % 2 != 0 {
+    if coordinate_count < 5 || !coordinate_count.wrapping_sub(3).is_multiple_of(2) {
         return None;
     }
     let segments = coordinate_count.wrapping_sub(3) / 2;

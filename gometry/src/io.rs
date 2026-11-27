@@ -1,11 +1,11 @@
 //! Geometry serialization codecs: WKT, WKB, and GeoJSON.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
 
 use thiserror::Error;
 
+use crate::collections::FastHashMap;
 use crate::crs;
 use crate::error::{Error as CrateError, ParseFormat, Result};
 use crate::geometry::{
@@ -361,7 +361,7 @@ impl TextWidthBound {
 
 #[derive(Default)]
 struct TextShapeSummaryMemo {
-    collections: Option<HashMap<ShapeOwnerKey, TextShapeSummary>>,
+    collections: Option<FastHashMap<ShapeOwnerKey, TextShapeSummary>>,
 }
 
 impl TextShapeSummaryMemo {
@@ -374,7 +374,7 @@ impl TextShapeSummaryMemo {
 
     fn insert_collection(&mut self, owner: ShapeOwnerKey, summary: TextShapeSummary) {
         self.collections
-            .get_or_insert_with(HashMap::new)
+            .get_or_insert_with(FastHashMap::default)
             .insert(owner, summary);
     }
 }

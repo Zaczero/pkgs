@@ -84,7 +84,7 @@ mod tests {
                 let easting = prime_vertical_radius * latitude.cos() * longitude_rate;
                 let weight = if index == 0 || index == INTERVALS {
                     1.0
-                } else if index % 2 == 0 {
+                } else if index.is_multiple_of(2) {
                     2.0
                 } else {
                     4.0

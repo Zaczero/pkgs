@@ -141,10 +141,7 @@ fn assert_streaming_ring_vertices_and_edges(wkt: &str) {
     for &point in &vertices {
         assert_streaming_matches_reference(&source, point);
     }
-    for pair in vertices.windows(2) {
-        let [start, end] = pair else {
-            unreachable!();
-        };
+    for [start, end] in vertices.array_windows::<2>() {
         assert_streaming_matches_reference(
             &source,
             Point::new_raw_xy(f64::midpoint(start.x, end.x), f64::midpoint(start.y, end.y)),

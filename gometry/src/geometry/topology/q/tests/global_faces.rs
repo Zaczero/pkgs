@@ -365,15 +365,12 @@ fn assert_global_cut_event_wedges(q: &ExactGeographicQ) {
             .checked_add(1)
             .expect("test event count fits a CSR offset")
     );
-    for (event, interval_pair) in q
+    for (event, [south_interval, north_interval]) in q
         .cut_index
         .events
         .iter()
-        .zip(q.cut_interval_faces.windows(2))
+        .zip(q.cut_interval_faces.array_windows::<2>())
     {
-        let [south_interval, north_interval] = interval_pair else {
-            unreachable!("windows(2) returns two cut intervals");
-        };
         assert_eq!(
             q.global_face_of_local
                 .get(event.south_face.0 as usize)
@@ -405,7 +402,11 @@ fn pole_fan_degree(q: &ExactGeographicQ, pole: ChartPole) -> usize {
         .iter()
         .find(|node| node.pole == Some(pole))
         .expect("the source ring has a quotient pole node");
-    let Some([start, end]) = q.outgoing_offsets.windows(2).nth(node.id.0 as usize) else {
+    let Some([start, end]) = q
+        .outgoing_offsets
+        .array_windows::<2>()
+        .nth(node.id.0 as usize)
+    else {
         unreachable!("pole node has an outgoing fan offset pair");
     };
     end.checked_sub(*start)

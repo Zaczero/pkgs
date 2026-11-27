@@ -174,68 +174,142 @@ fn decode_coordseq_order<O: zerocopy::ByteOrder>(
         CoordinateAxes::XY => {
             let vertices = <[[F64<O>; 2]]>::ref_from_bytes(bytes)
                 .expect("WKB XY coordinate bytes are a multiple of 16");
-            let mut xs = Vec::with_capacity(vertices.len());
-            let mut ys = Vec::with_capacity(vertices.len());
-            for &[x, y] in vertices {
+            let count = vertices.len();
+            let mut xs = Vec::with_capacity(count);
+            let mut ys = Vec::with_capacity(count);
+            // SAFETY: `Vec::with_capacity(count)` guarantees `spare_capacity_mut().len() >= count`.
+            let (x_out, y_out) = unsafe {
+                (
+                    xs.spare_capacity_mut().get_unchecked_mut(..count),
+                    ys.spare_capacity_mut().get_unchecked_mut(..count),
+                )
+            };
+            for ((&[x, y], x_slot), y_slot) in
+                std::iter::zip(std::iter::zip(vertices, x_out), y_out)
+            {
                 let x = x.get();
                 let y = y.get();
                 all_finite &= x.is_finite() & y.is_finite();
-                xs.push(x);
-                ys.push(y);
+                x_slot.write(x);
+                y_slot.write(y);
+            }
+            // SAFETY: Every zipped slice has length `count`, so all `count` slots of `xs` and `ys` were initialized.
+            unsafe {
+                xs.set_len(count);
+                ys.set_len(count);
             }
             (xs, ys, None, None)
         },
         CoordinateAxes::XYZ => {
             let vertices = <[[F64<O>; 3]]>::ref_from_bytes(bytes)
                 .expect("WKB XYZ coordinate bytes are a multiple of 24");
-            let mut xs = Vec::with_capacity(vertices.len());
-            let mut ys = Vec::with_capacity(vertices.len());
-            let mut zs = Vec::with_capacity(vertices.len());
-            for &[x, y, z] in vertices {
+            let count = vertices.len();
+            let mut xs = Vec::with_capacity(count);
+            let mut ys = Vec::with_capacity(count);
+            let mut zs = Vec::with_capacity(count);
+            // SAFETY: `Vec::with_capacity(count)` guarantees `spare_capacity_mut().len() >= count`.
+            let (x_out, y_out, z_out) = unsafe {
+                (
+                    xs.spare_capacity_mut().get_unchecked_mut(..count),
+                    ys.spare_capacity_mut().get_unchecked_mut(..count),
+                    zs.spare_capacity_mut().get_unchecked_mut(..count),
+                )
+            };
+            for (((&[x, y, z], x_slot), y_slot), z_slot) in std::iter::zip(
+                std::iter::zip(std::iter::zip(vertices, x_out), y_out),
+                z_out,
+            ) {
                 let x = x.get();
                 let y = y.get();
                 let z = z.get();
                 all_finite &= x.is_finite() & y.is_finite() & z.is_finite();
-                xs.push(x);
-                ys.push(y);
-                zs.push(z);
+                x_slot.write(x);
+                y_slot.write(y);
+                z_slot.write(z);
+            }
+            // SAFETY: Every zipped slice has length `count`, so all `count` slots were initialized.
+            unsafe {
+                xs.set_len(count);
+                ys.set_len(count);
+                zs.set_len(count);
             }
             (xs, ys, Some(zs), None)
         },
         CoordinateAxes::XYM => {
             let vertices = <[[F64<O>; 3]]>::ref_from_bytes(bytes)
                 .expect("WKB XYM coordinate bytes are a multiple of 24");
-            let mut xs = Vec::with_capacity(vertices.len());
-            let mut ys = Vec::with_capacity(vertices.len());
-            let mut ms = Vec::with_capacity(vertices.len());
-            for &[x, y, m] in vertices {
+            let count = vertices.len();
+            let mut xs = Vec::with_capacity(count);
+            let mut ys = Vec::with_capacity(count);
+            let mut ms = Vec::with_capacity(count);
+            // SAFETY: `Vec::with_capacity(count)` guarantees `spare_capacity_mut().len() >= count`.
+            let (x_out, y_out, m_out) = unsafe {
+                (
+                    xs.spare_capacity_mut().get_unchecked_mut(..count),
+                    ys.spare_capacity_mut().get_unchecked_mut(..count),
+                    ms.spare_capacity_mut().get_unchecked_mut(..count),
+                )
+            };
+            for (((&[x, y, m], x_slot), y_slot), m_slot) in std::iter::zip(
+                std::iter::zip(std::iter::zip(vertices, x_out), y_out),
+                m_out,
+            ) {
                 let x = x.get();
                 let y = y.get();
                 let m = m.get();
                 all_finite &= x.is_finite() & y.is_finite() & m.is_finite();
-                xs.push(x);
-                ys.push(y);
-                ms.push(m);
+                x_slot.write(x);
+                y_slot.write(y);
+                m_slot.write(m);
+            }
+            // SAFETY: Every zipped slice has length `count`, so all `count` slots were initialized.
+            unsafe {
+                xs.set_len(count);
+                ys.set_len(count);
+                ms.set_len(count);
             }
             (xs, ys, None, Some(ms))
         },
         CoordinateAxes::XYZM => {
             let vertices = <[[F64<O>; 4]]>::ref_from_bytes(bytes)
                 .expect("WKB XYZM coordinate bytes are a multiple of 32");
-            let mut xs = Vec::with_capacity(vertices.len());
-            let mut ys = Vec::with_capacity(vertices.len());
-            let mut zs = Vec::with_capacity(vertices.len());
-            let mut ms = Vec::with_capacity(vertices.len());
-            for &[x, y, z, m] in vertices {
+            let count = vertices.len();
+            let mut xs = Vec::with_capacity(count);
+            let mut ys = Vec::with_capacity(count);
+            let mut zs = Vec::with_capacity(count);
+            let mut ms = Vec::with_capacity(count);
+            // SAFETY: `Vec::with_capacity(count)` guarantees `spare_capacity_mut().len() >= count`.
+            let (x_out, y_out, z_out, m_out) = unsafe {
+                (
+                    xs.spare_capacity_mut().get_unchecked_mut(..count),
+                    ys.spare_capacity_mut().get_unchecked_mut(..count),
+                    zs.spare_capacity_mut().get_unchecked_mut(..count),
+                    ms.spare_capacity_mut().get_unchecked_mut(..count),
+                )
+            };
+            for ((((&[x, y, z, m], x_slot), y_slot), z_slot), m_slot) in std::iter::zip(
+                std::iter::zip(
+                    std::iter::zip(std::iter::zip(vertices, x_out), y_out),
+                    z_out,
+                ),
+                m_out,
+            ) {
                 let x = x.get();
                 let y = y.get();
                 let z = z.get();
                 let m = m.get();
                 all_finite &= x.is_finite() & y.is_finite() & z.is_finite() & m.is_finite();
-                xs.push(x);
-                ys.push(y);
-                zs.push(z);
-                ms.push(m);
+                x_slot.write(x);
+                y_slot.write(y);
+                z_slot.write(z);
+                m_slot.write(m);
+            }
+            // SAFETY: Every zipped slice has length `count`, so all `count` slots were initialized.
+            unsafe {
+                xs.set_len(count);
+                ys.set_len(count);
+                zs.set_len(count);
+                ms.set_len(count);
             }
             (xs, ys, Some(zs), Some(ms))
         },

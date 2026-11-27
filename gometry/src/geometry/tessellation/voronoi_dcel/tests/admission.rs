@@ -327,10 +327,7 @@ fn noded_fixture(
         let closing = *ring_vertices.first().ok_or_else(exact_cycle_error)?;
         ring_vertices.push(closing);
         let mut ring_edges = Vec::with_capacity(cycle.len());
-        for pair in ring_vertices.windows(2) {
-            let [start, end] = pair else {
-                return Err(exact_cycle_error());
-            };
+        for [start, end] in ring_vertices.array_windows::<2>() {
             let edge = EdgeId(
                 u32::try_from(edges.len())
                     .map_err(|_| crate::error::ResourceError::SizeOverflow)?,

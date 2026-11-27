@@ -231,7 +231,7 @@ fn chart_area_does_not_infer_zero_from_an_initial_zero_moment_prefix() {
             (0.0, high),
             (0.0, low),
         ];
-        if index % 2 != 0 {
+        if !index.is_multiple_of(2) {
             rectangle.reverse();
         }
         points.extend(rectangle);

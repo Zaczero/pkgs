@@ -600,10 +600,7 @@ impl GlobalFaceRowOccupancy {
         }
 
         let mut events = Vec::with_capacity(event_count);
-        for (row, offsets) in self.row_offsets.windows(2).enumerate() {
-            let [start, end] = offsets else {
-                unreachable!("row CSR windows contain two offsets");
-            };
+        for (row, [start, end]) in self.row_offsets.array_windows::<2>().enumerate() {
             let intervals = self.intervals.get(*start..*end).ok_or_else(|| {
                 GeometryErrorKind::Invalid("Q face row intervals are out of range".into())
             })?;
@@ -694,7 +691,7 @@ impl GlobalFaceRowOccupancy {
         face: GlobalFaceId,
     ) -> Vec<SourceRowId> {
         self.row_offsets
-            .windows(2)
+            .array_windows::<2>()
             .enumerate()
             .map(|(row, _)| SourceRowId(u32::try_from(row).unwrap()))
             .filter(|&row| self.contains(face, row))

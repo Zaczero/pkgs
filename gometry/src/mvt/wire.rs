@@ -1,10 +1,10 @@
 //! Protobuf field framing and MVT command streams.
 
-use std::collections::HashSet;
-
 use prost::Message;
 use prost::bytes::Buf as _;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+
+use crate::collections::FastHashSet;
 
 #[derive(Clone, PartialEq, Message)]
 pub(crate) struct Value {
@@ -415,7 +415,7 @@ pub(crate) fn decode_layer(
         require_wire(wire, WireType::LengthDelimited)?;
         let feature =
             Feature::decode(length_field(&mut input)?).map_err(|error| error.to_string())?;
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::default();
         let mut tags = Vec::new();
         let (pairs, remainder) = feature.tags.as_chunks::<2>();
         for &[key_index, value_index] in pairs {
@@ -466,10 +466,10 @@ pub(crate) fn decode_layer(
 
 pub(crate) fn select_layers<'a>(
     mut input: &'a [u8],
-    selected: Option<&HashSet<String>>,
+    selected: Option<&std::collections::HashSet<String>>,
 ) -> Result<Vec<(String, &'a [u8])>, String> {
     let mut output = Vec::new();
-    let mut names = HashSet::new();
+    let mut names = FastHashSet::default();
     while input.has_remaining() {
         let (tag, wire) = decode_key(&mut input).map_err(|error| error.to_string())?;
         if tag != 3 {
@@ -606,7 +606,11 @@ mod tests {
             .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect();
-        let layers = select_layers(&bytes, Some(&HashSet::from(["stations".to_owned()]))).unwrap();
+        let layers = select_layers(
+            &bytes,
+            Some(&std::collections::HashSet::from(["stations".to_owned()])),
+        )
+        .unwrap();
         let body = layers.first().unwrap().1;
         let layer = decode_layer(body, None).unwrap();
         assert_eq!(layer.name, "stations");

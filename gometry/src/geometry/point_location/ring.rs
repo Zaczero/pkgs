@@ -63,6 +63,7 @@ impl RingPointIndex {
         }
     }
 
+    #[inline]
     pub(super) fn edge_xy(&self, edge: EdgeId) -> (f64, f64, f64, f64) {
         let e = edge.as_usize();
         let next = e.wrapping_add(1);

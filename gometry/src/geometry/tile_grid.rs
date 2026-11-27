@@ -1,10 +1,10 @@
 //! Exact shared-grid rounding and hot-pixel routing.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 use rstar::{AABB, RTree, RTreeObject};
 
+use crate::collections::FastHashSet;
 #[cfg(test)]
 use crate::error::Error;
 use crate::error::{ResourceError, Result};
@@ -276,10 +276,7 @@ fn clip_segment(
 fn clip_line_path(path: &[ExactPoint], rectangle: &GridRectangle) -> Result<Vec<Vec<ExactPoint>>> {
     let mut result: Vec<Vec<ExactPoint>> = Vec::new();
     let mut previous_ended_at_source = false;
-    for pair in path.windows(2) {
-        let [start, end] = pair else {
-            unreachable!("a two-point window has two entries");
-        };
+    for [start, end] in path.array_windows::<2>() {
         let Some(clipped) = clip_segment(start, end, rectangle)? else {
             previous_ended_at_source = false;
             continue;
@@ -304,10 +301,7 @@ fn same_exact_point(left: &ExactPoint, right: &ExactPoint) -> Result<bool> {
 }
 
 fn ring_has_area_in_rectangle(ring: &[ExactPoint], rectangle: &GridRectangle) -> Result<bool> {
-    for pair in ring.windows(2) {
-        let [a, b] = pair else {
-            unreachable!("a two-point window has two entries");
-        };
+    for [a, b] in ring.array_windows::<2>() {
         if let Some(segment) = clip_segment(a, b, rectangle)?
             && !same_exact_point(&segment.start, &segment.end)?
         {
@@ -337,10 +331,7 @@ fn ring_has_area_in_rectangle(ring: &[ExactPoint], rectangle: &GridRectangle) ->
     let center = [minx.try_midpoint(maxx)?, miny.try_midpoint(maxy)?];
     let [cx, cy] = &center;
     let mut inside = false;
-    for pair in ring.windows(2) {
-        let [a, b] = pair else {
-            unreachable!("a two-point window has two entries");
-        };
+    for [a, b] in ring.array_windows::<2>() {
         let [ax, ay] = &a.0;
         let [bx, by] = &b.0;
         let above_a = ay.try_cmp(cy)? == Ordering::Greater;
@@ -409,10 +400,7 @@ fn grid_lines(
             let visible = clip_line_path(path, &tile)?;
             let mut has_segment = false;
             for part in visible {
-                for pair in part.windows(2) {
-                    let [a, b] = pair else {
-                        unreachable!("a two-point window has two entries");
-                    };
+                for [a, b] in part.array_windows::<2>() {
                     if !same_exact_point(a, b)? {
                         has_segment = true;
                         break;
@@ -555,10 +543,7 @@ fn insert_anchors(
         if let Some(first) = path.first() {
             anchored.push(first.clone());
         }
-        for pair in path.windows(2) {
-            let [a, b] = pair else {
-                unreachable!("a two-point window has two entries");
-            };
+        for [a, b] in path.array_windows::<2>() {
             let delta = b.subtract(a)?;
             let mut parameters = Vec::new();
             for (((start, end), change), lines) in
@@ -625,16 +610,13 @@ fn segment_envelope(a: &ExactPoint, b: &ExactPoint) -> Result<AABB<[f64; 2]>> {
 }
 
 fn route_paths(paths: &[Vec<ExactPoint>]) -> Result<Vec<Vec<GridPoint>>> {
-    let mut pixels = HashSet::new();
+    let mut pixels = FastHashSet::default();
     let mut segments = Vec::new();
     for path in paths {
         for point in path {
             pixels.insert(point.pixel()?);
         }
-        for pair in path.windows(2) {
-            let [a, b] = pair else {
-                unreachable!("a two-point window has two entries");
-            };
+        for [a, b] in path.array_windows::<2>() {
             segments.push((a, b));
         }
     }
@@ -680,10 +662,7 @@ fn route_paths(paths: &[Vec<ExactPoint>]) -> Result<Vec<Vec<GridPoint>>> {
     let mut envelopes = envelopes.iter();
     for path in paths {
         let mut routed = Vec::new();
-        for pair in path.windows(2) {
-            let [a, b] = pair else {
-                unreachable!("a two-point window has two entries");
-            };
+        for [a, b] in path.array_windows::<2>() {
             let mut visits = Vec::new();
             let envelope = envelopes
                 .next()

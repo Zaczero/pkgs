@@ -173,8 +173,7 @@ pub(in crate::geometry::topology) fn face_structure_mismatch_nodes(
     {
         return Some(fallback.to_vec());
     }
-    for (row_index, row_offsets) in exact.outgoing_offsets.windows(2).enumerate() {
-        let (&start, &end) = (row_offsets.first()?, row_offsets.get(1)?);
+    for (row_index, &[start, end]) in exact.outgoing_offsets.array_windows::<2>().enumerate() {
         let exact_row = exact.outgoing.get(start..end)?;
         let emitted_row = emitted.outgoing.get(start..end)?;
         if !rotation_row_matches(exact_row, emitted_row.iter().copied()) {

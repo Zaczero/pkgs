@@ -49,7 +49,7 @@ impl OrdinaryBounds {
     }
 
     fn chains(&self, xs: &[f64], ys: &[f64], offsets: &[i32]) -> bool {
-        for pair in offsets.windows(2) {
+        for pair in offsets.array_windows::<2>() {
             let Some(vertices) = offset_pair(pair) else {
                 return false;
             };

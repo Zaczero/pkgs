@@ -7,7 +7,7 @@ mod unique_points_capacity_tests {
     #[test]
     fn unique_point_capacity_reserves_both_outputs_without_publishing_values() {
         let capacity = 17;
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_hasher(fast_hash_state());
         let mut unique = Vec::new();
         reserve_unique_points_capacity(capacity, &mut seen, &mut unique);
 

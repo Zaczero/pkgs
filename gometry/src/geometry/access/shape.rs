@@ -12,11 +12,11 @@ pub(crate) use runs::{
 };
 #[cfg(test)]
 mod tests;
-use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::hash::Hash;
 use std::ops::ControlFlow;
 
+use crate::collections::{FastHashMap, FastHashSet, HashSet, fast_hash_state};
 use crate::error::Result;
 use crate::geometry::access::{bounds_from_iter, canonicalize_zero, column_minmax, line_length};
 use crate::geometry::{

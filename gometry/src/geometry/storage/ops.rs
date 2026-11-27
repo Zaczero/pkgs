@@ -414,8 +414,8 @@ impl GeometryArrayStorage {
                 let xs = coords.xs();
                 let ys = coords.ys();
                 for (&x, &y) in std::iter::zip(xs, ys) {
-                    let bounds = (x.is_finite() && y.is_finite())
-                        .then(|| Bounds::new_raw(x, y, x, y));
+                    let bounds =
+                        (x.is_finite() && y.is_finite()).then(|| Bounds::new_raw(x, y, x, y));
                     visit(bounds)?;
                 }
             },
@@ -426,16 +426,18 @@ impl GeometryArrayStorage {
             }) if row_map.is_identity() => {
                 let xs = coords.xs();
                 let ys = coords.ys();
-                for &[start, end] in offsets.as_slice().array_windows::<2>() {
+                let offsets = offsets.as_slice();
+                assert_line_csr_within(offsets, xs.len());
+                for &[start, end] in offsets.array_windows::<2>() {
                     let start = start as usize;
                     let end = end as usize;
                     let bounds = (start < end).then(|| {
-                        let [minx, miny, maxx, maxy] = crate::geometry::xy_bounds_columns(
-                            xs.get(start..end)
-                                .expect("admitted line offset range within xs"),
-                            ys.get(start..end)
-                                .expect("admitted line offset range within ys"),
-                        );
+                        // SAFETY: `CsrOffsetColumn` guarantees `0 == offsets[0] <= start <= end <= offsets.last()`,
+                        // and `assert_line_csr_within` proves `offsets.last() <= xs.len() == ys.len()`.
+                        let (row_xs, row_ys) =
+                            unsafe { (xs.get_unchecked(start..end), ys.get_unchecked(start..end)) };
+                        let [minx, miny, maxx, maxy] =
+                            crate::geometry::xy_bounds_columns(row_xs, row_ys);
                         Bounds::new_raw(minx, miny, maxx, maxy)
                     });
                     visit(bounds)?;
@@ -450,27 +452,33 @@ impl GeometryArrayStorage {
                 let xs = coords.xs();
                 let ys = coords.ys();
                 let rings = ring_offsets.as_slice();
-                for &[poly_start, poly_end] in polygon_offsets.as_slice().array_windows::<2>() {
+                let polygons = polygon_offsets.as_slice();
+                assert_polygon_csr_within(polygons, rings, xs.len());
+                for &[poly_start, poly_end] in polygons.array_windows::<2>() {
                     let ring_start = poly_start as usize;
                     let ring_end = poly_end as usize;
                     let bounds = if ring_start == ring_end {
                         None
                     } else {
-                        let coord_start = *rings
-                            .get(ring_start)
-                            .expect("admitted polygon ring start within ring offsets")
-                            as usize;
-                        let coord_end = *rings
-                            .get(ring_end)
-                            .expect("admitted polygon ring end within ring offsets")
-                            as usize;
+                        // SAFETY: `CsrOffsetColumn` guarantees `0 <= ring_start <= ring_end <= polygons.last()`,
+                        // and `assert_polygon_csr_within` proves `polygons.last() < rings.len()` and
+                        // `0 <= coord_start <= coord_end <= rings.last() <= xs.len() == ys.len()`.
+                        let (coord_start, coord_end) = unsafe {
+                            (
+                                *rings.get_unchecked(ring_start) as usize,
+                                *rings.get_unchecked(ring_end) as usize,
+                            )
+                        };
                         (coord_start < coord_end).then(|| {
-                            let [minx, miny, maxx, maxy] = crate::geometry::xy_bounds_columns(
-                                xs.get(coord_start..coord_end)
-                                    .expect("admitted polygon coord range within xs"),
-                                ys.get(coord_start..coord_end)
-                                    .expect("admitted polygon coord range within ys"),
-                            );
+                            // SAFETY: Proven by monotonicity of `rings` and `assert_polygon_csr_within`.
+                            let (row_xs, row_ys) = unsafe {
+                                (
+                                    xs.get_unchecked(coord_start..coord_end),
+                                    ys.get_unchecked(coord_start..coord_end),
+                                )
+                            };
+                            let [minx, miny, maxx, maxy] =
+                                crate::geometry::xy_bounds_columns(row_xs, row_ys);
                             Bounds::new_raw(minx, miny, maxx, maxy)
                         })
                     };
@@ -510,6 +518,26 @@ impl GeometryArrayStorage {
             Self::Packed(packed) => ShapeRow::from_packed(PackedRow::from_storage(packed, index)),
         }
     }
+}
+
+#[inline]
+fn assert_line_csr_within(offsets: &[i32], coord_len: usize) {
+    assert!(
+        offsets.last().copied().unwrap_or(0) as usize <= coord_len,
+        "admitted line CSR offsets must fit within coordinate columns"
+    );
+}
+
+#[inline]
+fn assert_polygon_csr_within(polygons: &[i32], rings: &[i32], coord_len: usize) {
+    assert!(
+        (polygons.last().copied().unwrap_or(0) as usize) < rings.len(),
+        "admitted polygon CSR offsets must address ring_offsets"
+    );
+    assert!(
+        (rings.last().copied().unwrap_or(0) as usize) <= coord_len,
+        "admitted ring CSR offsets must fit within coordinate columns"
+    );
 }
 
 pub(crate) fn reverse_coord_windows(coords: &CoordSeq, boundaries: &[i32]) -> Result<CoordSeq> {

@@ -521,23 +521,19 @@ pub(in crate::geometry::topology::q) fn make_cut_chart(
         })
     })?;
     let mut spans = Vec::new();
-    let mut index = 0;
-    while index < grouped.len() {
-        let endpoints = grouped[index].0;
+    for group in grouped.chunk_by(|left, right| left.0 == right.0) {
+        let endpoints = group[0].0;
         let span_id =
             ChartSpanId(u32::try_from(spans.len()).map_err(|_| ResourceError::SizeOverflow)?);
-        let mut owners = Vec::new();
-        while index < grouped.len() && grouped[index].0 == endpoints {
-            let source_edge = grouped[index].1;
-            let reversed = grouped[index].4;
+        let mut owners = Vec::with_capacity(group.len());
+        for (_, source_edge, source_range, lift, reversed) in group {
             owners.push(QSpanOwner {
-                source_edge,
-                source_range: grouped[index].2.clone(),
-                reversed,
-                lift: grouped[index].3,
-                ring_transition: source_ring_transition(sources, source_edge, reversed)?,
+                source_edge: *source_edge,
+                source_range: source_range.clone(),
+                reversed: *reversed,
+                lift: *lift,
+                ring_transition: source_ring_transition(sources, *source_edge, *reversed)?,
             });
-            index += 1;
         }
         spans.push(ChartSpan {
             id: span_id,

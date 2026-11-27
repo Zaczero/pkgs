@@ -84,11 +84,8 @@ impl<M: ChartMetric> QEmbeddingProblem<'_, '_, '_, '_, M> {
         try_sort_by_with_work(&mut live, budget, |left, right, _work| {
             Ok(left.1.cmp(&right.1).then(left.0.cmp(&right.0)))
         })?;
-        for pair in live.windows(2) {
+        for [(left_key, left_node), (right_key, right_node)] in live.array_windows::<2>() {
             budget.charge_into_error(1)?;
-            let [(left_key, left_node), (right_key, right_node)] = pair else {
-                unreachable!("windows(2) contains two publication node rows");
-            };
             if left_node != right_node || left_key == right_key {
                 continue;
             }

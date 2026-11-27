@@ -264,10 +264,13 @@ fn replacement_for_chain_run(
     }
     let edge_roles = retained_positions.map(|positions| {
         positions
-            .windows(2)
-            .map(|pair| match pair {
-                [left, right] if left.checked_add(1) == Some(*right) => CoverageEdgeIntent::Source,
-                _ => CoverageEdgeIntent::Constructed,
+            .array_windows::<2>()
+            .map(|&[left, right]| {
+                if left.checked_add(1) == Some(right) {
+                    CoverageEdgeIntent::Source
+                } else {
+                    CoverageEdgeIntent::Constructed
+                }
             })
             .collect()
     });

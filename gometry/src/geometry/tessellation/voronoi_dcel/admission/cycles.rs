@@ -201,51 +201,18 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn for_each_touch_fan(
 ) -> Result<usize> {
     let mut cursor = 0_usize;
     let mut touch_index = 0_usize;
-    while cursor < index.incidences.len() {
-        let vertex = index
-            .incidences
-            .get(cursor)
-            .ok_or_else(exact_cycle_error)?
-            .vertex;
+    for vertex_group in index.incidences.chunk_by(|a, b| a.vertex == b.vertex) {
         let start = cursor;
-        let mut end = start.wrapping_add(1);
-        while end < index.incidences.len()
-            && index
-                .incidences
-                .get(end)
-                .ok_or_else(exact_cycle_error)?
-                .vertex
-                == vertex
-        {
-            end = end.wrapping_add(1);
-        }
-
+        let end = start.wrapping_add(vertex_group.len());
+        let vertex = vertex_group.first().ok_or_else(exact_cycle_error)?.vertex;
         let mut ring_count = 0_usize;
-        let mut ring_start = start;
-        while ring_start < end {
-            let ring = index
-                .incidences
-                .get(ring_start)
-                .ok_or_else(exact_cycle_error)?
-                .ring;
-            let mut ring_end = ring_start.wrapping_add(1);
-            while ring_end < end
-                && index
-                    .incidences
-                    .get(ring_end)
-                    .ok_or_else(exact_cycle_error)?
-                    .ring
-                    == ring
-            {
-                ring_end = ring_end.wrapping_add(1);
-            }
-            if ring_end.wrapping_sub(ring_start) != 2 {
+        for ring_group in vertex_group.chunk_by(|a, b| a.ring == b.ring) {
+            if ring_group.len() != 2 {
                 return Err(exact_cycle_error());
             }
             ring_count = ring_count
                 .checked_add(1)
                 .ok_or(crate::error::ResourceError::SizeOverflow)?;
-            ring_start = ring_end;
         }
         if ring_count > 1 {
             visit(touch_index, vertex, start, end, ring_count)?;

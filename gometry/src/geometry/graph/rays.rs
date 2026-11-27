@@ -216,10 +216,6 @@ pub(in crate::geometry) trait RayPointsWithWork: RayPoints {
     }
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "runs advance within the keyed permutation created from this exact item slice"
-)]
 fn sort_by_axis_with_work<
     R: RayPoints + ?Sized,
     T: Copy,
@@ -252,16 +248,11 @@ fn sort_by_axis_with_work<
         work.charge_into_error(1)?;
         Ok(left.0.total_cmp(&right.0))
     })?;
-    let mut run = 0;
-    while run < keyed.len() {
-        work.charge_into_error(1)?;
-        let mut end = run.wrapping_add(1);
-        while end < keyed.len() && keyed[end].0.total_cmp(&keyed[run].0).is_eq() {
-            work.charge_into_error(1)?;
-            end = end.wrapping_add(1);
-        }
-        if end.wrapping_sub(run) > 1 {
-            let tied = &mut keyed[run..end];
+    for tied in keyed.chunk_by_mut(|left, right| left.0.total_cmp(&right.0).is_eq()) {
+        work.charge_into_error(
+            u64::try_from(tied.len()).map_err(|_| crate::error::ResourceError::SizeOverflow)?,
+        )?;
+        if tied.len() > 1 {
             try_sort_by_with_work(tied, work, |left, right, work| {
                 work.charge_into_error(1)?;
                 compare_axis(point(left.1), point(right.1), axis, work)
@@ -274,7 +265,6 @@ fn sort_by_axis_with_work<
                 }
             }
         }
-        run = end;
     }
     for (item, (_, value)) in items.iter_mut().zip(keyed) {
         work.charge_into_error(1)?;

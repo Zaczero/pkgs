@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::ops::{ControlFlow, Range};
 
 use pyo3::types::PyInt;
@@ -7,6 +6,7 @@ use pyo3::{Bound, PyResult, Python};
 use super::count::packed_range_count_and_axes;
 use super::integer::add_python_integers;
 use super::{CoordSeq, CoordinateView, Polygon, Shape};
+use crate::collections::{FastBuildHasher, FastHashMap};
 use crate::geometry::CoordinateAxes;
 use crate::geometry::storage::{GeometryArrayStorage, ValidityMask};
 use crate::geometry::types::ShapeOwnerKey;
@@ -159,7 +159,7 @@ enum CollectionPayloadMemo<'py> {
         owner: ShapeOwnerKey,
         bytes: ExactPayloadBytes<'py>,
     },
-    Many(HashMap<ShapeOwnerKey, ExactPayloadBytes<'py>>),
+    Many(FastHashMap<ShapeOwnerKey, ExactPayloadBytes<'py>>),
 }
 
 impl<'py> CollectionPayloadMemo<'py> {
@@ -186,7 +186,7 @@ impl<'py> CollectionPayloadMemo<'py> {
                 owner: cached_owner,
                 bytes: cached_bytes,
             } => {
-                let mut collections = HashMap::with_capacity(2);
+                let mut collections = FastHashMap::with_capacity_and_hasher(2, FastBuildHasher);
                 collections.insert(cached_owner, cached_bytes);
                 collections.insert(owner, bytes);
                 Self::Many(collections)

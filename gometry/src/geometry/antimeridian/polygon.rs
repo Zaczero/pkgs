@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use crate::collections::FastHashMap;
 use crate::error::Result;
 use crate::geographic::{
     ChartConnection, ChartPole, GeodeticPole, GeographicFrame, GeographicRing, GeographicViewError,
@@ -49,7 +48,7 @@ enum PoleOrdinatePolicy {
 
 #[derive(Default)]
 struct ShapeTransformMemo {
-    owners: Option<HashMap<ShapeOwnerKey, (Shape, Option<ShapeLineage>)>>,
+    owners: Option<FastHashMap<ShapeOwnerKey, (Shape, Option<ShapeLineage>)>>,
     pole_ordinates: PoleOrdinatePolicy,
 }
 
@@ -66,7 +65,7 @@ impl ShapeTransformMemo {
     ) {
         if let Some(owner) = owner {
             self.owners
-                .get_or_insert_with(HashMap::new)
+                .get_or_insert_with(FastHashMap::default)
                 .insert(owner, (shape, lineage));
         }
     }

@@ -91,11 +91,9 @@ fn source_median_cut<W: Work>(
         (bounds.miny(), bounds.maxy())
     };
     let mut best: Option<(usize, usize, f64)> = None;
-    for (lower_index, pair) in ordinates.windows(2).enumerate() {
+    for (lower_index, &[lower, upper]) in ordinates.array_windows::<2>().enumerate() {
         work.charge_into_error(1)?;
         let upper_index = lower_index.wrapping_add(1);
-        let lower = *pair.first().expect("median window has a lower ordinate");
-        let upper = *pair.last().expect("median window has an upper ordinate");
         let cut = f64::midpoint(lower, upper);
         if low < cut && cut < high {
             let candidate = (upper_index.abs_diff(middle), upper_index, cut);

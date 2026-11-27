@@ -115,12 +115,7 @@ pub(crate) fn publish_split_groups(
     }
     let mut rows = PublicationRows::with_groups_capacity(offsets.len().saturating_sub(1));
     let mut shapes = shapes.into_iter();
-    for (group_row, range) in offsets.windows(2).enumerate() {
-        let [start, end] = range else {
-            return Err(
-                GeometryErrorKind::Invalid("split group offsets are malformed".into()).into(),
-            );
-        };
+    for (group_row, [start, end]) in offsets.array_windows::<2>().enumerate() {
         let start = usize::try_from(*start).map_err(|_| ResourceError::SizeOverflow)?;
         let end = usize::try_from(*end).map_err(|_| ResourceError::SizeOverflow)?;
         if start > end || end > shape_count {

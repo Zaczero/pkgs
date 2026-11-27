@@ -5,6 +5,7 @@ use crate::geometry::Segment;
 /// is a libm `fma` CALL, and this bound runs once per visited node (14% of
 /// tree-heavy dwithin in profile). Clearance pruning uses
 /// [`aabb_distance_squared_lower`] instead of this rounded measurement.
+#[inline]
 pub(crate) fn aabb_distance_squared(a: [f64; 4], b: [f64; 4]) -> f64 {
     let (dx, dy) = aabb_gaps(a, b);
     dx * dx + dy * dy
@@ -16,6 +17,7 @@ pub(crate) fn aabb_distance_squared(a: [f64; 4], b: [f64; 4]) -> f64 {
 /// value toward negative infinity before it can be used to reject an exact
 /// candidate. The bound may be loose at underflow or overflow; it never
 /// overstates the source-space lower bound.
+#[inline]
 pub(crate) fn aabb_distance_squared_lower(a: [f64; 4], b: [f64; 4]) -> f64 {
     let downward_gap = |left: f64, right: f64| (left - right).next_down().max(0.0);
     let dx = downward_gap(a[0], b[2]).max(downward_gap(b[0], a[2]));
@@ -27,6 +29,7 @@ pub(crate) fn aabb_distance_squared_lower(a: [f64; 4], b: [f64; 4]) -> f64 {
 
 /// Distance estimate between two AABBs. Ordinary squares use sqrt; overflow
 /// and underflow use a scaled norm.
+#[inline]
 pub(crate) fn aabb_distance(a: [f64; 4], b: [f64; 4]) -> f64 {
     let (dx, dy) = aabb_gaps(a, b);
     let squared = dx * dx + dy * dy;
@@ -42,6 +45,7 @@ pub(crate) fn aabb_distance(a: [f64; 4], b: [f64; 4]) -> f64 {
 /// Lower every rounded operation, including gaps before normalization. Scaling
 /// keeps gaps useful when their squares underflow or overflow. An overflowing
 /// gap or product lowers to `f64::MAX`, still below the exact distance.
+#[inline]
 pub(crate) fn aabb_distance_lower(a: [f64; 4], b: [f64; 4]) -> f64 {
     let (dx, dy) = aabb_gaps(a, b);
     let dx = dx.next_down().max(0.0);
@@ -60,26 +64,39 @@ pub(crate) fn aabb_distance_lower(a: [f64; 4], b: [f64; 4]) -> f64 {
         .max(0.0)
 }
 
+#[inline]
 pub(crate) fn aabb_gaps(a: [f64; 4], b: [f64; 4]) -> (f64, f64) {
-    (
-        (a[0] - b[2]).max(b[0] - a[2]).max(0.0),
-        (a[1] - b[3]).max(b[1] - a[3]).max(0.0),
-    )
+    let dx0 = a[0] - b[2];
+    let dx1 = b[0] - a[2];
+    let dx = if dx0 > dx1 { dx0 } else { dx1 };
+    let dx = if dx > 0.0 { dx } else { 0.0 };
+    let dy0 = a[1] - b[3];
+    let dy1 = b[1] - a[3];
+    let dy = if dy0 > dy1 { dy0 } else { dy1 };
+    let dy = if dy > 0.0 { dy } else { 0.0 };
+    (dx, dy)
 }
 
 /// Upper-bound squared distance between two AABBs: no point pair across them
 /// can be farther. Drives the `dwithin` early-TRUE (all pairs within limit).
 /// Plain ops for the same libm-`fma` reason as [`aabb_distance_squared`].
+#[inline]
 pub(crate) fn aabb_max_distance_squared(a: [f64; 4], b: [f64; 4]) -> f64 {
-    let dx = (a[2] - b[0]).max(b[2] - a[0]);
-    let dy = (a[3] - b[1]).max(b[3] - a[1]);
+    let dx0 = a[2] - b[0];
+    let dx1 = b[2] - a[0];
+    let dx = if dx0 > dx1 { dx0 } else { dx1 };
+    let dy0 = a[3] - b[1];
+    let dy1 = b[3] - a[1];
+    let dy = if dy0 > dy1 { dy0 } else { dy1 };
     dx * dx + dy * dy
 }
 
+#[inline]
 pub(crate) const fn point_aabb(x: f64, y: f64) -> [f64; 4] {
     [x, y, x, y]
 }
 
+#[inline]
 pub(crate) const fn segment_aabb(segment: Segment) -> [f64; 4] {
     [
         segment.start.x.min(segment.end.x),
@@ -89,6 +106,7 @@ pub(crate) const fn segment_aabb(segment: Segment) -> [f64; 4] {
     ]
 }
 
+#[inline]
 pub(crate) const fn union_aabb(left: [f64; 4], right: [f64; 4]) -> [f64; 4] {
     [
         left[0].min(right[0]),
@@ -100,6 +118,7 @@ pub(crate) const fn union_aabb(left: [f64; 4], right: [f64; 4]) -> [f64; 4] {
 
 /// Whether two AABBs share any point (inclusive edges — touching segments
 /// have touching boxes).
+#[inline]
 pub(crate) fn aabbs_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }

@@ -1,6 +1,6 @@
 use super::{
     CoordSeq, GeometryErrorKind, Point, Range, Result, SharedSlice, VisiblePointRunKey,
-    VisibleXYKey,
+    VisibleXYKey, XY,
 };
 
 /// One sequence's shared column storage and coordinate row window (see
@@ -212,15 +212,26 @@ impl CoordSeq {
             .saturating_add(column(!self.ms.is_empty()))
     }
 
+    #[inline]
     fn m_range(&self) -> Range<usize> {
         let start = self.m_start as usize;
         start..start.wrapping_add(self.len())
     }
 
-    fn m_window(&self) -> &[f64] {
-        self.ms
-            .get(self.m_range())
-            .expect("admitted M window fits its owner")
+    /// Borrow the visible M slice.
+    ///
+    /// # Safety
+    ///
+    /// `self.axes.has_m()` must hold (establishing that `m_start..m_start + self.len()`
+    /// lies within `self.ms`).
+    #[inline]
+    unsafe fn m_window(&self) -> &[f64] {
+        let range = self.m_range();
+        debug_assert!(self.axes.has_m());
+        debug_assert!(range.start <= range.end && range.end <= self.ms.len());
+        // SAFETY: Caller guarantees `self.axes.has_m()`, and every `CoordSeq`
+        // constructor and `view` validates `m_start + self.len() <= self.ms.len()`.
+        unsafe { self.ms.get_unchecked(range) }
     }
 
     pub(crate) fn logical_heap_bytes_saturating(&self) -> usize {
@@ -258,10 +269,20 @@ impl CoordSeq {
     }
 
     /// The window of one shared column (every accessor routes through this).
-    fn window<'a>(&self, column: &'a [f64]) -> &'a [f64] {
-        column
-            .get(self.range.start as usize..self.range.end as usize)
-            .expect("coordinate window was admitted against its column")
+    ///
+    /// # Safety
+    ///
+    /// `column` must be an active backing column of `self` with
+    /// `self.range.end as usize <= column.len()`.
+    #[inline]
+    unsafe fn window<'a>(&self, column: &'a [f64]) -> &'a [f64] {
+        let start = self.range.start as usize;
+        let end = self.range.end as usize;
+        debug_assert!(start <= end && end <= column.len());
+        // SAFETY: Every `CoordSeq` constructor and `view` guarantees
+        // `range.start <= range.end <= xs.len() == ys.len()` (and `zs.len()`
+        // when `axes.has_z()`), and the caller passes a matching active column.
+        unsafe { column.get_unchecked(start..end) }
     }
 
     /// The shared column storage + this sequence's windows — the zero-copy
@@ -292,24 +313,36 @@ impl CoordSeq {
         self.axes().byte_width(self.len())
     }
 
+    #[inline]
     pub fn xs(&self) -> &[f64] {
-        self.window(&self.xs)
+        // SAFETY: `self.xs` is always an active column covering `self.range`.
+        unsafe { self.window(&self.xs) }
     }
 
+    #[inline]
     pub fn ys(&self) -> &[f64] {
-        self.window(&self.ys)
+        // SAFETY: `self.ys` always matches `self.xs.len()` and covers `self.range`.
+        unsafe { self.window(&self.ys) }
     }
 
     pub(crate) fn xy_shared_owner_count(&self) -> usize {
         self.xs.owner_count().min(self.ys.owner_count())
     }
 
+    #[inline]
     pub fn zs(&self) -> Option<&[f64]> {
-        self.axes.has_z().then(|| self.window(&self.zs))
+        self.axes.has_z().then(|| {
+            // SAFETY: `self.axes.has_z()` guarantees `self.zs.len() == self.xs.len()`.
+            unsafe { self.window(&self.zs) }
+        })
     }
 
+    #[inline]
     pub fn ms(&self) -> Option<&[f64]> {
-        self.axes.has_m().then(|| self.m_window())
+        self.axes.has_m().then(|| {
+            // SAFETY: `self.axes.has_m()` is checked immediately above.
+            unsafe { self.m_window() }
+        })
     }
 
     /// Whether this sequence's row window spans the whole backing column.
@@ -320,28 +353,38 @@ impl CoordSeq {
     /// Carry one shared XY/Z column through an op that leaves it untouched:
     /// zero copy when this sequence spans the column's whole backing owner,
     /// otherwise a copy of the visible window.
-    fn carried(&self, column: &SharedSlice<f64>) -> SharedSlice<f64> {
+    ///
+    /// # Safety
+    ///
+    /// `column` must be an active backing column of `self` covering `self.range`.
+    unsafe fn carried(&self, column: &SharedSlice<f64>) -> SharedSlice<f64> {
         if self.is_full_window(column) {
             column.clone()
         } else {
-            SharedSlice::from_vec(self.window(column).to_vec())
+            // SAFETY: Precondition matches `Self::window`.
+            SharedSlice::from_vec(unsafe { self.window(column) }.to_vec())
         }
     }
 
     /// The X column carried with zero copy on the full-window common case.
     pub(crate) fn carried_xs(&self) -> SharedSlice<f64> {
-        self.carried(&self.xs)
+        // SAFETY: `self.xs` always covers `self.range`.
+        unsafe { self.carried(&self.xs) }
     }
 
     /// The Y column carried with zero copy on the full-window common case.
     pub(crate) fn carried_ys(&self) -> SharedSlice<f64> {
-        self.carried(&self.ys)
+        // SAFETY: `self.ys` always covers `self.range`.
+        unsafe { self.carried(&self.ys) }
     }
 
     /// The Z column (if present) carried with zero copy on the full-window
     /// common case — for ops that rewrite XY but leave Z untouched.
     pub(crate) fn carried_zs(&self) -> Option<SharedSlice<f64>> {
-        self.axes.has_z().then(|| self.carried(&self.zs))
+        self.axes.has_z().then(|| {
+            // SAFETY: `self.axes.has_z()` guarantees `self.zs` covers `self.range`.
+            unsafe { self.carried(&self.zs) }
+        })
     }
 
     /// Carry M into newly computed coordinates, sharing a full owner and
@@ -351,33 +394,53 @@ impl CoordSeq {
             if self.m_start == 0 && self.ms.len() == self.len() {
                 MColumn::Shared(self.ms.clone())
             } else {
+                // SAFETY: `self.axes.has_m()` is checked immediately above.
+                let visible = unsafe { self.m_window() };
                 MColumn::Local {
-                    owner: SharedSlice::from_vec(self.m_window().to_vec()),
+                    owner: SharedSlice::from_vec(visible.to_vec()),
                     offset: 0,
                 }
             }
         })
     }
 
+    /// Read the XY pair at `index` without touching Z/M columns or building a
+    /// `Point` (panics out of bounds, like slice indexing).
+    #[inline]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "xy_at deliberately keeps slice-like random access and its out-of-range panic on xs[index]"
+    )]
+    pub(crate) fn xy_at(&self, index: usize) -> XY {
+        let xs = self.xs();
+        let x = xs[index];
+        // SAFETY: `xs[index]` succeeded, so `index < xs.len() == self.ys().len()`.
+        let y = unsafe { *self.ys().get_unchecked(index) };
+        XY::new(x, y)
+    }
+
     /// Reconstruct the `Point` at `index` (panics out of bounds, like slice
     /// indexing). Prefer column access in hot loops; this is for the by-value
     /// `Point` interchange paths.
+    #[inline]
     #[expect(
         clippy::indexing_slicing,
-        reason = "point_at deliberately keeps slice-like random access and its out-of-range panic"
+        reason = "point_at deliberately keeps slice-like random access and its out-of-range panic on xs[index]"
     )]
     pub fn point_at(&self, index: usize) -> Point {
-        // Windowed columns: length equals `self.len()`, so `0..len` iteration
-        // proves each access in range (bounds-check elision).
         let xs = self.xs();
-        let ys = self.ys();
-        debug_assert!(index < xs.len());
-        Point {
-            x: xs[index],
-            y: ys[index],
-            z: self.zs().map_or(0.0, |column| column[index]),
-            m: self.ms().map_or(0.0, |column| column[index]),
-            axes: self.axes(),
+        let x = xs[index];
+        // SAFETY: `xs[index]` succeeded, so `index < xs.len() == self.len()`.
+        // Every active column (`ys`, and `zs`/`ms` when present) has visible
+        // length `self.len()`.
+        unsafe {
+            Point {
+                x,
+                y: *self.ys().get_unchecked(index),
+                z: self.zs().map_or(0.0, |column| *column.get_unchecked(index)),
+                m: self.ms().map_or(0.0, |column| *column.get_unchecked(index)),
+                axes: self.axes(),
+            }
         }
     }
 

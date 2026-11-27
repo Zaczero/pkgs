@@ -199,10 +199,7 @@ pub(super) fn retained_point_in_cycle(
     point: ChartPointSite,
 ) -> Result<cdt::CdtPointLocation> {
     let mut inside = false;
-    for pair in cycle.windows(2) {
-        let (Some(&start), Some(&end)) = (pair.first(), pair.get(1)) else {
-            continue;
-        };
+    for &[start, end] in cycle.array_windows::<2>() {
         if retained_on_segment(frame, start, end, point)? {
             return Ok(cdt::CdtPointLocation::Boundary);
         }
@@ -246,10 +243,7 @@ pub(super) fn retained_point_in_coordinate_cycle(
 ) -> Result<cdt::CdtPointLocation> {
     let point_xy = (point.longitude(), point.source_y());
     let mut inside = false;
-    for pair in cycle.windows(2) {
-        let (Some(&start), Some(&end)) = (pair.first(), pair.get(1)) else {
-            continue;
-        };
+    for &[start, end] in cycle.array_windows::<2>() {
         let start_y = start.1.total_cmp(&point_xy.1);
         let end_y = end.1.total_cmp(&point_xy.1);
         let orientation = retained_site_orientation(frame.longitude(), &[
@@ -319,10 +313,7 @@ pub(super) fn retained_chart_area(
                 break;
             }
             let mut twice_area = exact::ExactDyadic::zero();
-            for pair in sites.windows(2) {
-                let (Some(&left), Some(&right)) = (pair.first(), pair.get(1)) else {
-                    continue;
-                };
+            for &[left, right] in sites.array_windows::<2>() {
                 let left_x = retained_site_longitude(frame.longitude(), left.longitude())?;
                 let right_x = retained_site_longitude(frame.longitude(), right.longitude())?;
                 let left_y = exact::ExactDyadic::from_f64(left.source_y());

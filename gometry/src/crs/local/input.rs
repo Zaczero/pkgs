@@ -584,10 +584,7 @@ mod tests {
                     .saturating_sub(1)
                     .saturating_mul(SAMPLES_PER_PIECE),
             );
-            for pair in piece_points.windows(2) {
-                let [piece_start, piece_end] = pair else {
-                    unreachable!("a coordinate window contains two points");
-                };
+            for [piece_start, piece_end] in piece_points.array_windows::<2>() {
                 for step in 0..SAMPLES_PER_PIECE {
                     let fraction = step as f64 / (SAMPLES_PER_PIECE - 1) as f64;
                     samples.push(XY::new(

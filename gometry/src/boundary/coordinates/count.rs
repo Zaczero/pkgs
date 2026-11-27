@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::ops::Range;
 
 use pyo3::exceptions::PyOverflowError;
@@ -10,6 +9,7 @@ use super::{
     CoordSeq, CoordinateMeasureQuery, CoordinateOwner, CoordinateView, Shape, measure_shape,
     measure_storage,
 };
+use crate::collections::FastHashMap;
 use crate::geometry::CoordinateAxes;
 use crate::geometry::storage::{
     self, GeometryArrayStorage, PackedStorage, ShapeRow, ValidityMask, csr_value_window,
@@ -107,7 +107,8 @@ impl<'py> CoordinateMeasure<'py> {
     }
 }
 
-pub(super) type CollectionMeasures<'py> = Option<HashMap<ShapeOwnerKey, CoordinateMeasure<'py>>>;
+pub(super) type CollectionMeasures<'py> =
+    Option<FastHashMap<ShapeOwnerKey, CoordinateMeasure<'py>>>;
 
 pub(super) fn packed_range_count_and_axes(
     storage: &PackedStorage,
@@ -349,7 +350,7 @@ fn shape_measure<'py>(
             }
             if let Some(owner) = owner {
                 collections
-                    .get_or_insert_with(HashMap::new)
+                    .get_or_insert_with(FastHashMap::default)
                     .insert(owner, measure.clone());
             }
             Ok(measure)

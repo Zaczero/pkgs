@@ -13,10 +13,7 @@ fn exact_reversed_source_has_zero_moments_but_positive_tail() {
     ];
     let mut moments = vec![ExactDyadic::zero(); 12];
     let mut source_bounds = ExactSourceBounds::default();
-    for edge in points.windows(2) {
-        let [(x0, z0), (x1, z1)] = edge else {
-            unreachable!("each source edge has two endpoints");
-        };
+    for [(x0, z0), (x1, z1)] in points.array_windows::<2>() {
         add_exact_edge(
             &ExactDyadic::from_f64(*x0),
             &ExactDyadic::from_f64(*z0),
@@ -87,10 +84,7 @@ fn zero_moment_prefix_does_not_hide_a_nonzero_later_moment() {
     }
     let mut moments = vec![ExactDyadic::zero(); 5];
     let mut source_bounds = ExactSourceBounds::default();
-    for edge in points.windows(2) {
-        let [(x0, z0), (x1, z1)] = edge else {
-            unreachable!("each source edge has two endpoints");
-        };
+    for [(x0, z0), (x1, z1)] in points.array_windows::<2>() {
         add_exact_edge(
             &ExactDyadic::from_f64(*x0),
             &ExactDyadic::from_f64(*z0),
@@ -129,8 +123,7 @@ fn fast_and_exact_contractions_include_the_last_active_degree() {
     }
     let last_only_fast_coefficients =
         [0.0, 0.0, 12.0].map(|value| AreaCoefficient { value, error: 0.0 });
-    let (last_only_fast, ..) =
-        contract_fast(&last_only_fast_moments, &last_only_fast_coefficients);
+    let (last_only_fast, ..) = contract_fast(&last_only_fast_moments, &last_only_fast_coefficients);
     assert_eq!(last_only_fast.value, 5.0);
 
     let exact_moments = [3.0, 4.0, 5.0].map(ExactDyadic::from_f64);
@@ -256,8 +249,7 @@ fn exact_publication_handles_scale_overflow_underflow_and_subnormal_quantization
     assert!(scale_area_fast(f64::MAX, &small_density, -6).is_none());
     let large_integral_derivatives = [ExactDyadic::try_from_u128(false, 1, 1074).unwrap()];
     let normalized_area =
-        ExactFactorialArea::from_derivatives(&large_integral_derivatives, &unit_moment)
-            .unwrap();
+        ExactFactorialArea::from_derivatives(&large_integral_derivatives, &unit_moment).unwrap();
     assert_eq!(
         normalized_area
             .scaled_round(&small_density.area_scale(-6).unwrap())

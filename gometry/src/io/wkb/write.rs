@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use crate::collections::FastHashMap;
 use crate::geometry::{
     CoordinateAxes, MultiLineString, MultiMember, MultiPoint, MultiPolygon, ShapeOwnerKey,
 };
@@ -64,49 +63,83 @@ fn write_columns(
     zs: Option<&[f64]>,
     ms: Option<&[f64]>,
 ) {
-    use zerocopy::IntoBytes as _;
-    use zerocopy::byteorder::little_endian::F64 as LeF64;
-
     let count = xs.len();
-    debug_assert_eq!(ys.len(), count);
-    debug_assert!(zs.is_none_or(|z| z.len() == count));
-    debug_assert!(ms.is_none_or(|m| m.len() == count));
+    assert_eq!(ys.len(), count);
+    assert!(zs.is_none_or(|z| z.len() == count));
+    assert!(ms.is_none_or(|m| m.len() == count));
     let dimension = match (zs.is_some(), ms.is_some()) {
         (false, false) => 2,
         (true, false) | (false, true) => 3,
         (true, true) => 4,
     };
-    // Preflight has already checked and reserved the complete output.
-    let byte_len = count.wrapping_mul(dimension).wrapping_mul(size_of::<f64>());
-    let expected_end = out.len().wrapping_add(byte_len);
-    debug_assert!(out.capacity().saturating_sub(out.len()) >= byte_len);
+    let byte_len = count
+        .checked_mul(dimension)
+        .and_then(|n| n.checked_mul(size_of::<f64>()))
+        .expect("WKB coordinate byte length fits in usize");
+    if byte_len == 0 {
+        return;
+    }
+    let old_len = out.len();
+    // Preflight already reserved the full WKB length; `reserve` is a single
+    // predicted-not-taken check that makes the spare-capacity slice locally sound.
+    out.reserve(byte_len);
+    let spare = out.spare_capacity_mut();
+    // SAFETY: `out.reserve(byte_len)` guarantees `spare.len() >= byte_len`.
+    let dst = unsafe { spare.get_unchecked_mut(..byte_len) };
     match (zs, ms) {
         (None, None) => {
-            for (&x, &y) in std::iter::zip(xs, ys) {
-                out.extend_from_slice([LeF64::new(x), LeF64::new(y)].as_bytes());
+            let (chunks, rem) = dst.as_chunks_mut::<16>();
+            debug_assert!(rem.is_empty());
+            for (slot, (&x, &y)) in std::iter::zip(chunks, std::iter::zip(xs, ys)) {
+                slot.write_copy_of_slice([x.to_le_bytes(), y.to_le_bytes()].as_flattened());
             }
         },
         (Some(zs), None) => {
-            for ((&x, &y), &z) in std::iter::zip(std::iter::zip(xs, ys), zs) {
-                out.extend_from_slice([LeF64::new(x), LeF64::new(y), LeF64::new(z)].as_bytes());
+            let (chunks, rem) = dst.as_chunks_mut::<24>();
+            debug_assert!(rem.is_empty());
+            for (slot, ((&x, &y), &z)) in
+                std::iter::zip(chunks, std::iter::zip(std::iter::zip(xs, ys), zs))
+            {
+                slot.write_copy_of_slice(
+                    [x.to_le_bytes(), y.to_le_bytes(), z.to_le_bytes()].as_flattened(),
+                );
             }
         },
         (None, Some(ms)) => {
-            for ((&x, &y), &m) in std::iter::zip(std::iter::zip(xs, ys), ms) {
-                out.extend_from_slice([LeF64::new(x), LeF64::new(y), LeF64::new(m)].as_bytes());
+            let (chunks, rem) = dst.as_chunks_mut::<24>();
+            debug_assert!(rem.is_empty());
+            for (slot, ((&x, &y), &m)) in
+                std::iter::zip(chunks, std::iter::zip(std::iter::zip(xs, ys), ms))
+            {
+                slot.write_copy_of_slice(
+                    [x.to_le_bytes(), y.to_le_bytes(), m.to_le_bytes()].as_flattened(),
+                );
             }
         },
         (Some(zs), Some(ms)) => {
-            for (((&x, &y), &z), &m) in
-                std::iter::zip(std::iter::zip(std::iter::zip(xs, ys), zs), ms)
-            {
-                out.extend_from_slice(
-                    [LeF64::new(x), LeF64::new(y), LeF64::new(z), LeF64::new(m)].as_bytes(),
+            let (chunks, rem) = dst.as_chunks_mut::<32>();
+            debug_assert!(rem.is_empty());
+            for (slot, (((&x, &y), &z), &m)) in std::iter::zip(
+                chunks,
+                std::iter::zip(std::iter::zip(std::iter::zip(xs, ys), zs), ms),
+            ) {
+                slot.write_copy_of_slice(
+                    [
+                        x.to_le_bytes(),
+                        y.to_le_bytes(),
+                        z.to_le_bytes(),
+                        m.to_le_bytes(),
+                    ]
+                    .as_flattened(),
                 );
             }
         },
     }
-    debug_assert_eq!(out.len(), expected_end);
+    // SAFETY: Every active column has length `count = byte_len / (dimension * 8)`,
+    // so the zipped chunk loop initialized all `byte_len` bytes of `dst`.
+    unsafe {
+        out.set_len(old_len.wrapping_add(byte_len));
+    }
 }
 
 /// One geometry's complete WKB classification. Size calculation and writing
@@ -308,7 +341,7 @@ impl WkbBody<'_> {
                 })?;
                 if let Some(owner) = owner {
                     memo.collections
-                        .get_or_insert_with(HashMap::new)
+                        .get_or_insert_with(FastHashMap::default)
                         .insert(owner, length);
                 }
                 Ok(length)
@@ -434,7 +467,7 @@ impl WkbWidth {
 
 #[derive(Default)]
 struct WkbLengthMemo {
-    collections: Option<HashMap<ShapeOwnerKey, WkbWidth>>,
+    collections: Option<FastHashMap<ShapeOwnerKey, WkbWidth>>,
 }
 
 const fn wkb_coords_len(count: usize, axes: CoordinateAxes) -> WkbWidth {

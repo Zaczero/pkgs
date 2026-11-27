@@ -373,11 +373,8 @@ pub(in crate::geometry::topology) fn node_injectivity_collisions_with_work(
         work.charge_into_error(1)?;
         Ok(left.1.cmp(&right.1).then(left.0.cmp(&right.0)))
     })?;
-    for pair in live.windows(2) {
+    for [(left_key, left_node), (right_key, right_node)] in live.array_windows::<2>() {
         work.charge_into_error(1)?;
-        let [(left_key, left_node), (right_key, right_node)] = pair else {
-            unreachable!("windows(2) yields adjacent emitted nodes");
-        };
         if left_node == right_node && left_key != right_key {
             return Err(GeometryErrorKind::ExactNodeCollision {
                 first: left_node.0,
@@ -391,11 +388,8 @@ pub(in crate::geometry::topology) fn node_injectivity_collisions_with_work(
         Ok(left.cmp(right))
     })?;
     let mut collisions = Vec::new();
-    for pair in live.windows(2) {
+    for [(left_key, left_node), (right_key, right_node)] in live.array_windows::<2>() {
         work.charge_into_error(1)?;
-        let [(left_key, left_node), (right_key, right_node)] = pair else {
-            unreachable!("windows(2) yields adjacent emitted nodes");
-        };
         if left_key == right_key && left_node != right_node {
             collisions.extend([*left_node, *right_node]);
         }
@@ -422,10 +416,7 @@ pub(in crate::geometry::topology) fn certify_node_injectivity(
     live: &mut Vec<(EmittedNodeKey, QNodeId)>,
 ) -> Result<()> {
     if !node_injectivity_collisions(live)?.is_empty() {
-        for pair in live.windows(2) {
-            let [(left_key, left_node), (right_key, right_node)] = pair else {
-                unreachable!("windows(2) yields adjacent emitted nodes");
-            };
+        for [(left_key, left_node), (right_key, right_node)] in live.array_windows::<2>() {
             if left_key == right_key && left_node != right_node {
                 return Err(GeometryErrorKind::ExactNodeCollision {
                     first: left_node.0,

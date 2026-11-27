@@ -832,8 +832,8 @@ pub(in crate::geometry::topology::q) fn validate_global_euler(
 ) -> Result<()> {
     let vertices = topology
         .outgoing_offsets
-        .windows(2)
-        .filter(|window| window.first() != window.get(1))
+        .array_windows::<2>()
+        .filter(|[start, end]| start != end)
         .count();
     let edges = topology
         .span_darts

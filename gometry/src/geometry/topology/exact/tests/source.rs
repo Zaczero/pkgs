@@ -280,10 +280,7 @@ fn inventory_retains_full_turn_ring_and_source_ownership() {
                 .unwrap()
                 .is_eq()
         );
-        for pair in ranges.windows(2) {
-            let [left, right] = pair else {
-                unreachable!("windows(2) yields adjacent source parameter ranges");
-            };
+        for [left, right] in ranges.array_windows::<2>() {
             assert!(left.end.try_cmp(&right.start).unwrap().is_eq());
         }
         assert!(

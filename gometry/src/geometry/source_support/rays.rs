@@ -98,13 +98,10 @@ pub(super) fn compare_query_rays<Q: PointQuery>(query: Q, left: XY, right: XY) -
 pub(super) fn ray_groups(query: XY, rays: &[Ray]) -> Vec<RayGroup> {
     let mut groups = Vec::new();
     let mut start = 0_usize;
-    while start < rays.len() {
-        let mut end = start.wrapping_add(1);
-        while end < rays.len()
-            && compare_rays(query, rays[start].end, rays[end].end) == Ordering::Equal
-        {
-            end = end.wrapping_add(1);
-        }
+    for group in
+        rays.chunk_by(|left, right| compare_rays(query, left.end, right.end) == Ordering::Equal)
+    {
+        let end = start.wrapping_add(group.len());
         groups.push(RayGroup { start, end });
         start = end;
     }

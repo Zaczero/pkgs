@@ -320,25 +320,11 @@ impl<'a> VoronoiEmbedding<'a> {
                     .and_then(|sides| sides.get_mut(side))
                     .ok_or_else(exact_cycle_error)? = dart.face.0;
             }
-            let mut part_start = 0;
-            while part_start < parts.len() {
-                let owner = parts
-                    .get(part_start)
+            for owner_parts in parts.chunk_by(|a, b| a.owner == b.owner) {
+                let owner = owner_parts
+                    .first()
                     .expect("owner group starts within the sorted part table")
                     .owner;
-                let mut part_end = part_start.wrapping_add(1);
-                while part_end < parts.len()
-                    && parts
-                        .get(part_end)
-                        .expect("owner group ends within the sorted part table")
-                        .owner
-                        == owner
-                {
-                    part_end = part_end.wrapping_add(1);
-                }
-                let owner_parts = parts
-                    .get(part_start..part_end)
-                    .expect("owner parts form a bounded slice");
                 let mut owner_edges = Vec::new();
                 for part in owner_parts {
                     for ring in std::iter::once(&part.shell).chain(&part.holes) {
@@ -404,7 +390,6 @@ impl<'a> VoronoiEmbedding<'a> {
                     sides,
                     chords,
                 });
-                part_start = part_end;
             }
         }
         let separator_chords = live_edges

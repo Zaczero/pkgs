@@ -1,4 +1,4 @@
-use super::{CoordSeq, CoordinateAxes, GeometryCollection, HashMap, HeapSize, Shape};
+use super::{CoordSeq, CoordinateAxes, FastHashMap, GeometryCollection, HeapSize, Shape};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ShapeOwnerKey {
@@ -38,7 +38,7 @@ pub(super) struct ShapeHeapStats {
 
 #[derive(Default)]
 pub(crate) struct ShapeHeapMemo {
-    collections: HashMap<ShapeOwnerKey, ShapeHeapStats>,
+    collections: FastHashMap<ShapeOwnerKey, ShapeHeapStats>,
 }
 
 impl ShapeHeapMemo {

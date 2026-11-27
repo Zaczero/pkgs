@@ -37,7 +37,7 @@ impl AuthalicSeries {
                 sum += scaled_power * ratio * binomial(2 * j + 1, j - k);
                 scaled_power *= e2 / 4.0;
             }
-            *coefficient = (1.0 - e2) * sum * if k % 2 == 0 { 1.0 } else { -1.0 };
+            *coefficient = (1.0 - e2) * sum * if k.is_multiple_of(2) { 1.0 } else { -1.0 };
         }
 
         Self {

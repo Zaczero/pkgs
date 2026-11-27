@@ -51,7 +51,7 @@ impl GeographicAreaDensity {
             let angle = order * reference_colatitude;
             let (sine, cosine) = angle.sin_cos();
             *harmonic = Harmonic {
-                coefficient: if index % 2 == 0 {
+                coefficient: if index.is_multiple_of(2) {
                     *coefficient
                 } else {
                     -*coefficient
@@ -122,17 +122,21 @@ impl GeographicAreaDensity {
         for degree in 0..=order {
             let mut value = 0.0;
             let mut absolute = 0.0;
-            let selected = if degree % 2 == 0 { &*even } else { &*odd };
+            let selected = if degree.is_multiple_of(2) {
+                &*even
+            } else {
+                &*odd
+            };
             for &term in selected {
                 value += term;
                 absolute = upper_add(absolute, term.abs());
             }
-            let seed_operations: usize = if degree % 2 == 0 { 3 } else { 4 };
+            let seed_operations: usize = if degree.is_multiple_of(2) { 3 } else { 4 };
             let operations = seed_operations
                 .wrapping_add((degree / 2).wrapping_mul(2))
                 .wrapping_add(self.count) as f64;
             let relative = (operations / (9_007_199_254_740_992.0 - 2.0 * operations)).next_up();
-            let underflow = if degree % 2 == 0 {
+            let underflow = if degree.is_multiple_of(2) {
                 even_underflow
             } else {
                 odd_underflow
@@ -151,7 +155,7 @@ impl GeographicAreaDensity {
             let denominator = left_denominator
                 .checked_mul(right_denominator)
                 .ok_or(crate::error::ResourceError::SizeOverflow)?;
-            let selected = if degree % 2 == 0 {
+            let selected = if degree.is_multiple_of(2) {
                 &mut *even
             } else {
                 &mut *odd
@@ -159,7 +163,7 @@ impl GeographicAreaDensity {
             for (value, frequency) in selected.iter_mut().zip(frequencies.iter()) {
                 *value = (-*value * *frequency) / denominator as f64;
             }
-            let underflow = if degree % 2 == 0 {
+            let underflow = if degree.is_multiple_of(2) {
                 &mut even_underflow
             } else {
                 &mut odd_underflow
@@ -216,12 +220,16 @@ impl GeographicAreaDensity {
 
         for degree in 0..=order {
             let mut sum = ExactDyadic::zero();
-            let selected = if degree % 2 == 0 { &*even } else { &*odd };
+            let selected = if degree.is_multiple_of(2) {
+                &*even
+            } else {
+                &*odd
+            };
             for coefficient in selected {
                 sum = sum.try_add(coefficient.clone())?;
             }
             output.push(sum);
-            let selected = if degree % 2 == 0 {
+            let selected = if degree.is_multiple_of(2) {
                 &mut *even
             } else {
                 &mut *odd

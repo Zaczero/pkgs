@@ -3,8 +3,7 @@ use super::NEAREST_WORK;
 use super::{
     BvhCode, BvhNode, Facet, FacetBvh, NearestCandidate, Point, PreparedLinework, Segment,
     aabb_distance, aabb_distance_lower, aabb_distance_squared, aabb_distance_squared_lower,
-    aabb_max_distance_squared, facet_for_leaf, point_aabb, point_segment_distance_squared,
-    point_segment_selection,
+    aabb_max_distance_squared, point_aabb, point_segment_distance_squared, point_segment_selection,
 };
 
 /// Expand the shared exact candidate rule in facet and streaming loops, avoiding
@@ -39,7 +38,97 @@ macro_rules! update_nearest_candidate {
 }
 pub(crate) use update_nearest_candidate;
 
+trait TraversalStack {
+    fn clear_stack(&mut self);
+    fn push_node(&mut self, value: u32);
+    fn pop_node(&mut self) -> Option<u32>;
+}
+
+impl TraversalStack for Vec<u32> {
+    #[inline]
+    fn clear_stack(&mut self) {
+        self.clear();
+    }
+
+    #[inline]
+    fn push_node(&mut self, value: u32) {
+        self.push(value);
+    }
+
+    #[inline]
+    fn pop_node(&mut self) -> Option<u32> {
+        self.pop()
+    }
+}
+
+/// Fixed-capacity BVH traversal stack with heap overflow for trees deeper than 64.
+struct BvhStack {
+    inline: [u32; 64],
+    len: usize,
+    overflow: Vec<u32>,
+}
+
+impl BvhStack {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inline: [0; 64],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&mut self, value: u32) {
+        self.overflow.push(value);
+    }
+}
+
+impl TraversalStack for BvhStack {
+    #[inline]
+    fn clear_stack(&mut self) {
+        self.len = 0;
+        self.overflow.clear();
+    }
+
+    #[inline]
+    fn push_node(&mut self, value: u32) {
+        if self.len < self.inline.len() {
+            // SAFETY: `self.len < self.inline.len()` is checked immediately above.
+            unsafe {
+                *self.inline.get_unchecked_mut(self.len) = value;
+            }
+            self.len = self.len.wrapping_add(1);
+        } else {
+            self.push_overflow(value);
+        }
+    }
+
+    #[inline]
+    fn pop_node(&mut self) -> Option<u32> {
+        if !self.overflow.is_empty() {
+            return self.overflow.pop();
+        }
+        if self.len == 0 {
+            return None;
+        }
+        self.len = self.len.wrapping_sub(1);
+        // SAFETY: `self.len` was `> 0` and `<= self.inline.len()`, so after
+        // decrementing `self.len < self.inline.len()`.
+        Some(unsafe { *self.inline.get_unchecked(self.len) })
+    }
+}
+
 impl FacetBvh {
+    #[inline]
+    fn assert_matching_linework(&self, linework: &PreparedLinework) {
+        assert!(
+            linework.facets.len() >= self.aabbs.len().div_ceil(2),
+            "FacetBvh must match its PreparedLinework"
+        );
+    }
+
     /// Minimum squared (or `hypot`) distance from a probe vertex set to the
     /// linework — one branch-and-bound descent per probe over a single
     /// shared traversal stack, carrying `best` across the whole sweep so
@@ -52,10 +141,9 @@ impl FacetBvh {
         probes: impl Iterator<Item = (f64, f64)>,
         mut best: f64,
     ) -> crate::error::Result<f64> {
-        let mut stack: Vec<u32> = Vec::new();
+        let mut stack = BvhStack::new();
         for (x, y) in probes {
-            best =
-                self.min_point_distance_with_stack::<SQUARED>(linework, x, y, &mut stack, best)?;
+            best = self.min_point_distance_impl::<SQUARED>(linework, x, y, &mut stack, best)?;
         }
         Ok(best)
     }
@@ -65,43 +153,52 @@ impl FacetBvh {
     /// [`min_points_distance`](Self::min_points_distance) and the packed
     /// point-array lanes (which need per-row results, not one fold). Returns
     /// `best` folded with this probe's minimum.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Stack ids start at root 0 and follow builder-encoded children below aabbs/codes.len(); leaf ids are below linework.facets.len()"
-    )]
-    fn min_point_distance_with_stack_by(
+    fn min_point_distance_with_stack_by<S: TraversalStack>(
         &self,
         linework: &PreparedLinework,
-        stack: &mut Vec<u32>,
+        stack: &mut S,
         mut best: f64,
         bound: impl Fn([f64; 4]) -> f64,
         mut refine: impl FnMut(Facet) -> crate::error::Result<f64>,
     ) -> crate::error::Result<f64> {
-        stack.clear();
-        stack.push(0);
-        while let Some(index) = stack.pop() {
-            if bound(self.aabbs[index as usize]) >= best {
+        self.assert_matching_linework(linework);
+        stack.clear_stack();
+        stack.push_node(0);
+        while let Some(index) = stack.pop_node() {
+            // SAFETY: `FacetBvh` is immutable with `aabbs.len() == codes.len() == 2*F - 1 >= 1`.
+            // Stack entries begin at root `0` and only push builder-encoded sibling
+            // pairs `(first_child, first_child + 1)` with `first_child + 1 < aabbs.len()`.
+            let aabb = unsafe { *self.aabbs.get_unchecked(index as usize) };
+            if bound(aabb) >= best {
                 continue;
             }
-            match BvhCode::new(self.codes[index as usize]).decode() {
+            // SAFETY: Same node-index proof as `self.aabbs` above.
+            let code = unsafe { *self.codes.get_unchecked(index as usize) };
+            match BvhCode::new(code).decode() {
                 BvhNode::Leaf(facet_index) => {
-                    let candidate = refine(linework.facets[facet_index])?;
+                    // SAFETY: Every builder-encoded leaf has `facet_index < F`, and
+                    // the entry check guarantees `F <= linework.facets.len()`.
+                    let facet = unsafe { *linework.facets.get_unchecked(facet_index) };
+                    let candidate = refine(facet)?;
                     best = best.min(candidate);
                 },
                 BvhNode::Internal(first_child) => {
-                    self.push_nearer_last(stack, first_child as u32, &bound);
+                    // SAFETY: Decoded `Internal` nodes own sibling pair `first_child..=first_child + 1 < aabbs.len()`.
+                    unsafe {
+                        self.push_nearer_last_stack(stack, first_child as u32, &bound);
+                    }
                 },
             }
         }
         Ok(best)
     }
 
-    pub(crate) fn min_point_distance_with_stack<const SQUARED: bool>(
+    fn min_point_distance_impl<const SQUARED: bool>(
         &self,
         linework: &PreparedLinework,
         x: f64,
         y: f64,
-        stack: &mut Vec<u32>,
+        stack: &mut impl TraversalStack,
         best: f64,
     ) -> crate::error::Result<f64> {
         let bound = |aabb: [f64; 4]| {
@@ -120,6 +217,17 @@ impl FacetBvh {
         })
     }
 
+    pub(crate) fn min_point_distance_with_stack<const SQUARED: bool>(
+        &self,
+        linework: &PreparedLinework,
+        x: f64,
+        y: f64,
+        stack: &mut Vec<u32>,
+        best: f64,
+    ) -> crate::error::Result<f64> {
+        self.min_point_distance_impl::<SQUARED>(linework, x, y, stack, best)
+    }
+
     /// Whether any probe vertex lies within `limit` (squared, inclusive) of
     /// the linework, over a single shared traversal stack. The AABB upper
     /// bound answers TRUE without exact tests when a whole subtree sits
@@ -133,9 +241,9 @@ impl FacetBvh {
         limit: f64,
         simd: bool,
     ) -> crate::error::Result<bool> {
-        let mut stack: Vec<u32> = Vec::new();
+        let mut stack = BvhStack::new();
         for (x, y) in probes {
-            if self.point_within_with_stack(linework, x, y, limit, simd, &mut stack)? {
+            if self.point_within_impl(linework, x, y, limit, simd, &mut stack)? {
                 return Ok(true);
             }
         }
@@ -146,14 +254,6 @@ impl FacetBvh {
     /// — the per-row engine behind
     /// [`any_points_within`](Self::any_points_within) and the packed
     /// point-array lanes.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Stack ids start at root 0 and follow builder-encoded children below self.aabbs/codes.len(); leaf ids are below linework.facets.len()"
-    )]
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "A decoded internal node owns an allocated adjacent child pair, so first_child + 1 is below self.aabbs.len()"
-    )]
     pub(crate) fn point_within_with_stack(
         &self,
         linework: &PreparedLinework,
@@ -163,11 +263,30 @@ impl FacetBvh {
         simd: bool,
         stack: &mut Vec<u32>,
     ) -> crate::error::Result<bool> {
+        self.point_within_impl(linework, x, y, limit, simd, stack)
+    }
+
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "A decoded internal node owns an allocated adjacent child pair, so first_child + 1 is below self.aabbs.len()"
+    )]
+    fn point_within_impl(
+        &self,
+        linework: &PreparedLinework,
+        x: f64,
+        y: f64,
+        limit: f64,
+        simd: bool,
+        stack: &mut impl TraversalStack,
+    ) -> crate::error::Result<bool> {
+        self.assert_matching_linework(linework);
         let probe = point_aabb(x, y);
-        stack.clear();
-        stack.push(0);
-        while let Some(index) = stack.pop() {
-            let aabb = self.aabbs[index as usize];
+        stack.clear_stack();
+        stack.push_node(0);
+        while let Some(index) = stack.pop_node() {
+            // SAFETY: Stack starts at root `0` and pushes only builder-encoded
+            // children `< self.aabbs.len() == self.codes.len()`.
+            let aabb = unsafe { *self.aabbs.get_unchecked(index as usize) };
             if aabb_distance_squared(aabb, probe) > limit {
                 continue;
             }
@@ -176,9 +295,13 @@ impl FacetBvh {
             if aabb_max_distance_squared(aabb, probe) <= limit {
                 return Ok(true);
             }
-            match BvhCode::new(self.codes[index as usize]).decode() {
+            // SAFETY: Same node-index proof as `self.aabbs` above.
+            let code = unsafe { *self.codes.get_unchecked(index as usize) };
+            match BvhCode::new(code).decode() {
                 BvhNode::Leaf(facet_index) => {
-                    let facet = linework.facets[facet_index];
+                    // SAFETY: Every leaf has `facet_index < F`, and entry check guarantees
+                    // `F <= linework.facets.len()`.
+                    let facet = unsafe { *linework.facets.get_unchecked(facet_index) };
                     let candidate = if simd {
                         linework.facet_point_distance_squared(facet, x, y)?
                     } else {
@@ -198,8 +321,8 @@ impl FacetBvh {
                 },
                 BvhNode::Internal(first_child) => {
                     let first_child = first_child as u32;
-                    stack.push(first_child);
-                    stack.push(first_child + 1);
+                    stack.push_node(first_child);
+                    stack.push_node(first_child + 1);
                 },
             }
         }
@@ -217,14 +340,14 @@ impl FacetBvh {
         keep: &impl Fn(Point, Segment) -> bool,
         best: &mut Option<NearestCandidate>,
     ) -> crate::error::Result<bool> {
-        let mut stack: Vec<u32> = Vec::new();
+        let mut stack = BvhStack::new();
         let mut changed = false;
         for probe in probes {
-            changed |= self.nearest_point_with_stack::<SQUARED, false>(
+            changed |= self.nearest_point_impl::<SQUARED, false>(
                 linework,
                 probe,
                 f64::INFINITY,
-                keep,
+                &|point, _, segment| keep(point, segment),
                 &mut stack,
                 best,
             )?;
@@ -260,6 +383,19 @@ impl FacetBvh {
         stack: &mut Vec<u32>,
         best: &mut Option<NearestCandidate>,
     ) -> crate::error::Result<bool> {
+        self.nearest_point_impl::<SQUARED, BOUNDED>(linework, probe, tolerance, keep, stack, best)
+    }
+
+    fn nearest_point_impl<const SQUARED: bool, const BOUNDED: bool>(
+        &self,
+        linework: &PreparedLinework,
+        probe: Point,
+        tolerance: f64,
+        keep: &impl Fn(Point, usize, Segment) -> bool,
+        stack: &mut impl TraversalStack,
+        best: &mut Option<NearestCandidate>,
+    ) -> crate::error::Result<bool> {
+        self.assert_matching_linework(linework);
         let mut changed_any = false;
         let upper_bound = if BOUNDED && SQUARED {
             if tolerance == 0.0 {
@@ -292,9 +428,9 @@ impl FacetBvh {
                 incumbent
             }
         };
-        stack.clear();
-        stack.push(0);
-        while let Some(index) = stack.pop() {
+        stack.clear_stack();
+        stack.push_node(0);
+        while let Some(index) = stack.pop_node() {
             #[cfg(test)]
             NEAREST_WORK.with(|work| work.set(work.get().saturating_add(1)));
             let limit = if SQUARED {
@@ -308,12 +444,19 @@ impl FacetBvh {
             } else {
                 distance_limit
             };
-            if bound(self.node_aabb(index)) > limit {
+            // SAFETY: Stack starts at root `0` and pushes only builder-encoded
+            // children `< self.aabbs.len() == self.codes.len()`.
+            let aabb = unsafe { *self.aabbs.get_unchecked(index as usize) };
+            if bound(aabb) > limit {
                 continue;
             }
-            match self.decode_node(index) {
+            // SAFETY: Same node-index proof as `self.aabbs` above.
+            let code = unsafe { *self.codes.get_unchecked(index as usize) };
+            match BvhCode::new(code).decode() {
                 BvhNode::Leaf(facet_index) => {
-                    let facet = facet_for_leaf(linework, facet_index);
+                    // SAFETY: Every leaf has `facet_index < F`, and entry check guarantees
+                    // `F <= linework.facets.len()`.
+                    let facet = unsafe { *linework.facets.get_unchecked(facet_index) };
                     let changed = refine_facet_nearest_with_ordinal::<BOUNDED>(
                         linework, facet, probe, tolerance, keep, best,
                     )?;
@@ -333,10 +476,13 @@ impl FacetBvh {
                 },
                 BvhNode::Internal(first_child) => {
                     if BOUNDED {
-                        stack.push(first_child as u32);
-                        stack.push((first_child as u32).wrapping_add(1));
+                        stack.push_node(first_child as u32);
+                        stack.push_node((first_child as u32).wrapping_add(1));
                     } else {
-                        self.push_nearer_last(stack, first_child as u32, &bound);
+                        // SAFETY: Decoded `Internal` nodes own sibling pair `first_child..=first_child + 1 < aabbs.len()`.
+                        unsafe {
+                            self.push_nearer_last_stack(stack, first_child as u32, &bound);
+                        }
                     }
                 },
             }
@@ -344,30 +490,49 @@ impl FacetBvh {
         Ok(changed_any)
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "first_child is builder-produced and first_child + 1 is below self.aabbs.len()"
-    )]
+    #[inline]
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "first_child names an allocated sibling pair, so right = left + 1 and stack child + 1 stay below self.aabbs.len()"
     )]
+    unsafe fn push_nearer_last_stack(
+        &self,
+        stack: &mut impl TraversalStack,
+        first_child: u32,
+        bound: &impl Fn([f64; 4]) -> f64,
+    ) {
+        let left = first_child as usize;
+        let right = left + 1;
+        debug_assert!(right < self.aabbs.len());
+        // SAFETY: Caller guarantees `first_child` is a decoded `BvhNode::Internal`
+        // sibling pair with `left + 1 < self.aabbs.len()`.
+        let (left_aabb, right_aabb) = unsafe {
+            (
+                *self.aabbs.get_unchecked(left),
+                *self.aabbs.get_unchecked(right),
+            )
+        };
+        let left_bound = bound(left_aabb);
+        let right_bound = bound(right_aabb);
+        if left_bound <= right_bound {
+            stack.push_node(first_child + 1);
+            stack.push_node(first_child);
+        } else {
+            stack.push_node(first_child);
+            stack.push_node(first_child + 1);
+        }
+    }
+
     pub(super) fn push_nearer_last(
         &self,
         stack: &mut Vec<u32>,
         first_child: u32,
         bound: &impl Fn([f64; 4]) -> f64,
     ) {
-        let left = first_child as usize;
-        let right = left + 1;
-        let left_bound = bound(self.aabbs[left]);
-        let right_bound = bound(self.aabbs[right]);
-        if left_bound <= right_bound {
-            stack.push(first_child + 1);
-            stack.push(first_child);
-        } else {
-            stack.push(first_child);
-            stack.push(first_child + 1);
+        assert!((first_child as usize).wrapping_add(1) < self.aabbs.len());
+        // SAFETY: Checked immediately above.
+        unsafe {
+            self.push_nearer_last_stack(stack, first_child, bound);
         }
     }
 }

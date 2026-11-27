@@ -6,11 +6,17 @@ impl CoordSeq {
     /// Zero-copy coordinate sub-sequence: the same shared columns, a narrowed
     /// XY window and advanced M start. Visible length is `CoordSeq::range`.
     pub fn view(&self, window: CoordWindow) -> Self {
+        assert!(
+            window.end() <= self.len(),
+            "coordinate view window must lie within the sequence"
+        );
         let offset = window.start() as u32;
         let start = self.range.start.wrapping_add(offset);
         let end = self.range.start.wrapping_add(window.end() as u32);
         let m_start = if self.axes.has_m() {
-            self.m_start.wrapping_add(offset)
+            self.m_start
+                .checked_add(offset)
+                .expect("admitted M view start fits in u32")
         } else {
             0
         };
@@ -89,10 +95,6 @@ impl CoordSeq {
         select_growable(xs_src, ys_src, zs_src, ms_src, rows, upper.unwrap_or(lower))
     }
 
-    #[expect(
-        clippy::or_fun_call,
-        reason = "the mask-run fallback is bounded arithmetic and remains eagerly evaluated"
-    )]
     pub(in crate::geometry) fn select_mask(&self, keep: &[bool], kept: usize) -> Self {
         debug_assert_eq!(keep.len(), self.len());
         let xs_src = self.xs();
@@ -113,21 +115,13 @@ impl CoordSeq {
                 output.extend_from_slice(source.get(range).expect("selected source run"));
             }
         };
-        let mut start = 0_usize;
-        while start < keep.len() {
-            if !keep.get(start).copied().expect("selection mask cursor") {
-                start = start.wrapping_add(1);
-                continue;
+        let mut offset = 0_usize;
+        for run in keep.chunk_by(|a, b| a == b) {
+            let end = offset.wrapping_add(run.len());
+            if run.first().copied() == Some(true) {
+                append(offset..end);
             }
-            let end = start.wrapping_add(
-                keep.get(start..)
-                    .expect("selection mask suffix")
-                    .iter()
-                    .position(|&selected| !selected)
-                    .unwrap_or(keep.len().wrapping_sub(start)),
-            );
-            append(start..end);
-            start = end.wrapping_add(1);
+            offset = end;
         }
         let xs = SharedSlice::from_vec(xs);
         let ys = SharedSlice::from_vec(ys);

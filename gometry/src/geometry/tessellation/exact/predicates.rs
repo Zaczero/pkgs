@@ -11,22 +11,33 @@ use super::{
     stored_orientation_sign, try_difference,
 };
 
+/// Branchless check that a nonzero component lies outside `[2^-HALF_EXP, 2^HALF_EXP]`
+/// (including subnormals, infinities, and NaNs).
+#[inline]
+const fn component_out_of_range<const HALF_EXP: u64>(value: f64) -> bool {
+    const { assert!(HALF_EXP < 1023) };
+    let min_bits: u64 = 1023_u64.wrapping_sub(HALF_EXP) << 52;
+    let span_bits: u64 = 2_u64.wrapping_mul(HALF_EXP) << 52;
+    let abs_bits = value.to_bits() & 0x7FFF_FFFF_FFFF_FFFF;
+    (abs_bits != 0) & (abs_bits.wrapping_sub(min_bits) > span_bits)
+}
+
 /// Shewchuk's stage-A orientation filter: the plain float determinant is the
 /// answer whenever its magnitude clears an a-priori bound on its rounding
 /// error, `(3 + 16ε)ε` times the sum of the term magnitudes, which covers
 /// the two differences and the two products. Costs a handful of flops and
 /// decides almost every call; the interval filter and the dyadic path behind
 /// it take what it declines, including anything non-finite.
+#[inline]
 pub(in crate::geometry) fn orient2d_float(a: XY, b: XY, c: XY) -> Option<ExactSign> {
     // Components in [2^-450, 2^450] lie on the 2^-502 lattice.
     // Degree-two products and cancellations cannot underflow; the upper
     // bound also leaves room for the determinant sum and its error bound.
-    const MIN_COMPONENT: f64 = f64::from_bits((1023 - 450) << 52);
-    const MAX_COMPONENT: f64 = f64::from_bits((1023 + 450) << 52);
     let (acx, acy, bcx, bcy) = (a.x - c.x, a.y - c.y, b.x - c.x, b.y - c.y);
-    if [acx, acy, bcx, bcy]
-        .iter()
-        .any(|value| *value != 0.0 && !(MIN_COMPONENT..=MAX_COMPONENT).contains(&value.abs()))
+    if component_out_of_range::<450>(acx)
+        | component_out_of_range::<450>(acy)
+        | component_out_of_range::<450>(bcx)
+        | component_out_of_range::<450>(bcy)
     {
         return None;
     }
@@ -35,6 +46,7 @@ pub(in crate::geometry) fn orient2d_float(a: XY, b: XY, c: XY) -> Option<ExactSi
 
 /// Stage-A determinant filter for rounded source-coordinate differences
 /// already admitted to the component domain of `orient2d_float`.
+#[inline]
 pub(in crate::geometry) fn orient2d_normal_components(
     acx: f64,
     acy: f64,
@@ -60,6 +72,7 @@ pub(in crate::geometry) fn orient2d_normal_components(
 
 /// Shewchuk's stage-A in-circle filter: the lifted 3x3 determinant with the
 /// `(10 + 96ε)ε` bound on its permanent.
+#[inline]
 pub(in crate::geometry) fn incircle_float(a: XY, b: XY, c: XY, d: XY) -> Option<ExactSign> {
     const ERRBOUND: f64 = (10.0 + 96.0 * f64::EPSILON) * f64::EPSILON;
     // The relative-error filter requires normal intermediate arithmetic.
@@ -67,14 +80,15 @@ pub(in crate::geometry) fn incircle_float(a: XY, b: XY, c: XY, d: XY) -> Option<
     // nonzero degree-four intermediate is at least 2^-1008. Products and
     // their sums stay below 2^804, and a nonzero permanent is at least
     // 2^-800, keeping its error bound normal too.
-    const MIN_COMPONENT: f64 = f64::from_bits((1023 - 200) << 52);
-    const MAX_COMPONENT: f64 = f64::from_bits((1023 + 200) << 52);
     let (adx, ady) = (a.x - d.x, a.y - d.y);
     let (bdx, bdy) = (b.x - d.x, b.y - d.y);
     let (cdx, cdy) = (c.x - d.x, c.y - d.y);
-    if [adx, ady, bdx, bdy, cdx, cdy]
-        .iter()
-        .any(|value| *value != 0.0 && !(MIN_COMPONENT..=MAX_COMPONENT).contains(&value.abs()))
+    if component_out_of_range::<200>(adx)
+        | component_out_of_range::<200>(ady)
+        | component_out_of_range::<200>(bdx)
+        | component_out_of_range::<200>(bdy)
+        | component_out_of_range::<200>(cdx)
+        | component_out_of_range::<200>(cdy)
     {
         return None;
     }
@@ -192,6 +206,7 @@ pub(in crate::geometry) fn incircle_lattice(a: XY, b: XY, c: XY, d: XY) -> Optio
     ))
 }
 
+#[inline]
 pub(in crate::geometry) fn orient2d(a: XY, b: XY, c: XY) -> ExactSign {
     if let Some(sign) = orient2d_float(a, b, c) {
         debug_assert_eq!(
@@ -201,6 +216,12 @@ pub(in crate::geometry) fn orient2d(a: XY, b: XY, c: XY) -> ExactSign {
         );
         return sign;
     }
+    orient2d_slow(a, b, c)
+}
+
+#[cold]
+#[inline(never)]
+fn orient2d_slow(a: XY, b: XY, c: XY) -> ExactSign {
     if let Some(sign) = orient2d_lattice(a, b, c) {
         debug_assert_eq!(
             sign,

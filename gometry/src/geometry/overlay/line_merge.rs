@@ -26,14 +26,15 @@ pub(super) fn directed_geographic_line_merge(
     let mut output = Vec::with_capacity(chains.len());
     let mut budget = ExpansionBudget::for_input("line_merge", "retained chart edges");
     for (chain, origins) in chains.into_iter().zip(origins) {
-        let aliases_join = origins.windows(2).enumerate().any(|(edge, pair)| {
-            let &[_, (_, vertex)] = pair else {
-                unreachable!("adjacent origin window has two occurrences");
-            };
-            vertex == 0
-                && PointKey::new(chain.point_at(edge))
-                    != PointKey::new(chain.point_at(edge.wrapping_add(1)))
-        });
+        let aliases_join =
+            origins
+                .array_windows::<2>()
+                .enumerate()
+                .any(|(edge, &[_, (_, vertex)])| {
+                    vertex == 0
+                        && PointKey::new(chain.point_at(edge))
+                            != PointKey::new(chain.point_at(edge.wrapping_add(1)))
+                });
         if !aliases_join {
             output.push(LineSeq::from_proven(chain));
             continue;

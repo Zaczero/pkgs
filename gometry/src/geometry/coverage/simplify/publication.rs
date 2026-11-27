@@ -50,10 +50,13 @@ pub(super) fn simplify_unshared_geographic_rows<S: std::borrow::Borrow<Shape>>(
 
 fn edge_intents_from_kept_vertices(kept_vertices: &[usize]) -> Vec<CoverageEdgeIntent> {
     kept_vertices
-        .windows(2)
-        .map(|pair| match pair {
-            [left, right] if left.checked_add(1) == Some(*right) => CoverageEdgeIntent::Source,
-            _ => CoverageEdgeIntent::Constructed,
+        .array_windows::<2>()
+        .map(|&[left, right]| {
+            if left.checked_add(1) == Some(right) {
+                CoverageEdgeIntent::Source
+            } else {
+                CoverageEdgeIntent::Constructed
+            }
         })
         .collect()
 }
