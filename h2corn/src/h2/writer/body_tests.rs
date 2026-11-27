@@ -35,7 +35,7 @@ async fn flush_pending_data(
     let buffered = std::mem::replace(writer, BufWriter::new(RecordingWriter::default()));
     let mut state = WriterState::new_test(RecordingWriter::default());
     state.writer = buffered;
-    state.streams = std::mem::replace(streams, StreamWriteStates::new());
+    state.streams = std::mem::take(streams);
     let mut ids: Vec<_> = state.streams.keys().copied().collect();
     ids.sort_unstable();
     for id in ids {

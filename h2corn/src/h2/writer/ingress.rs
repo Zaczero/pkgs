@@ -7,8 +7,8 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::error::{ErrorExt as _, H2CornError, H2Error};
 use crate::h2::frame::StreamId;
+use crate::h2::stream_map::InlineStreamMap;
 use crate::h2::writer::{WRITER_CHANNEL_CAPACITY, WriterCommandBatch};
-use crate::h2::{StreamMap, new_stream_map};
 use crate::inline_fifo::InlineFifo;
 use crate::runtime::ApplicationFailure;
 
@@ -75,7 +75,7 @@ impl ApplicationFailure for StreamGate {
             let mut released = 0_usize;
             let mut discarded = None;
             if let WriterIngressQueue::Open(queue) = &mut *queue
-                && let Some(stream) = queue.streams.get_mut(&self.stream_id)
+                && let Some(stream) = queue.streams.get_mut(self.stream_id)
             {
                 let taken = std::mem::take(&mut stream.commands);
                 released = WriterIngress::queued_permits(&taken);
@@ -134,17 +134,11 @@ impl DrainedIngressWrites {
     }
 
     pub(super) fn remove_stream(&mut self, stream_id: StreamId) {
-        let mut released = 0_usize;
-        self.entries.retain(|(id, commands)| {
-            if *id == stream_id {
-                released = released
-                    .checked_add(WriterIngress::queued_permits(commands))
-                    .expect("released ingress permits fit usize");
-                false
-            } else {
-                true
-            }
-        });
+        let released: usize = self
+            .entries
+            .extract_if(.., |(id, _)| *id == stream_id)
+            .map(|(_, commands)| WriterIngress::queued_permits(&commands))
+            .sum();
         self.ingress.release_permits(released);
     }
 }
@@ -163,10 +157,14 @@ struct PendingAppWrites {
 
 struct OpenWriterIngressQueue {
     ready_streams: VecDeque<StreamId>,
-    streams: StreamMap<PendingAppWrites>,
+    streams: InlineStreamMap<PendingAppWrites>,
     aborts: VecDeque<StreamId>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Open lives inline inside the single connection-scoped Arc<WriterIngress>; boxing it would add an extra heap allocation per connection"
+)]
 enum WriterIngressQueue {
     Open(OpenWriterIngressQueue),
     Closed,
@@ -187,7 +185,7 @@ impl OpenWriterIngressQueue {
     ) -> Result<(), H2CornError> {
         let Some(stream) = self
             .streams
-            .get_mut(&stream_id)
+            .get_mut(stream_id)
             .filter(|stream| stream.gate.is_open())
         else {
             return H2Error::StreamChannelClosed.err();
@@ -205,7 +203,7 @@ impl OpenWriterIngressQueue {
         drained.reserve(self.ready_streams.len());
 
         while let Some(stream_id) = self.ready_streams.pop_front() {
-            let Some(stream) = self.streams.get_mut(&stream_id) else {
+            let Some(stream) = self.streams.get_mut(stream_id) else {
                 continue;
             };
             if stream.commands.is_empty() {
@@ -227,7 +225,7 @@ impl OpenWriterIngressQueue {
 
             let Some(stream) = self
                 .streams
-                .get_mut(&stream_id)
+                .get_mut(stream_id)
                 .filter(|stream| stream.gate.is_open())
             else {
                 released = released
@@ -253,7 +251,7 @@ impl OpenWriterIngressQueue {
     }
 
     fn drop_stream(&mut self, stream_id: StreamId) -> usize {
-        if let Some(stream) = self.streams.remove(&stream_id) {
+        if let Some(stream) = self.streams.remove(stream_id) {
             stream.gate.close();
             return WriterIngress::queued_permits(&stream.commands);
         }
@@ -273,10 +271,6 @@ impl WriterIngressQueue {
     fn close(&mut self) -> usize {
         let mut released = 0_usize;
         if let Self::Open(queue) = self {
-            #[expect(
-                clippy::iter_over_hash_type,
-                reason = "every live response gate closes independently"
-            )]
             for stream in queue.streams.values() {
                 released = released
                     .checked_add(WriterIngress::queued_permits(&stream.commands))
@@ -294,7 +288,7 @@ impl WriterIngress {
         Arc::new(Self {
             queue: Mutex::new(WriterIngressQueue::Open(OpenWriterIngressQueue {
                 ready_streams: VecDeque::new(),
-                streams: new_stream_map(),
+                streams: InlineStreamMap::new(),
                 aborts: VecDeque::new(),
             })),
             notify: Notify::new(),
@@ -329,8 +323,7 @@ impl WriterIngress {
         if let WriterIngressQueue::Open(queue) = &mut *guard {
             queue
                 .streams
-                .entry(stream_id)
-                .or_insert_with(|| PendingAppWrites {
+                .get_or_insert_with(stream_id, || PendingAppWrites {
                     commands: QueuedStreamCommands::new(),
                     gate: Arc::new(StreamGate {
                         stream_id,
@@ -347,7 +340,7 @@ impl WriterIngress {
         match &*self.queue.lock() {
             WriterIngressQueue::Open(queue) => queue
                 .streams
-                .get(&stream_id)
+                .get(stream_id)
                 .map(|stream| Arc::clone(&stream.gate)),
             WriterIngressQueue::Closed => None,
         }
@@ -360,14 +353,14 @@ impl WriterIngress {
         };
         if !queue
             .streams
-            .get(&stream_id)
+            .get(stream_id)
             .is_some_and(|stream| stream.gate.complete())
         {
             return false;
         }
         let released = queue
             .streams
-            .remove(&stream_id)
+            .remove(stream_id)
             .map_or(0, |stream| Self::queued_permits(&stream.commands));
         drop(guard);
         self.release_permits(released);

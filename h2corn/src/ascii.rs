@@ -16,6 +16,7 @@ pub(crate) enum HeaderNameClass {
     Uppercase,
 }
 
+#[inline]
 pub(crate) const fn classify_header_name_byte(byte: u8) -> HeaderNameClass {
     *HEADER_NAME_CLASS
         .get(byte as usize)
@@ -122,6 +123,7 @@ pub(crate) const BASE64URL_VALUE: [u8; 256] = base64_value_table(b'-', b'_');
 ///
 /// Unlike `[u8]::trim_ascii_start`, this leaves illegal control characters
 /// intact so downstream field-value validation still rejects them.
+#[inline]
 pub(crate) const fn trim_ows_start(mut value: &[u8]) -> &[u8] {
     while let [b' ' | b'\t', rest @ ..] = value {
         value = rest;
@@ -130,6 +132,7 @@ pub(crate) const fn trim_ows_start(mut value: &[u8]) -> &[u8] {
 }
 
 /// Trim leading and trailing RFC 9112 OWS (`SP` / `HTAB`) bytes.
+#[inline]
 pub(crate) const fn trim_ows(value: &[u8]) -> &[u8] {
     let mut remaining = trim_ows_start(value);
     while let [rest @ .., b' ' | b'\t'] = remaining {
@@ -141,6 +144,7 @@ pub(crate) const fn trim_ows(value: &[u8]) -> &[u8] {
 /// `memchr` reads its setup cost back over a long haystack and not over a short
 /// one, where a plain scan is already at the byte. Header field lists and
 /// request paths are usually short, so both callers pick per input.
+#[inline]
 pub(crate) fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
     const SCAN_LIMIT: usize = 16;
 

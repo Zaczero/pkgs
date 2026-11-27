@@ -9,6 +9,7 @@ fn lanes_are_valid<const N: usize>(value: Simd<u8, N>) -> bool {
     (value.simd_eq(tab) | (value.simd_ge(min) & value.simd_ne(del))).all()
 }
 
+#[inline]
 pub(crate) fn header_value_is_valid(value: &[u8]) -> bool {
     let (wide, rest) = value.as_chunks::<32>();
     for chunk in wide {

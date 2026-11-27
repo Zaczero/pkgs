@@ -257,7 +257,10 @@ fn encode_string(value: &[u8], dst: &mut BytesMut) {
     let huffman_len = huffman::encoded_len(value);
     if huffman_len < value.len() {
         encode_int(huffman_len, 7, 0x80, dst);
-        huffman::encode_with_len(value, huffman_len, dst);
+        // SAFETY: `huffman_len` was computed by `huffman::encoded_len(value)` for this exact slice.
+        unsafe {
+            huffman::encode_with_len(value, huffman_len, dst);
+        }
         return;
     }
 

@@ -25,12 +25,14 @@ impl DynamicBuffer {
         }
     }
 
+    #[inline]
     pub(super) fn live(&self) -> impl DoubleEndedIterator<Item = &HpackField> + ExactSizeIterator {
         self.entries.iter()
     }
 
     /// Returns the entry at `offset` slots back from the most recent insertion,
     /// where `offset == 0` is the newest live entry.
+    #[inline]
     pub(super) fn entry_from_end(&self, offset: usize) -> Option<&HpackField> {
         self.live().rev().nth(offset)
     }

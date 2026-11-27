@@ -62,6 +62,7 @@ pub(crate) struct FramePayloadLen(U32NotAllOnes);
 
 impl FramePayloadLen {
     /// Build from a runtime length, rejecting anything the wire cannot carry.
+    #[inline]
     pub(crate) const fn new(len: usize) -> Option<Self> {
         if len > MAX_FRAME_SIZE_UPPER_BOUND {
             return None;
@@ -72,6 +73,7 @@ impl FramePayloadLen {
     }
 
     /// Build from a constant. An over-long constant fails the build.
+    #[inline]
     pub(crate) const fn constant(len: usize) -> Self {
         assert!(
             len <= MAX_FRAME_SIZE_UPPER_BOUND,
@@ -82,6 +84,7 @@ impl FramePayloadLen {
 
     /// Narrow to `other` when that is smaller. A valid length can only stay
     /// valid, so clamping chains need no further checks.
+    #[inline]
     pub(crate) const fn min_usize(self, other: usize) -> Self {
         if other < self.as_usize() {
             Self(U32NotAllOnes::new(other as u32).expect("narrowed frame length is below u32::MAX"))
@@ -90,10 +93,12 @@ impl FramePayloadLen {
         }
     }
 
+    #[inline]
     pub(crate) const fn get(self) -> u32 {
         self.0.as_inner()
     }
 
+    #[inline]
     pub(crate) const fn as_usize(self) -> usize {
         self.0.as_inner() as usize
     }
@@ -109,6 +114,7 @@ impl FramePayloadLen {
 pub(crate) struct StreamId(NonZeroU32);
 
 impl StreamId {
+    #[inline]
     pub(crate) const fn new(value: u32) -> Option<Self> {
         match NonZeroU32::new(value) {
             Some(value) if value.get() <= STREAM_ID_MASK => Some(Self(value)),
@@ -116,10 +122,12 @@ impl StreamId {
         }
     }
 
+    #[inline]
     pub(crate) const fn get(self) -> u32 {
         self.0.get()
     }
 
+    #[inline]
     pub(crate) const fn is_client_initiated(self) -> bool {
         self.get() & 1 != 0
     }
@@ -316,6 +324,7 @@ pub(crate) struct WireFrameHeader {
 }
 
 impl WireFrameHeader {
+    #[inline]
     pub(crate) const fn encode(header: FrameHeader, payload_len: FramePayloadLen) -> Self {
         let [_, b0, b1, b2] = payload_len.get().to_be_bytes();
         Self {
@@ -777,6 +786,7 @@ const fn decode_u24(bytes: [u8; 3]) -> usize {
     ((b0 as usize) << 16) | ((b1 as usize) << 8) | (b2 as usize)
 }
 
+#[inline]
 pub(crate) const fn encode_frame_header(
     header: FrameHeader,
     payload_len: FramePayloadLen,

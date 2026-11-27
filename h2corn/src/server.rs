@@ -29,12 +29,15 @@ use std::future::{pending, poll_fn};
 use std::io::{self, IoSlice};
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::num::NonZeroU16;
-#[cfg(unix)]
-use std::os::fd::{FromRawFd as _, OwnedFd};
-#[cfg(unix)]
-use std::os::unix::net::UnixListener as StdUnixListener;
-#[cfg(windows)]
-use std::os::windows::io::{FromRawSocket, OwnedSocket, RawSocket};
+std::cfg_select! {
+    unix => {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        use std::os::unix::net::UnixListener as StdUnixListener;
+    },
+    windows => {
+        use std::os::windows::io::{FromRawSocket, OwnedSocket, RawSocket};
+    },
+}
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -76,16 +79,23 @@ use crate::sendfile::WriteTarget;
 use crate::tls::{ConnectionSecurity, TlsSessionInfo};
 use crate::{h1, h2, log, tls};
 
-#[cfg(unix)]
-pub(crate) type ListenerFd = OwnedFd;
-#[cfg(windows)]
-pub(crate) type ListenerFd = OwnedSocket;
-#[cfg(unix)]
-pub(crate) type QuiesceFd = OwnedFd;
-#[cfg(not(unix))]
-pub(crate) struct QuiesceFd;
-#[cfg(not(unix))]
-type QuiesceReceiver = QuiesceFd;
+std::cfg_select! {
+    unix => {
+        pub(crate) type ListenerFd = OwnedFd;
+    },
+    windows => {
+        pub(crate) type ListenerFd = OwnedSocket;
+    },
+}
+std::cfg_select! {
+    unix => {
+        pub(crate) type QuiesceFd = OwnedFd;
+    },
+    _ => {
+        pub(crate) struct QuiesceFd;
+        type QuiesceReceiver = QuiesceFd;
+    },
+}
 type TlsWriteHalf = WriteHalf<TlsStream<PrefixedIo>>;
 type TlsReadHalf = ReadHalf<TlsStream<PrefixedIo>>;
 type NegotiatedTlsConnection = (
@@ -235,55 +245,133 @@ where
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn own_serve_fds(
     fds: Vec<i64>,
     quiesce_fd: Option<i64>,
 ) -> Result<(Box<[ListenerFd]>, Option<QuiesceFd>), OwnFdsError> {
-    let mut unique = HashSet::with_capacity(
-        fds.len()
-            .checked_add(usize::from(quiesce_fd.is_some()))
-            .expect("descriptor slice and optional quiesce slot fit usize"),
-    );
-    let mut validated = Vec::with_capacity(fds.len());
-    for fd in fds {
-        let fd = i32::try_from(fd)
-            .map_err(|_| OwnFdsError::Structural("file descriptor is outside the i32 range"))?;
-        if fd < 0 {
-            return Err(OwnFdsError::Structural(
-                "file descriptors must be nonnegative",
-            ));
-        }
-        if !unique.insert(fd) {
-            return Err(OwnFdsError::Structural(
-                "file descriptors must be globally unique",
-            ));
-        }
-        validated.push(fd);
-    }
-    let quiesce_fd = quiesce_fd
-        .map(|fd| {
-            let fd = i32::try_from(fd)
-                .map_err(|_| OwnFdsError::Structural("quiesce FD is outside the i32 range"))?;
-            if fd < 0 {
-                return Err(OwnFdsError::Structural("quiesce FD must be nonnegative"));
+    std::cfg_select! {
+        unix => {
+            let mut unique = HashSet::with_capacity(
+                fds.len()
+                    .checked_add(usize::from(quiesce_fd.is_some()))
+                    .expect("descriptor slice and optional quiesce slot fit usize"),
+            );
+            let mut validated = Vec::with_capacity(fds.len());
+            for fd in fds {
+                let fd = i32::try_from(fd).map_err(|_| {
+                    OwnFdsError::Structural("file descriptor is outside the i32 range")
+                })?;
+                if fd < 0 {
+                    return Err(OwnFdsError::Structural(
+                        "file descriptors must be nonnegative",
+                    ));
+                }
+                if !unique.insert(fd) {
+                    return Err(OwnFdsError::Structural(
+                        "file descriptors must be globally unique",
+                    ));
+                }
+                validated.push(fd);
             }
-            if !unique.insert(fd) {
+            let quiesce_fd = quiesce_fd
+                .map(|fd| {
+                    let fd = i32::try_from(fd).map_err(|_| {
+                        OwnFdsError::Structural("quiesce FD is outside the i32 range")
+                    })?;
+                    if fd < 0 {
+                        return Err(OwnFdsError::Structural("quiesce FD must be nonnegative"));
+                    }
+                    if !unique.insert(fd) {
+                        return Err(OwnFdsError::Structural(
+                            "file descriptors must be globally unique",
+                        ));
+                    }
+                    Ok(fd)
+                })
+                .transpose()?;
+            let duplicate = |fd: i32| dup_raw_fd_cloexec(fd).map_err(OwnFdsError::Io);
+            let fds = validated
+                .into_iter()
+                .map(duplicate)
+                .collect::<Result<Vec<_>, _>>()?
+                .into_boxed_slice();
+            let quiesce_fd = quiesce_fd.map(duplicate).transpose()?;
+            Ok((fds, quiesce_fd))
+        },
+        windows => {
+            if quiesce_fd.is_some() {
                 return Err(OwnFdsError::Structural(
-                    "file descriptors must be globally unique",
+                    "quiesce pipes are only supported on Unix",
                 ));
             }
-            Ok(fd)
-        })
-        .transpose()?;
-    let duplicate = |fd: i32| dup_raw_fd_cloexec(fd).map_err(OwnFdsError::Io);
-    let fds = validated
-        .into_iter()
-        .map(duplicate)
-        .collect::<Result<Vec<_>, _>>()?
-        .into_boxed_slice();
-    let quiesce_fd = quiesce_fd.map(duplicate).transpose()?;
-    Ok((fds, quiesce_fd))
+            let mut unique = HashSet::with_capacity(fds.len());
+            let mut validated = Vec::with_capacity(fds.len());
+            for fd in fds {
+                let fd = usize::try_from(fd).map_err(|_| {
+                    OwnFdsError::Structural(
+                        "socket handles must be nonnegative and fit the platform handle range",
+                    )
+                })?;
+                let fd = RawSocket::try_from(fd).map_err(|_| {
+                    OwnFdsError::Structural("socket handle is outside the platform handle range")
+                })?;
+                if !unique.insert(fd) {
+                    return Err(OwnFdsError::Structural(
+                        "socket handles must be globally unique",
+                    ));
+                }
+                validated.push(fd);
+            }
+            let fds = validated
+                .into_iter()
+                .map(|fd| {
+                    let mut info = std::mem::MaybeUninit::zeroed();
+                    // SAFETY: `fd` is a validated socket handle and `info` is valid
+                    // writable storage for WSAPROTOCOL_INFOW.
+                    let result = unsafe {
+                        windows_sys::Win32::Networking::WinSock::WSADuplicateSocketW(
+                            fd as _,
+                            windows_sys::Win32::System::Threading::GetCurrentProcessId(),
+                            info.as_mut_ptr(),
+                        )
+                    };
+                    if result != 0 {
+                        // SAFETY: WSAGetLastError has no preconditions and returns the
+                        // current thread's socket error after a failed WinSock call.
+                        return Err(OwnFdsError::Io(io::Error::from_raw_os_error(unsafe {
+                            windows_sys::Win32::Networking::WinSock::WSAGetLastError()
+                        })));
+                    }
+                    // SAFETY: a successful WSADuplicateSocketW initialized `info`.
+                    let info = unsafe { info.assume_init() };
+                    // SAFETY: `info` came from WSADuplicateSocketW for this process and
+                    // the requested flags create a new overlapped, non-inheritable socket.
+                    let duplicated = unsafe {
+                        windows_sys::Win32::Networking::WinSock::WSASocketW(
+                            windows_sys::Win32::Networking::WinSock::FROM_PROTOCOL_INFO,
+                            windows_sys::Win32::Networking::WinSock::FROM_PROTOCOL_INFO,
+                            windows_sys::Win32::Networking::WinSock::FROM_PROTOCOL_INFO,
+                            &info,
+                            0,
+                            windows_sys::Win32::Networking::WinSock::WSA_FLAG_OVERLAPPED
+                                | windows_sys::Win32::Networking::WinSock::WSA_FLAG_NO_HANDLE_INHERIT,
+                        )
+                    };
+                    if duplicated == windows_sys::Win32::Networking::WinSock::INVALID_SOCKET {
+                        // SAFETY: WSAGetLastError has no preconditions and returns the
+                        // current thread's socket error after a failed WinSock call.
+                        return Err(OwnFdsError::Io(io::Error::from_raw_os_error(unsafe {
+                            windows_sys::Win32::Networking::WinSock::WSAGetLastError()
+                        })));
+                    }
+                    // SAFETY: WSASocketW returned a fresh socket owned by this call.
+                    Ok(unsafe { OwnedSocket::from_raw_socket(duplicated as _) })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_boxed_slice();
+            Ok((fds, None))
+        },
+    }
 }
 
 /// Duplicate an arbitrary integer file descriptor with `FD_CLOEXEC` atomically.
@@ -305,84 +393,6 @@ pub(crate) fn dup_raw_fd_cloexec(raw: i32) -> io::Result<OwnedFd> {
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn own_serve_fds(
-    fds: Vec<i64>,
-    quiesce_fd: Option<i64>,
-) -> Result<(Box<[ListenerFd]>, Option<QuiesceFd>), OwnFdsError> {
-    if quiesce_fd.is_some() {
-        return Err(OwnFdsError::Structural(
-            "quiesce pipes are only supported on Unix",
-        ));
-    }
-    let mut unique = HashSet::with_capacity(fds.len());
-    let mut validated = Vec::with_capacity(fds.len());
-    for fd in fds {
-        let fd = usize::try_from(fd).map_err(|_| {
-            OwnFdsError::Structural(
-                "socket handles must be nonnegative and fit the platform handle range",
-            )
-        })?;
-        let fd = RawSocket::try_from(fd).map_err(|_| {
-            OwnFdsError::Structural("socket handle is outside the platform handle range")
-        })?;
-        if !unique.insert(fd) {
-            return Err(OwnFdsError::Structural(
-                "socket handles must be globally unique",
-            ));
-        }
-        validated.push(fd);
-    }
-    let fds = validated
-        .into_iter()
-        .map(|fd| {
-            let mut info = std::mem::MaybeUninit::zeroed();
-            // SAFETY: `fd` is a validated socket handle and `info` is valid
-            // writable storage for WSAPROTOCOL_INFOW.
-            let result = unsafe {
-                windows_sys::Win32::Networking::WinSock::WSADuplicateSocketW(
-                    fd as _,
-                    windows_sys::Win32::System::Threading::GetCurrentProcessId(),
-                    info.as_mut_ptr(),
-                )
-            };
-            if result != 0 {
-                // SAFETY: WSAGetLastError has no preconditions and returns the
-                // current thread's socket error after a failed WinSock call.
-                return Err(OwnFdsError::Io(io::Error::from_raw_os_error(unsafe {
-                    windows_sys::Win32::Networking::WinSock::WSAGetLastError()
-                })));
-            }
-            // SAFETY: a successful WSADuplicateSocketW initialized `info`.
-            let info = unsafe { info.assume_init() };
-            // SAFETY: `info` came from WSADuplicateSocketW for this process and
-            // the requested flags create a new overlapped, non-inheritable socket.
-            let duplicated = unsafe {
-                windows_sys::Win32::Networking::WinSock::WSASocketW(
-                    windows_sys::Win32::Networking::WinSock::FROM_PROTOCOL_INFO,
-                    windows_sys::Win32::Networking::WinSock::FROM_PROTOCOL_INFO,
-                    windows_sys::Win32::Networking::WinSock::FROM_PROTOCOL_INFO,
-                    &info,
-                    0,
-                    windows_sys::Win32::Networking::WinSock::WSA_FLAG_OVERLAPPED
-                        | windows_sys::Win32::Networking::WinSock::WSA_FLAG_NO_HANDLE_INHERIT,
-                )
-            };
-            if duplicated == windows_sys::Win32::Networking::WinSock::INVALID_SOCKET {
-                // SAFETY: WSAGetLastError has no preconditions and returns the
-                // current thread's socket error after a failed WinSock call.
-                return Err(OwnFdsError::Io(io::Error::from_raw_os_error(unsafe {
-                    windows_sys::Win32::Networking::WinSock::WSAGetLastError()
-                })));
-            }
-            // SAFETY: WSASocketW returned a fresh socket owned by this call.
-            Ok(unsafe { OwnedSocket::from_raw_socket(duplicated as _) })
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_boxed_slice();
-    Ok((fds, None))
-}
-
 pub(crate) async fn serve_from_fds(
     app: AppRuntimeHandle,
     fds: Box<[ListenerFd]>,
@@ -392,10 +402,10 @@ pub(crate) async fn serve_from_fds(
     quiesce_fd: Option<QuiesceFd>,
 ) -> Result<(), H2CornError> {
     let listeners = adopt_listeners(&config.binds, fds, config.tls.is_some())?;
-    #[cfg(unix)]
-    let quiesce = quiesce_fd.map(QuiesceReceiver::from_owned_fd).transpose()?;
-    #[cfg(not(unix))]
-    let quiesce = quiesce_fd;
+    let quiesce = std::cfg_select! {
+        unix => quiesce_fd.map(QuiesceReceiver::from_owned_fd).transpose()?,
+        _ => quiesce_fd,
+    };
     if config.access_log {
         // Started here, not lazily on the first request: this runs in the
         // worker process, after any supervisor fork, so the buffer and the
@@ -719,23 +729,25 @@ async fn serve_listeners(
     Ok(())
 }
 
-#[cfg(unix)]
 async fn quiesce_future(quiesce: Option<QuiesceReceiver>) -> ShutdownKind {
-    let Some(mut quiesce) = quiesce else {
-        return pending().await;
-    };
-    let mut message = [0_u8; 1];
-    match quiesce.read_exact(&mut message).await {
-        Ok(_) if message[0] == b'R' => ShutdownKind::Restart,
-        // EOF, malformed input, and I/O failure all fail closed: stop
-        // accepting and drain with ordinary shutdown semantics.
-        _ => ShutdownKind::Stop,
+    std::cfg_select! {
+        unix => {
+            let Some(mut quiesce) = quiesce else {
+                return pending().await;
+            };
+            let mut message = [0_u8; 1];
+            match quiesce.read_exact(&mut message).await {
+                Ok(_) if message[0] == b'R' => ShutdownKind::Restart,
+                // EOF, malformed input, and I/O failure all fail closed: stop
+                // accepting and drain with ordinary shutdown semantics.
+                _ => ShutdownKind::Stop,
+            }
+        },
+        _ => {
+            let _ = quiesce;
+            pending().await
+        },
     }
-}
-
-#[cfg(not(unix))]
-async fn quiesce_future(_quiesce: Option<QuiesceFd>) -> ShutdownKind {
-    pending().await
 }
 
 fn adopt_listeners(
@@ -776,21 +788,21 @@ fn adopt_listeners(
     })
 }
 
-#[cfg(unix)]
 fn listener_is_unix(fd: &ListenerFd) -> io::Result<bool> {
-    match getsockname(fd)?.address_family() {
-        AddressFamily::UNIX => Ok(true),
-        AddressFamily::INET | AddressFamily::INET6 => Ok(false),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "listener has an unsupported address family",
-        )),
+    std::cfg_select! {
+        unix => match getsockname(fd)?.address_family() {
+            AddressFamily::UNIX => Ok(true),
+            AddressFamily::INET | AddressFamily::INET6 => Ok(false),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "listener has an unsupported address family",
+            )),
+        },
+        _ => {
+            let _ = fd;
+            Ok(false)
+        },
     }
-}
-
-#[cfg(not(unix))]
-const fn listener_is_unix(_fd: &ListenerFd) -> io::Result<bool> {
-    Ok(false)
 }
 
 fn adopt_all<T>(

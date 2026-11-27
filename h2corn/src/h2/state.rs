@@ -1,7 +1,6 @@
 //! HTTP/2 connection admission, stream state and retained request-task ownership.
 
 use std::collections::VecDeque;
-use std::collections::hash_map::Entry;
 use std::mem::replace;
 use std::num::NonZeroU32;
 use std::pin::Pin;
@@ -20,8 +19,8 @@ use crate::error::{H2CornError, unexpected_join_error};
 use crate::h2::deadline::DeadlineQueue;
 use crate::h2::frame::{self, FramePayloadLen, StreamId, WindowIncrement};
 use crate::h2::request::{HeaderBlockTarget, HeaderLimits, PendingHeaderBlock};
+use crate::h2::stream_map::InlineStreamMap;
 use crate::h2::writer::{H2WriterHandle, WriterState};
-use crate::h2::{StreamMap, new_stream_map};
 use crate::hpack::Decoder;
 use crate::http::body::{RequestBodyFinish, RequestBodyState};
 use crate::http::policy::ResolvedRequestPolicy;
@@ -387,7 +386,7 @@ impl ConnectionDrainState {
 }
 
 pub(super) struct RequestSpawnContext<'a> {
-    pub(super) streams: &'a mut StreamMap<InboundStream>,
+    pub(super) streams: &'a mut InlineStreamMap<InboundStream>,
     pub(super) connection: &'a ConnectionContext,
     pub(super) tasks: &'a mut RequestTasks,
     /// Borrowed from the connection loop: only a WebSocket upgrade keeps a
@@ -408,7 +407,7 @@ pub(super) struct RequestSpawnContext<'a> {
 /// while one protocol-active generation continues, but work stays bounded.
 pub(super) struct RequestTasks {
     log_format: crate::config::LogFormat,
-    active: StreamMap<RequestTask>,
+    active: InlineStreamMap<RequestTask>,
     limit: usize,
     runtime: tokio::runtime::Handle,
     completed_tx: mpsc::Sender<StreamId>,
@@ -537,7 +536,7 @@ impl RequestTasks {
         let (completed_tx, completed_rx) = mpsc::channel(completion_capacity);
         Self {
             log_format,
-            active: new_stream_map(),
+            active: InlineStreamMap::new(),
             limit,
             runtime: tokio::runtime::Handle::current(),
             completed_tx,
@@ -577,7 +576,7 @@ impl RequestTasks {
     }
 
     pub(super) fn cancel(&mut self, stream_id: StreamId) {
-        if let Some(task) = self.active.get_mut(&stream_id) {
+        if let Some(task) = self.active.get_mut(stream_id) {
             task.begin_cancel();
         }
         // Settlement may already have won the race while cancellation was
@@ -592,10 +591,6 @@ impl RequestTasks {
         // this scope's `Drop` can still abort it, instead of detaching them
         // with the local it was holding.
         let log_format = self.log_format;
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "settlement preserves the map's existing iteration order and task ownership"
-        )]
         for task in self.active.values_mut() {
             task.settle_cancellation(log_format).await;
         }
@@ -604,17 +599,13 @@ impl RequestTasks {
     }
 
     pub(super) fn begin_cancel_all(&mut self) {
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "every cancellation is published before settlement is awaited"
-        )]
         for task in self.active.values_mut() {
             task.begin_cancel();
         }
     }
 
     fn take_completed_task(&mut self, stream_id: StreamId, joins: &mut Vec<JoinHandle<()>>) {
-        if let Some(request) = self.active.remove(&stream_id) {
+        if let Some(request) = self.active.remove(stream_id) {
             request.retire_input();
             self.retired_inputs.push(stream_id);
             if let Some(task) = request.into_join() {
@@ -660,10 +651,6 @@ impl RequestTasks {
     pub(super) async fn wait_for_completion(&mut self) {
         let stream_id = std::future::poll_fn(|cx| {
             let mut cancelled = false;
-            #[expect(
-                clippy::iter_over_hash_type,
-                reason = "each pending cancellation registers the same connection waker"
-            )]
             for task in self.active.values_mut() {
                 cancelled |= task.poll_cancellation(cx).is_ready();
             }
@@ -693,7 +680,7 @@ impl RequestTasks {
     }
 
     pub(super) fn retire_input(&self, stream_id: StreamId) {
-        if let Some(request) = self.active.get(&stream_id) {
+        if let Some(request) = self.active.get(stream_id) {
             request.retire_input();
         }
     }
@@ -709,11 +696,7 @@ impl Drop for RequestTasks {
         // running with nothing left to wait on it. This only runs when the
         // connection itself is going away, so anything still here is
         // abandoned; a task that finished on its own was reaped long before.
-        let active = replace(&mut self.active, new_stream_map());
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "order-independent: every task is aborted, and nothing observes which went first"
-        )]
+        let active = std::mem::take(&mut self.active);
         for request in active.values() {
             if let RequestTask::Live { task, .. } = request {
                 task.abort();
@@ -734,7 +717,7 @@ pub(super) struct H2ConnectionState<R, W> {
     pub(super) context: ConnectionContext,
     pub(super) shutdown: watch::Receiver<ShutdownState>,
     pub(super) decoder: Decoder,
-    pub(super) streams: StreamMap<InboundStream>,
+    pub(super) streams: InlineStreamMap<InboundStream>,
     /// Protocol-closed streams retained only while their ASGI input backlog
     /// drains. RFC 9113 excludes these from SETTINGS_MAX_CONCURRENT_STREAMS.
     retained_closed_streams: usize,
@@ -920,7 +903,7 @@ impl<R, W> H2ConnectionState<R, W> {
             context,
             shutdown,
             decoder: Decoder::new(frame::DEFAULT_HEADER_TABLE_SIZE),
-            streams: new_stream_map(),
+            streams: InlineStreamMap::new(),
             retained_closed_streams: 0,
             pending_headers: None,
             last_client_stream_id: None,
@@ -1004,7 +987,7 @@ impl<R, W> H2ConnectionState<R, W> {
 
     pub(super) fn refresh_body_deadline(&mut self, stream_id: StreamId) {
         let key = RequestInputDeadlineKey::body(stream_id);
-        let timeout = self.streams.get(&stream_id).and_then(|stream| {
+        let timeout = self.streams.get(stream_id).and_then(|stream| {
             (!stream.state.request_is_closed() && !stream.delivery.is_stopped())
                 .then_some(stream.timeout_request_body_idle)
                 .flatten()
@@ -1019,14 +1002,14 @@ impl<R, W> H2ConnectionState<R, W> {
     }
 
     pub(super) fn receive_state(&self, stream_id: StreamId) -> ReceiveState {
-        self.streams.get(&stream_id).map_or_else(
+        self.streams.get(stream_id).map_or_else(
             || missing_receive_state(stream_id, self.last_client_stream_id),
             |stream| stream.state.into(),
         )
     }
 
     pub(super) fn apply_response_close(&mut self, stream_id: StreamId) {
-        if let Entry::Occupied(mut entry) = self.streams.entry(stream_id) {
+        if let Some(mut entry) = self.streams.occupied(stream_id) {
             let was_closed = entry.get().state == StreamLifecycle::Closed;
             entry.get_mut().mark_response_closed();
             match entry.get().closed_disposition(was_closed) {
@@ -1048,25 +1031,24 @@ impl<R, W> H2ConnectionState<R, W> {
         &mut self,
         stream_id: StreamId,
     ) -> Option<RequestInputClose> {
-        let result = match self.streams.entry(stream_id) {
-            Entry::Occupied(mut entry) => {
-                let was_closed = entry.get().state == StreamLifecycle::Closed;
-                let close = entry.get_mut().finish_request_input();
-                match entry.get().closed_disposition(was_closed) {
-                    ClosedStreamDisposition::Keep => {},
-                    ClosedStreamDisposition::Retain => {
-                        self.retained_closed_streams = self
-                            .retained_closed_streams
-                            .checked_add(1)
-                            .expect("retained stream is present in the map");
-                    },
-                    ClosedStreamDisposition::Remove => {
-                        entry.remove();
-                    },
-                }
-                Some(close)
-            },
-            Entry::Vacant(_) => None,
+        let result = if let Some(mut entry) = self.streams.occupied(stream_id) {
+            let was_closed = entry.get().state == StreamLifecycle::Closed;
+            let close = entry.get_mut().finish_request_input();
+            match entry.get().closed_disposition(was_closed) {
+                ClosedStreamDisposition::Keep => {},
+                ClosedStreamDisposition::Retain => {
+                    self.retained_closed_streams = self
+                        .retained_closed_streams
+                        .checked_add(1)
+                        .expect("retained stream is present in the map");
+                },
+                ClosedStreamDisposition::Remove => {
+                    entry.remove();
+                },
+            }
+            Some(close)
+        } else {
+            None
         };
         self.request_deadlines
             .cancel(RequestInputDeadlineKey::body(stream_id));
@@ -1076,7 +1058,7 @@ impl<R, W> H2ConnectionState<R, W> {
     pub(super) fn remove_stream(&mut self, stream_id: StreamId) -> Option<InboundStream> {
         self.request_deadlines
             .cancel(RequestInputDeadlineKey::body(stream_id));
-        let stream = self.streams.remove(&stream_id)?;
+        let stream = self.streams.remove(stream_id)?;
         if stream.state == StreamLifecycle::Closed {
             self.retained_closed_streams = self
                 .retained_closed_streams

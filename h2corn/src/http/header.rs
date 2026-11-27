@@ -1,8 +1,6 @@
 use core::fmt::NumBuffer;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
 #[cfg(not(target_os = "linux"))]
 use std::time::SystemTime;
 use std::time::{Duration, UNIX_EPOCH};
@@ -14,6 +12,7 @@ use bytes::Bytes;
 use memchr::{memchr, memchr3};
 #[cfg(target_os = "linux")]
 use rustix::time::{ClockId, clock_gettime};
+use smallvec::SmallVec;
 
 use crate::ascii;
 use crate::config::{ResponseHeaderConfig, ServerConfig};
@@ -249,25 +248,6 @@ impl<'a> ForwardedDelimiterCursor<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ForwardedExtensionName<'a>(&'a str);
-
-impl PartialEq for ForwardedExtensionName<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.eq_ignore_ascii_case(other.0)
-    }
-}
-
-impl Eq for ForwardedExtensionName<'_> {}
-
-impl Hash for ForwardedExtensionName<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        for byte in self.0.bytes() {
-            state.write_u8(byte.to_ascii_lowercase());
-        }
-    }
-}
-
 enum ForwardedNode<'a> {
     Usable(&'a str),
     Opaque,
@@ -484,13 +464,10 @@ pub(crate) fn request_authority_is_valid(value: &[u8]) -> bool {
     }
 
     if let Some(rest) = value.strip_prefix(b"[") {
-        let Some(close) = rest.iter().position(|byte| *byte == b']') else {
+        let Some((host, suffix)) = rest.split_once(|&byte| byte == b']') else {
             return false;
         };
-        let Some((host, [b']', suffix @ ..])) = rest.split_at_checked(close) else {
-            return false;
-        };
-        if host.is_empty() || host.contains(&b'[') || host.contains(&b']') {
+        if host.is_empty() || host.contains(&b'[') {
             return false;
         }
         return match suffix {
@@ -1084,7 +1061,7 @@ fn parse_forwarded_element(element: &str) -> Option<ForwardedView<'_>> {
     let mut proto = None;
     let mut host = None;
     let mut recognized_names = ForwardedParameterNames::empty();
-    let mut extension_names = None::<HashSet<ForwardedExtensionName<'_>>>;
+    let mut extension_names = SmallVec::<[&str; 4]>::new();
     let mut cursor = ForwardedDelimiterCursor::new(element, b';');
     while let Some(part) = cursor.next() {
         let parameter_part = forwarded_ows_trim(part.ok()?);
@@ -1108,12 +1085,13 @@ fn parse_forwarded_element(element: &str) -> Option<ForwardedView<'_>> {
             ForwardedParameterNames::empty()
         };
         if recognized_name.is_empty() {
-            if !extension_names
-                .get_or_insert_with(HashSet::new)
-                .insert(ForwardedExtensionName(name))
+            if extension_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
             {
                 return None;
             }
+            extension_names.push(name);
         } else {
             if recognized_names.contains(recognized_name) {
                 return None;

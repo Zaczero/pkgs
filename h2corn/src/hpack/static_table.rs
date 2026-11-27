@@ -20,6 +20,7 @@ macro_rules! static_field_data {
             }
         }
 
+        #[inline]
         pub(crate) const fn field_index_entry(name: &[u8]) -> Option<StaticFieldEntry> {
             match name.first().copied() {
                 $(
@@ -183,6 +184,7 @@ static_field_data! {
     },
 }
 
+#[inline]
 pub(super) fn get(index: usize) -> HpackField {
     match index {
         1 => HpackField::from_static(b":authority", b""),
@@ -204,6 +206,7 @@ pub(super) fn get(index: usize) -> HpackField {
     }
 }
 
+#[inline]
 pub(super) fn name(index: usize) -> Bytes {
     match index {
         1 => Bytes::from_static(b":authority"),

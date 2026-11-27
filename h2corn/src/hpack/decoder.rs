@@ -264,6 +264,7 @@ fn get_indexed_name(table: &DynamicBuffer, index: usize) -> Result<Bytes, Decode
     }
 }
 
+#[inline]
 fn decode_int<const PREFIX_SIZE: u8, B: Buf>(buf: &mut B) -> Result<usize, DecoderError> {
     const VARINT_MASK: u8 = 0b0111_1111;
     const VARINT_FLAG: u8 = 0b1000_0000;

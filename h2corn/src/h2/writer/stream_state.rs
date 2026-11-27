@@ -6,8 +6,8 @@ use tokio::time::Instant;
 use crate::bridge::PayloadBytes;
 use crate::error::{ErrorExt as _, H2CornError, H2Error};
 use crate::h2::frame::StreamId;
+use crate::h2::stream_map::InlineStreamMap;
 use crate::h2::writer::WebSocketData;
-use crate::h2::{StreamMap, new_stream_map};
 use crate::http::pathsend::FileStreamer;
 use crate::http::response::ResponseBytePermit;
 use crate::http::types::ResponseTrailers;
@@ -53,105 +53,7 @@ pub(super) enum BodyItem {
 // price of turning an unbounded descriptor leak into backpressure.
 pub(super) type PendingBody = InlineFifo<BodyItem, 2>;
 
-#[derive(Debug)]
-pub(super) struct StreamWriteStates {
-    first: Option<(StreamId, StreamWriteState)>,
-    others: StreamMap<StreamWriteState>,
-}
-
-impl StreamWriteStates {
-    pub(super) fn new() -> Self {
-        Self {
-            first: None,
-            others: new_stream_map(),
-        }
-    }
-
-    pub(super) fn get(&self, id: StreamId) -> Option<&StreamWriteState> {
-        if let Some((first, stream)) = &self.first
-            && *first == id
-        {
-            return Some(stream);
-        }
-        self.others.get(&id)
-    }
-
-    pub(super) fn get_mut(&mut self, id: StreamId) -> Option<&mut StreamWriteState> {
-        if let Some((first, stream)) = &mut self.first
-            && *first == id
-        {
-            return Some(stream);
-        }
-        self.others.get_mut(&id)
-    }
-
-    pub(super) fn contains_key(&self, id: StreamId) -> bool {
-        self.get(id).is_some()
-    }
-
-    pub(super) fn get_or_insert_with(
-        &mut self,
-        id: StreamId,
-        create: impl FnOnce() -> StreamWriteState,
-    ) -> &mut StreamWriteState {
-        if self.first.is_none() && !self.others.contains_key(&id) {
-            self.first = Some((id, create()));
-            return &mut self.first.as_mut().expect("stream was inserted").1;
-        }
-        if let Some((first, stream)) = &mut self.first
-            && *first == id
-        {
-            return stream;
-        }
-        self.others.entry(id).or_insert_with(create)
-    }
-
-    pub(super) fn remove(&mut self, id: StreamId) -> Option<StreamWriteState> {
-        if self.first.as_ref().is_some_and(|(first, _)| *first == id) {
-            return self.first.take().map(|(_, stream)| stream);
-        }
-        self.others.remove(&id)
-    }
-
-    pub(super) fn keys(&self) -> impl Iterator<Item = &StreamId> {
-        self.first
-            .iter()
-            .map(|(id, _)| id)
-            .chain(self.others.keys())
-    }
-
-    pub(super) fn values(&self) -> impl Iterator<Item = &StreamWriteState> {
-        self.first
-            .iter()
-            .map(|(_, stream)| stream)
-            .chain(self.others.values())
-    }
-
-    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut StreamWriteState> {
-        self.first
-            .iter_mut()
-            .map(|(_, stream)| stream)
-            .chain(self.others.values_mut())
-    }
-
-    pub(super) fn drain(&mut self) -> impl Iterator<Item = (StreamId, StreamWriteState)> {
-        self.first.take().into_iter().chain(self.others.drain())
-    }
-
-    #[cfg(test)]
-    pub(super) fn insert(&mut self, id: StreamId, value: StreamWriteState) {
-        if let Some(existing) = self.get_mut(id) {
-            *existing = value;
-        } else {
-            self.get_or_insert_with(id, || value);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.first.is_none() && self.others.is_empty()
-    }
-}
+pub(super) type StreamWriteStates = InlineStreamMap<StreamWriteState>;
 
 #[derive(Debug)]
 pub(super) struct ReadyStreamQueue {
@@ -519,12 +421,14 @@ impl StreamBodyState {
 }
 
 impl PendingChunk {
+    #[inline]
     pub(super) fn remaining_len(&self) -> usize {
         self.len()
             .checked_sub(self.offset)
             .expect("chunk cursor stays within its payload")
     }
 
+    #[inline]
     fn len(&self) -> usize {
         match &self.data {
             PendingChunkData::Plain(bytes) => bytes.len(),
@@ -532,6 +436,7 @@ impl PendingChunk {
         }
     }
 
+    #[inline]
     pub(super) fn remaining_slices(&self, additional_offset: usize, len: usize) -> (&[u8], &[u8]) {
         let offset = self
             .offset
@@ -560,6 +465,7 @@ impl PendingChunk {
         )
     }
 
+    #[inline]
     pub(super) fn consume(&mut self, len: usize) {
         debug_assert!(len <= self.remaining_len());
         self.offset = self

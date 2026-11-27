@@ -3,12 +3,11 @@ pub(crate) mod frame;
 mod http;
 mod request;
 mod state;
+mod stream_map;
 mod websocket;
 mod writer;
 
-use std::collections::HashMap;
 use std::future::pending;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::task::Poll;
@@ -56,34 +55,6 @@ const MAX_CONSECUTIVE_PEER_FRAMES: usize = 32;
 /// custom smaller receive window cannot wait for this much credit or it would
 /// deadlock after its first full window, so it refreshes at its full size.
 const INPUT_WINDOW_UPDATE_THRESHOLD: u32 = 256 * 1024;
-
-type StreamMap<T> = HashMap<StreamId, T, BuildHasherDefault<StreamIdHasher>>;
-
-/// Hasher for peer-chosen HTTP/2 stream identifiers.
-///
-/// An identity hash is tempting for a `u32` key, but the peer picks these:
-/// hashbrown takes its 7-bit control byte from the *top* of the hash, so an
-/// identity hash leaves it permanently zero and every SIMD group match hits,
-/// and a client numbering its streams `1, 65537, 131073, ...` lands every entry
-/// in one bucket chain. `max_concurrent_streams` bounds the damage, so this is
-/// an amplifier rather than a vulnerability -- but the key is not trusted, and
-/// one multiply restores both the control byte and the bucket spread.
-#[derive(Default)]
-struct StreamIdHasher(u64);
-
-impl Hasher for StreamIdHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, _bytes: &[u8]) {
-        unreachable!("stream-map keys hash themselves as a single integer")
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        self.0 = u64::from(value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-}
 
 enum H2PeerFailure {
     Goaway {
@@ -287,7 +258,7 @@ impl<R, W> H2ConnectionState<R, W> {
             return DataIngress::FlowControlViolation;
         }
 
-        let Some(stream) = self.streams.get_mut(&stream_id) else {
+        let Some(stream) = self.streams.get_mut(stream_id) else {
             return if self.receive_state(stream_id).is_none() {
                 DataIngress::IdleStream
             } else {
@@ -380,7 +351,7 @@ impl<R, W> H2ConnectionState<R, W> {
             .take_update(connection_window_threshold);
         let stream_update = if end_stream {
             self.streams
-                .get_mut(&stream_id)
+                .get_mut(stream_id)
                 .filter(|stream| !stream.state.request_is_closed())
                 .and_then(|stream| stream.receive_window.take_update(stream_window_threshold))
         } else {
@@ -455,20 +426,6 @@ fn input_window_update_threshold(initial_window: NonZeroU32) -> u32 {
     initial_window.get().min(INPUT_WINDOW_UPDATE_THRESHOLD)
 }
 
-/// Per-connection stream-keyed containers start empty and grow with the
-/// streams that actually arrive.
-///
-/// Reserving up front for even a handful of streams measured **17 KB of
-/// resident memory per idle connection** — 34 KB became 17 KB across 2,000
-/// idle HTTP/2 connections — because the entries are large (a pending-write
-/// record alone is 512 B) and a reservation for 8 rounds up to 14 slots. The
-/// concurrency cap is not the working set: most connections carry one or two
-/// streams at a time, and growing on first use measured free (33,341 vs
-/// 33,351 instructions/request, inside a 34-instruction noise floor).
-fn new_stream_map<T>() -> StreamMap<T> {
-    HashMap::with_hasher(BuildHasherDefault::default())
-}
-
 fn flush_released_input_credits<R, W>(
     state: &mut H2ConnectionState<R, W>,
 ) -> Result<(), H2CornError>
@@ -494,7 +451,7 @@ where
         for release in &state.released_input_credits {
             state.connection_window.release(release.bytes.get());
             let stream_id = release.stream_id;
-            if let Some(stream) = state.streams.get_mut(&stream_id) {
+            if let Some(stream) = state.streams.get_mut(stream_id) {
                 stream.receive_window.release(release.bytes.get());
                 streams_with_credit.push(stream_id);
                 ready_streams.push(stream_id);
@@ -505,7 +462,7 @@ where
         ready_streams.sort_unstable();
         ready_streams.dedup();
         for stream_id in ready_streams.drain(..) {
-            let remove = state.streams.get_mut(&stream_id).is_some_and(|stream| {
+            let remove = state.streams.get_mut(stream_id).is_some_and(|stream| {
                 stream.delivery.flush() && stream.state == StreamLifecycle::Closed
             });
             if remove {
@@ -520,7 +477,7 @@ where
     streams_with_credit.sort_unstable();
     streams_with_credit.dedup();
     for stream_id in streams_with_credit {
-        let Some(stream) = state.streams.get_mut(&stream_id) else {
+        let Some(stream) = state.streams.get_mut(stream_id) else {
             continue;
         };
         if stream.state.request_is_closed() || stream.delivery.is_stopped() {
@@ -828,7 +785,7 @@ where
             .send_headers(stream_id, rejected.status, rejected.headers, true)?;
     }
     if !body.is_empty()
-        && let Some(stream) = connection.streams.get_mut(&stream_id)
+        && let Some(stream) = connection.streams.get_mut(stream_id)
     {
         let progress = stream.body.record_chunk(body.len() as u64);
         if matches!(
@@ -992,7 +949,7 @@ where
             return Ok(());
         },
     };
-    let stream = state.streams.get(&stream_id);
+    let stream = state.streams.get(stream_id);
     let has_stream = stream.is_some();
     let receive_state = stream.map_or_else(
         || state.receive_state(stream_id),
@@ -1333,7 +1290,7 @@ where
     loop {
         state.request_tasks.reap_completed();
         for stream_id in state.request_tasks.take_retired_inputs() {
-            if let Some(stream) = state.streams.get_mut(&stream_id) {
+            if let Some(stream) = state.streams.get_mut(stream_id) {
                 stream.delivery.retire();
                 state
                     .request_deadlines
@@ -1532,7 +1489,7 @@ where
             state.peer_failure(header_block_abandoned())?;
         },
         RequestInputDeadline::Body(stream_id, _) => {
-            if let Some(stream) = state.streams.get_mut(&stream_id)
+            if let Some(stream) = state.streams.get_mut(stream_id)
                 && !stream.state.request_is_closed()
             {
                 state.reset_request_stream(stream_id, ErrorCode::CANCEL)?;
@@ -2150,7 +2107,7 @@ where
         match target {
             WindowTarget::Connection => state.connection_window.commit_update(increment),
             WindowTarget::Stream(id) => {
-                if let Some(stream) = state.streams.get_mut(&id) {
+                if let Some(stream) = state.streams.get_mut(id) {
                     stream.receive_window.commit_update(increment);
                 }
             },
@@ -2179,7 +2136,7 @@ fn stop_retired_request<R, W: WriteTarget>(
     state: &mut H2ConnectionState<R, W>,
     stream_id: StreamId,
 ) -> Result<(), H2CornError> {
-    let stop = state.streams.get(&stream_id).is_some_and(|stream| {
+    let stop = state.streams.get(stream_id).is_some_and(|stream| {
         stream.is_http
             && stream.delivery.is_stopped()
             && stream.state == StreamLifecycle::ResponseClosed
@@ -2448,7 +2405,7 @@ mod tests {
             .unwrap()
             .application_failed();
         prepare_connection_egress(&mut state).await.unwrap();
-        assert!(!state.streams.contains_key(&failed));
+        assert!(!state.streams.contains_key(failed));
         budget.try_acquire(48 * 1024).unwrap_err();
 
         state.writer.register_stream(sibling, None);

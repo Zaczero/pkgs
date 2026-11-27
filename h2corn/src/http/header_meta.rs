@@ -373,13 +373,7 @@ fn is_grpc_content_type(value: &[u8]) -> bool {
         .next()
         .unwrap_or(value)
         .trim_ascii();
-    let Some(slash) = media_type.iter().position(|byte| *byte == b'/') else {
-        return false;
-    };
-    let Some((kind, slash_and_subtype)) = media_type.split_at_checked(slash) else {
-        return false;
-    };
-    let Some(subtype) = slash_and_subtype.get(1..) else {
+    let Some((kind, subtype)) = media_type.split_once(|&byte| byte == b'/') else {
         return false;
     };
     if !kind.eq_ignore_ascii_case(b"application") {

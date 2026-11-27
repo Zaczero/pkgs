@@ -1,6 +1,8 @@
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::mem;
+#[cfg(unix)]
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -138,11 +140,48 @@ impl PathCursor {
     }
 }
 
+std::cfg_select! {
+    unix => {
+        type ReadBuffer = Box<[MaybeUninit<u8>]>;
+    },
+    _ => {
+        type ReadBuffer = Box<[u8]>;
+    },
+}
+
+fn allocate_read_buffer(cap: usize) -> ReadBuffer {
+    std::cfg_select! {
+        unix => Box::new_uninit_slice(cap),
+        _ => vec![0; cap].into_boxed_slice(),
+    }
+}
+
+fn read_at_buffer(
+    file: &File,
+    buffer: &mut ReadBuffer,
+    read_len: usize,
+    offset: u64,
+) -> io::Result<usize> {
+    let target = buffer
+        .get_mut(..read_len)
+        .expect("read length is bounded by the buffer");
+    std::cfg_select! {
+        unix => loop {
+            match rustix::io::pread(file, &mut *target, offset) {
+                Ok((init, _)) => return Ok(init.len()),
+                Err(rustix::io::Errno::INTR) => {},
+                Err(err) => return Err(err.into()),
+            }
+        },
+        _ => read_at(file, target, offset),
+    }
+}
+
 #[derive(Debug)]
 enum PathReadState {
     Ready {
         file: File,
-        buffer: Option<Box<[u8]>>,
+        buffer: Option<ReadBuffer>,
     },
     Reading(JoinHandle<PathReadResult>),
     Failed,
@@ -152,7 +191,7 @@ impl PathReadState {
     /// Take a ready file and its buffer, leaving `Failed`. Any other state is
     /// put back untouched, so the caller never has to re-match -- and panic on
     /// -- an arm it has already proved impossible.
-    fn take_ready(&mut self) -> Option<(File, Option<Box<[u8]>>)> {
+    fn take_ready(&mut self) -> Option<(File, Option<ReadBuffer>)> {
         match mem::replace(self, Self::Failed) {
             Self::Ready { file, buffer } => Some((file, buffer)),
             other @ (Self::Reading(_) | Self::Failed) => {
@@ -166,7 +205,7 @@ impl PathReadState {
 #[derive(Debug)]
 struct PathReadResult {
     file: File,
-    buffer: Box<[u8]>,
+    buffer: ReadBuffer,
     read: io::Result<usize>,
     credit: Option<Box<ResponseBytePermit>>,
 }
@@ -205,14 +244,18 @@ impl FileStreamer {
     ) -> std::task::Poll<Result<(), H2CornError>> {
         debug_assert!(self.cursor.buffered.is_empty());
         if let Some((file, buffer)) = self.read.take_ready() {
+            // Reset any buffered window unconditionally before issuing a new
+            // read so `remaining` can never expose uninitialized bytes if an
+            // I/O error occurs.
+            self.cursor.buffered = 0..0;
             // Sized to the segment, not to the constant: pathsend only reaches
             // here for files above its preload threshold, but a zerocopysend
-            // range may be a few bytes, and allocating and zeroing 128 KiB for
-            // them turns a descriptor-and-range message into real work. A
-            // reused buffer is kept whatever its size.
+            // range may be a few bytes, and allocating 128 KiB for them turns a
+            // descriptor-and-range message into real work. On Unix the slice is
+            // allocated uninitialized and filled directly via `rustix::io::pread`.
+            // A reused buffer is kept whatever its size.
             let mut buffer = buffer.unwrap_or_else(|| {
-                vec![0; PATHSEND_READ_BUFFER_SIZE.min(self.cursor.unread_file_len)]
-                    .into_boxed_slice()
+                allocate_read_buffer(PATHSEND_READ_BUFFER_SIZE.min(self.cursor.unread_file_len))
             });
             let read_len = buffer.len().min(self.cursor.unread_file_len);
             // Positional, like the sendfile path beside it, which already
@@ -225,13 +268,7 @@ impl FileStreamer {
             // descriptor credit follows the worker's actual file lifetime.
             let credit = self.credit.take();
             self.read = PathReadState::Reading(spawn_blocking(move || {
-                let read = read_at(
-                    &file,
-                    buffer
-                        .get_mut(..read_len)
-                        .expect("read length is bounded by the buffer"),
-                    offset,
-                );
+                let read = read_at_buffer(&file, &mut buffer, read_len, offset);
                 PathReadResult {
                     file,
                     buffer,
@@ -277,9 +314,18 @@ impl FileStreamer {
     pub(crate) fn remaining(&self) -> &[u8] {
         match &self.read {
             PathReadState::Ready { buffer, .. } => buffer.as_deref().map_or(&[], |buffer| {
-                buffer
+                let slice = buffer
                     .get(self.cursor.buffered.clone())
-                    .expect("the buffered range belongs to the read buffer")
+                    .expect("the buffered range belongs to the read buffer");
+                std::cfg_select! {
+                    unix => {
+                        // SAFETY: `self.cursor.buffered` is cleared before every
+                        // read and only set to a subrange of `0..read` after
+                        // `rustix::io::pread` initialized those bytes in `buffer`.
+                        unsafe { slice.assume_init_ref() }
+                    },
+                    _ => slice,
+                }
             }),
             PathReadState::Reading(_) | PathReadState::Failed => &[],
         }
@@ -419,7 +465,7 @@ fn open_pathsend_file_blocking(path: PathBuf) -> Result<(PathSource, usize), Pat
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
@@ -431,7 +477,7 @@ mod tests {
 
     use super::{
         FileStreamer, PATHSEND_SENDFILE_MIN, PathReadResult, PathReadState, PathSource,
-        open_pathsend_file, open_pathsend_file_blocking,
+        allocate_read_buffer, open_pathsend_file, open_pathsend_file_blocking, read_at_buffer,
     };
     use crate::config::{PATHSEND_PRELOAD_MAX, PATHSEND_READ_BUFFER_SIZE};
     use crate::error::{ErrorKind, PathsendError};
@@ -573,7 +619,7 @@ mod tests {
         let payload = b"resumed file contents".to_vec();
         let payload_len = payload.len();
         let path = temp_file(&payload);
-        let mut file = File::open(&path).expect("temporary pathsend file opens");
+        let file = File::open(&path).expect("temporary pathsend file opens");
         let mut streamer = FileStreamer::new(
             File::open(&path).expect("temporary pathsend file opens"),
             0,
@@ -581,12 +627,10 @@ mod tests {
             true,
         );
         let (release_tx, release_rx) = mpsc::channel();
-        let mut buffer = vec![0; payload_len].into_boxed_slice();
+        let mut buffer = allocate_read_buffer(payload_len);
         streamer.read = PathReadState::Reading(spawn_blocking(move || {
             release_rx.recv().expect("test releases the blocking read");
-            let read = file
-                .read_exact(&mut buffer[..payload_len])
-                .map(|()| payload_len);
+            let read = read_at_buffer(&file, &mut buffer, payload_len, 0);
             PathReadResult {
                 file,
                 buffer,
