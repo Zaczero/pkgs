@@ -5,12 +5,12 @@ use tokio::sync::mpsc;
 
 use crate::bridge::{HttpOutboundEvent, RequestBodyCounter};
 use crate::config::{ResponseHeaderConfig, ServerConfig};
-use crate::error::{H2CornError, H2Error};
+use crate::error::{ErrorExt as _, H2CornError, H2Error, HttpResponseError};
+use crate::h2::frame::{ErrorCode, StreamId};
 use crate::h2::state::RequestTaskCancellation;
 use crate::h2::websocket::handle_request as handle_websocket_request;
 use crate::h2::writer::{WriterCommand, WriterCommandBatch};
 use crate::h2::{H2WriterHandle, InboundStream, RequestSpawnContext};
-use crate::h2_frame::{ErrorCode, StreamId};
 use crate::http::app::{
     AdmittedHttpOutboundEvent, HttpRequestBody, HttpSendBuffer, HttpSendState, RunningHttpRequest,
     drive_pinned_http_request, outbound_charge, poll_app_task_once, start_asgi_http_request,
@@ -435,9 +435,7 @@ fn append_response_action(
         },
         ResponseAction::Final { mut start, body } => {
             if start.status() == status_code::UPGRADE_REQUIRED {
-                return Err(H2CornError::from(pyo3::exceptions::PyValueError::new_err(
-                    "HTTP/2 responses cannot advertise an Upgrade",
-                )));
+                return HttpResponseError::Http2UpgradeUnsupported.err();
             }
             start.strip_http2_only_fields();
             push_final_response_commands(
@@ -450,9 +448,7 @@ fn append_response_action(
         },
         ResponseAction::Start { mut start, .. } => {
             if start.status() == status_code::UPGRADE_REQUIRED {
-                return Err(H2CornError::from(pyo3::exceptions::PyValueError::new_err(
-                    "HTTP/2 responses cannot advertise an Upgrade",
-                )));
+                return HttpResponseError::Http2UpgradeUnsupported.err();
             }
             // HTTP/2 frames trailers in their own HEADERS frame, so a declared
             // content-length stays: it describes the body either way.
@@ -514,8 +510,8 @@ mod tests {
     };
     use crate::bridge::HttpOutboundEvent;
     use crate::config::ResponseHeaderConfig;
+    use crate::h2::frame::StreamId;
     use crate::h2::writer::{GatedWriter, ResponseClose, init_writer};
-    use crate::h2_frame::StreamId;
     use crate::http::app::HttpSendDisposition;
     use crate::http::header::ResponseConnectionDirective;
     use crate::http::response::{

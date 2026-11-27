@@ -1,6 +1,6 @@
 use bytes::{Buf, Bytes, BytesMut};
 
-use crate::h2_frame::DEFAULT_HEADER_TABLE_SIZE;
+use crate::h2::frame::DEFAULT_HEADER_TABLE_SIZE;
 use crate::hpack::dynamic_table::DynamicBuffer;
 use crate::hpack::field::{DecodeBlockError, HpackField};
 use crate::hpack::{huffman, static_table};

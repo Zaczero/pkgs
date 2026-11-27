@@ -15,6 +15,7 @@ use x509_cert::der::Decode as _;
 use x509_cert::der::pem::{LineEnding, encode_string};
 
 use crate::config::{ClientCertMode, TlsConfig};
+use crate::error::ConfigError;
 
 pub(crate) const ALPN_H2: &[u8] = b"h2";
 pub(crate) const ALPN_HTTP1: &[u8] = b"http/1.1";
@@ -135,27 +136,27 @@ pub(crate) fn build_tls_config(
     material: &TlsMaterial,
     cert_mode: ClientCertMode,
     http1: bool,
-) -> io::Result<TlsConfig> {
+) -> Result<TlsConfig, ConfigError> {
     let cert_chain = load_certificates(&material.certificate, "certfile")?;
     // The leaf is what this server presents as its identity; anything after it
     // in the file is the chain to a root the client already trusts.
     let Some(leaf) = cert_chain.first() else {
         return Err(no_certificates("certfile"));
     };
-    let server_certificate = certificate_der_to_pem(leaf.as_ref())?;
+    let server_certificate =
+        certificate_der_to_pem(leaf.as_ref()).map_err(ConfigError::invalid_tls_material)?;
     let key = load_private_key(&material.private_key)?;
     let provider = Arc::new(default_provider());
     let builder = RustlsServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&TLS13, &TLS12])
-        .map_err(tls_io_error)?;
+        .map_err(ConfigError::invalid_tls_material)?;
 
     let verifier = match cert_mode {
         ClientCertMode::None => WebPkiClientVerifier::no_client_auth(),
         ClientCertMode::Optional | ClientCertMode::Required => {
             let Some(ca_certs) = material.client_ca.as_deref() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cert_reqs optional/required requires ca_certs",
+                return Err(ConfigError::invalid_tls_material(
+                    "client_cert_mode optional/required requires ca_certs",
                 ));
             };
             let roots = Arc::new(load_root_store(ca_certs)?);
@@ -165,14 +166,14 @@ pub(crate) fn build_tls_config(
             } else {
                 builder.build()
             }
-            .map_err(tls_io_error)?
+            .map_err(ConfigError::invalid_tls_material)?
         },
     };
 
     let mut config = builder
         .with_client_cert_verifier(verifier)
         .with_single_cert(cert_chain, key)
-        .map_err(tls_io_error)?;
+        .map_err(ConfigError::invalid_tls_material)?;
     config.alpn_protocols = if http1 {
         vec![ALPN_H2.to_vec(), ALPN_HTTP1.to_vec()]
     } else {
@@ -186,45 +187,41 @@ pub(crate) fn build_tls_config(
     })
 }
 
-fn no_certificates(setting: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("{setting} contains no certificates"),
-    )
+fn no_certificates(setting: &str) -> ConfigError {
+    ConfigError::invalid_tls_material(format!("{setting} contains no certificates"))
 }
 
-fn load_certificates(pem: &[u8], setting: &str) -> io::Result<Vec<CertificateDer<'static>>> {
+fn load_certificates(
+    pem: &[u8],
+    setting: &str,
+) -> Result<Vec<CertificateDer<'static>>, ConfigError> {
     let certs = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(pem_io_error)?;
+        .map_err(ConfigError::invalid_tls_material)?;
     if certs.is_empty() {
         return Err(no_certificates(setting));
     }
     Ok(certs)
 }
 
-fn load_private_key(pem: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
+fn load_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, ConfigError> {
     PrivateKeyDer::from_pem_slice(pem).map_err(|err| {
         let detail = if matches!(err, PemError::NoItemsFound) {
             "keyfile contains no unencrypted private key"
         } else {
             "keyfile could not be parsed"
         };
-        io::Error::new(io::ErrorKind::InvalidInput, detail)
+        ConfigError::invalid_tls_material(detail)
     })
 }
 
-fn load_root_store(pem: &[u8]) -> io::Result<RootCertStore> {
+fn load_root_store(pem: &[u8]) -> Result<RootCertStore, ConfigError> {
     let certs = load_certificates(pem, "ca_certs")?;
     let mut roots = RootCertStore::empty();
     for cert in certs {
-        roots.add(cert).map_err(tls_io_error)?;
+        roots.add(cert).map_err(ConfigError::invalid_tls_material)?;
     }
     Ok(roots)
-}
-
-fn pem_io_error(err: PemError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, err)
 }
 
 fn tls_io_error(err: impl Error + Send + Sync + 'static) -> io::Error {

@@ -3,7 +3,7 @@ from contextlib import suppress
 
 import h2.events
 import pytest
-from h2corn import Config
+from h2corn import Config, SendAfterCloseError
 
 from tests._support import (
     http1_request,
@@ -803,8 +803,8 @@ async def test_a_malformed_late_send_reports_the_closed_stream() -> None:
 
     assert (status, body) == (200, b'complete')
     assert len(errors) == 1
-    assert isinstance(errors[0], OSError), type(errors[0]).__name__
-    assert type(errors[0]).__name__ == 'SendAfterCloseError'
+    assert isinstance(errors[0], SendAfterCloseError)
+    assert isinstance(errors[0], OSError)
 
 
 async def test_immediate_sends_after_terminal_body_raise() -> None:
@@ -836,7 +836,7 @@ async def test_immediate_sends_after_terminal_body_raise() -> None:
     assert ping_acks == {ping}
     assert len(errors) == 3
     for exc in errors:
-        assert type(exc).__name__ == 'SendAfterCloseError'
+        assert isinstance(exc, SendAfterCloseError)
         assert isinstance(exc, OSError)
         assert str(exc) == 'ASGI send called after the stream closed'
 
@@ -876,9 +876,9 @@ async def test_send_after_final_trailers_raises() -> None:
 
     assert (status, body) == (200, b'done')
     assert trailers == [(b'x-finished', b'yes')]
-    assert [type(exc).__name__ for exc in errors] == [
-        'SendAfterCloseError',
-        'SendAfterCloseError',
+    assert [type(exc) for exc in errors] == [
+        SendAfterCloseError,
+        SendAfterCloseError,
     ]
 
 
@@ -901,7 +901,7 @@ async def test_send_after_pathsend_raises(protocol: str, tmp_path) -> None:
 
     assert (status, body) == (200, b'pathsend')
     assert len(errors) == 1
-    assert type(errors[0]).__name__ == 'SendAfterCloseError'
+    assert isinstance(errors[0], SendAfterCloseError)
 
 
 @pytest.mark.parametrize('protocol', ['h1', 'h2'])
@@ -932,7 +932,7 @@ async def test_reaching_content_length_with_more_body_true_stays_open(
 
     assert (status, body) == (200, b'done')
     assert len(errors) == 1
-    assert type(errors[0]).__name__ == 'SendAfterCloseError'
+    assert isinstance(errors[0], SendAfterCloseError)
 
 
 @pytest.mark.parametrize('mismatch', ['short', 'long'])

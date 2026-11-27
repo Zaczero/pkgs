@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 
     from h2corn._lib import _PreparedTls
-    from h2corn._types import Application, ApplicationFactory
+    from h2corn.types import Application, ApplicationFactory
 
 
 _ENV_KEY_PATTERN = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
@@ -39,16 +39,24 @@ def event_loop_factory(loop: str) -> Callable[[], asyncio.AbstractEventLoop]:
     """Return a worker-loop constructor that registers its loop as current."""
     import importlib.util
 
-    if (
+    new_event_loop: Callable[[], asyncio.AbstractEventLoop]
+    if loop == 'uvloop':
+        if sys.platform == 'win32':
+            raise NotImplementedError("loop='uvloop' is not supported on Windows")
+        if importlib.util.find_spec('uvloop') is None:
+            raise ModuleNotFoundError(
+                "loop='uvloop' requires the uvloop package — install the "
+                "'h2corn[uvloop]' extra",
+                name='uvloop',
+            )
+        import uvloop
+
+        new_event_loop = uvloop.new_event_loop
+    elif (
         sys.platform == 'win32'
         or loop == 'asyncio'
         or importlib.util.find_spec('uvloop') is None
     ):
-        if loop == 'uvloop':
-            raise RuntimeError(
-                "loop='uvloop' requires the uvloop package — install the "
-                "'h2corn[uvloop]' extra"
-            )
         new_event_loop = asyncio.new_event_loop
     else:
         import uvloop
@@ -119,11 +127,8 @@ class TlsMaterial:
     client_ca: bytes | None
 
 
-def _read_pem(path: os.PathLike[str] | str, setting: str) -> bytes:
-    try:
-        return Path(path).read_bytes()
-    except OSError as exc:
-        raise ValueError(f'{setting}: {exc.strerror}: {path}') from exc
+def _read_pem(path: os.PathLike[str] | str) -> bytes:
+    return Path(path).read_bytes()
 
 
 def load_tls_material(config: Config) -> TlsMaterial | None:
@@ -131,14 +136,12 @@ def load_tls_material(config: Config) -> TlsMaterial | None:
     if config.certfile is None:
         return None
     # Config validation pairs certfile with keyfile, and ca_certs with
-    # cert_reqs, so only the presence of a certificate is checked here.
+    # client_cert_mode, so only the presence of a certificate is checked here.
     assert config.keyfile is not None
     return TlsMaterial(
-        certificate=_read_pem(config.certfile, 'certfile'),
-        private_key=_read_pem(config.keyfile, 'keyfile'),
-        client_ca=(
-            None if config.ca_certs is None else _read_pem(config.ca_certs, 'ca_certs')
-        ),
+        certificate=_read_pem(config.certfile),
+        private_key=_read_pem(config.keyfile),
+        client_ca=None if config.ca_certs is None else _read_pem(config.ca_certs),
     )
 
 
@@ -149,7 +152,7 @@ def _pidfile(config: Config):
     The open fd is part of the supervisor's child-discard set: workers must
     not inherit a write handle on the live pidfile.
     """
-    path = config.pid
+    path = config.pidfile
     if path is None:
         yield None
         return
@@ -258,7 +261,7 @@ def drop_process_privileges(identity: ProcessIdentity) -> None:
     if identity.uid is None and identity.gid is None:
         return
     if sys.platform == 'win32':
-        raise ValueError('process identities require POSIX')
+        raise NotImplementedError('process identities require POSIX')
     else:
         if (
             identity.uid is not None
@@ -366,6 +369,10 @@ class Server:
     Without the flag the supplied app is shared across request loops, so it
     must support their concurrent use.
 
+    Raises:
+        TypeError: If `config` is not `None` and not a `Config` instance when
+            validated on `serve()`.
+
     Examples:
         `examples/embedded.py` runs one worker on an ephemeral port, sends a
         request through it, and shuts it down.
@@ -390,6 +397,15 @@ class Server:
         config: Config | None = None,
         *,
         factory: Literal[True],
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        app: Application | ApplicationFactory,
+        config: Config | None = None,
+        *,
+        factory: bool,
     ) -> None: ...
 
     def __init__(
@@ -446,6 +462,12 @@ class Server:
         call waits for the next serve generation rather than repeating a
         previous generation's error.
 
+        Raises:
+            RuntimeError: If the server is already shutting down, or if
+                lifespan startup fails.
+            BaseException: Any startup error raised while binding listeners,
+                preparing TLS, or running lifespan startup.
+
         Partial example:
 
         ```python
@@ -469,9 +491,9 @@ class Server:
         await waiter
 
     @property
-    def releasing(self) -> bool:
+    def is_draining(self) -> bool:
         """
-        Whether a previous `serve()` is still releasing application resources.
+        Whether a previous `serve()` is still draining and releasing application resources.
 
         A startup failure or an expired graceful budget can settle `serve()`
         while cancellation cleanup still owns the application and its loops.
@@ -704,8 +726,18 @@ class Server:
         rollback also fails. A later cleanup failure is reported through the
         owning event loop's exception handler.
 
-        Raises `NotImplementedError` if `Config.workers` is not 1; multi-worker
-        deployments must go through [`serve`][h2corn.serve].
+        Raises:
+            NotImplementedError: If `Config.workers` is not 1, or an enabled
+                option (such as `unix:` listeners or `user`/`group`) is
+                unsupported on this platform.
+            ValueError: If `Config.pidfile` is combined with `user`/`group`,
+                TLS PEM material or native configuration is invalid, or a user
+                or group cannot be resolved.
+            OSError: If reading TLS files, creating the pidfile, or binding a
+                listener socket fails.
+            RuntimeError: If this `Server` already has an active or draining
+                `serve()` call, lifespan startup/shutdown fails or times out,
+                or requests outlive the graceful shutdown budget.
         """
         generation = self._claim_generation(self._serve_embedded)
         await self._await_generation(generation)
@@ -806,11 +838,11 @@ class Server:
 
     async def _serve_embedded(self, generation: _ServeGeneration) -> None:
         """Bind listeners and run one embedded lifecycle for `serve()`."""
-        if self.config.pid is not None and (
+        if self.config.pidfile is not None and (
             self.config.user is not None or self.config.group is not None
         ):
             raise ValueError(
-                'Server.serve() cannot combine pid with user or group; '
+                'Server.serve() cannot combine pidfile with user or group; '
                 'use h2corn.serve() so the privileged supervisor owns the pidfile'
             )
         if self.config.workers != 1:
@@ -1222,6 +1254,15 @@ def serve(
 ) -> None: ...
 
 
+@overload
+def serve(
+    app: Application | ApplicationFactory,
+    config: Config | None = None,
+    *,
+    factory: bool,
+) -> None: ...
+
+
 def serve(
     app: Application | ApplicationFactory,
     config: Config | None = None,
@@ -1255,6 +1296,19 @@ def serve(
             Each effective request loop constructs and starts its own instance
             while that loop is running, on every worker generation. Without
             this flag the supplied app is shared across request loops.
+
+    Raises:
+        ValueError: If TLS PEM material, native configuration, or the
+            configured user/group is invalid.
+        OSError: If reading TLS files, creating the pidfile, or binding a
+            listener socket fails.
+        NotImplementedError: If a configured option (such as `workers > 1`,
+            `unix:` listeners, `user`/`group`, or `loop='uvloop'`) is
+            unsupported on this platform.
+        ModuleNotFoundError: If `config.loop == 'uvloop'` without `uvloop`
+            installed.
+        RuntimeError: If workers fail to start or exit repeatedly during
+            supervision, or if lifespan startup/shutdown fails in-process.
 
     Examples:
         `examples/embedded.py` shows the [`Server`][h2corn.Server] alternative:

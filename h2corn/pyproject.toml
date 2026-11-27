@@ -78,6 +78,7 @@ dev = [
   "properdocs>=1.6",
   "pymdown-extensions>=10.7",
   "pyo3stubs",
+  "ruff>=0.11",
 ]
 
 # Native parser dependencies in dev do not have free-threaded builds.
@@ -140,8 +141,8 @@ adapter = "bench.pgo.adapter"
 test-groups = ["freethreaded", "grpc-interop"]
 
 [tool.pyright]
-extraPaths = ["python", "../tools"]
-include = ["bench", "python/h2corn", "tests"]
+extraPaths = ["python", "../tools", "../tools/docs"]
+include = ["bench", "python/h2corn", "scripts", "tests", "tools"]
 pythonPlatform = "All"
 pythonVersion = "3.11"
 strict = ["python/h2corn"]

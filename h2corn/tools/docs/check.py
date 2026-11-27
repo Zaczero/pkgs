@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
+import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import tomllib
 from collections import Counter
 from html.parser import HTMLParser
@@ -14,6 +17,7 @@ from urllib.parse import unquote, urljoin, urlparse
 ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / 'site'
 EXAMPLES = ROOT / 'examples'
+DOCS = ROOT / 'docs'
 sys.path.insert(0, str(ROOT))
 
 
@@ -22,6 +26,7 @@ class _Anchors(HTMLParser):
         super().__init__()
         self.ids: list[str] = []
         self.hrefs: list[str] = []
+        self.link_hrefs: list[str] = []
         self.sections: dict[str, list[str]] = {}
         self._section: tuple[str | None, list[str]] | None = None
 
@@ -36,6 +41,8 @@ class _Anchors(HTMLParser):
                     self._section = (value, self._section[1])
             elif name == 'href' and value is not None:
                 self.hrefs.append(value)
+                if tag == 'a':
+                    self.link_hrefs.append(value)
 
     def handle_data(self, data: str) -> None:
         if self._section is not None:
@@ -84,13 +91,16 @@ class _BenchmarkContent(HTMLParser):
 
 
 def check_rendered_anchors(rendered: dict[str, _Anchors] | None = None) -> None:
-    """Resolve every local fragment against the rendered HTML IDs.
+    """Resolve every local link and fragment against the rendered HTML site.
 
     The generic link checker treats dots in Python API IDs as CSS class
     separators. Those dots are intentional stable API anchors, so resolve the
-    rendered HTML directly instead of weakening the public anchors.
+    rendered HTML directly instead of weakening the public anchors. Also check
+    every local non-fragment `<a>` link so broken internal relative links fail
+    here even without running an external checker.
     """
     rendered = _rendered_site() if rendered is None else rendered
+    site_root = SITE.resolve()
     missing: list[str] = []
     for relative, parser in tuple(rendered.items()):
         page = SITE / relative
@@ -100,18 +110,30 @@ def check_rendered_anchors(rendered: dict[str, _Anchors] | None = None) -> None:
         if duplicates:
             missing.append(f'{page}: duplicate rendered IDs: {duplicates}')
         base_url = f'https://h2corn.invalid/{Path(relative).parent.as_posix()}/'
+        link_href_set = set(parser.link_hrefs)
         for href in parser.hrefs:
+            if not href:
+                continue
             resolved = urljoin(base_url, href)
             target_url = urlparse(resolved)
-            if target_url.scheme not in {'http', 'https'} or not target_url.fragment:
+            if target_url.scheme not in {'http', 'https'}:
                 continue
             if target_url.netloc != 'h2corn.invalid':
                 continue
-            target = SITE / target_url.path.lstrip('/')
+            is_anchor_link = href in link_href_set
+            if not target_url.fragment and not is_anchor_link:
+                continue
+            target = SITE / unquote(target_url.path).lstrip('/')
             if target.is_dir() or (not target.exists() and not target.suffix):
                 target /= 'index.html'
+            resolved_target = target.resolve()
+            if not resolved_target.is_relative_to(site_root):
+                missing.append(f'{page}: {href} (target escapes site root)')
+                continue
             if not target.exists():
                 missing.append(f'{page}: {href} (target is missing)')
+                continue
+            if not target_url.fragment:
                 continue
             target_relative = target.relative_to(SITE).as_posix()
             target_parser = rendered.get(target_relative)
@@ -125,7 +147,7 @@ def check_rendered_anchors(rendered: dict[str, _Anchors] | None = None) -> None:
                 missing.append(f'{page}: {href} (fragment is missing)')
     if missing:
         raise AssertionError(
-            'rendered local anchors are broken:\n' + '\n'.join(missing)
+            'rendered local links/anchors are broken:\n' + '\n'.join(missing)
         )
 
 
@@ -217,9 +239,9 @@ def check_configuration(
 def check_api(
     rendered: dict[str, _Anchors] | None = None,
 ) -> None:
-    """Check exact canonical anchors for exports and TypedDict fields."""
+    """Check exact canonical anchors for root exports, `h2corn.types`, and TypedDict fields."""
     import h2corn
-    import h2corn._types as public_types
+    import h2corn.types as public_types
 
     rendered = _rendered_site() if rendered is None else rendered
     api_pages = {
@@ -231,8 +253,13 @@ def check_api(
         identifier for page in api_pages.values() for identifier in page.ids
     )
 
-    expected = tuple(h2corn.__all__)
-    missing = [name for name in expected if api_ids[f'h2corn.{name}'] != 1]
+    expected_root = tuple(f'h2corn.{name}' for name in h2corn.__all__)
+    expected_types = tuple(f'h2corn.types.{name}' for name in public_types.__all__)
+    missing = [
+        identifier
+        for identifier in (*expected_root, *expected_types)
+        if api_ids[identifier] != 1
+    ]
     if missing:
         raise AssertionError(
             'rendered API anchors must be an exact, non-overlapping __all__ '
@@ -240,15 +267,15 @@ def check_api(
         )
 
     missing_fields: list[str] = []
-    for name in expected:
+    for name in public_types.__all__:
         value = getattr(public_types, name, None)
         annotations = getattr(value, '__annotations__', None)
         if not annotations or not hasattr(value, '__required_keys__'):
             continue
         for field in annotations:
-            identifier = f'h2corn.{name}.{field}'
+            identifier = f'h2corn.types.{name}.{field}'
             if api_ids[identifier] != 1:
-                missing_fields.append(f'{name}.{field}')
+                missing_fields.append(f'h2corn.types.{name}.{field}')
     if missing_fields:
         raise AssertionError(
             'rendered TypedDict fields must have one canonical anchor: '
@@ -395,6 +422,72 @@ def check_proxy_syntax() -> bool:
         return True
 
 
+_PYTHON_FENCE_START = re.compile(
+    r'^(?P<indent>[ \t]*)(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>.*)$'
+)
+
+
+def _extract_python_fences(path: Path) -> list[tuple[int, str]]:
+    """Extract `(start_line, source)` pairs for every Python code fence in Markdown."""
+    fences: list[tuple[int, str]] = []
+    lines = path.read_text(encoding='utf-8').splitlines()
+    index = 0
+    while index < len(lines):
+        match = _PYTHON_FENCE_START.match(lines[index])
+        if match is None:
+            index += 1
+            continue
+        fence = match.group('fence')
+        fence_char = fence[0]
+        fence_len = len(fence)
+        info = match.group('info').strip()
+        lang = info.split()[0].lower() if info else ''
+        start_line = index + 2
+        index += 1
+        body: list[str] = []
+        close_pattern = re.compile(
+            rf'^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$'
+        )
+        while index < len(lines) and not close_pattern.match(lines[index]):
+            body.append(lines[index])
+            index += 1
+        index += 1
+        if lang in {'python', 'py'}:
+            source = textwrap.dedent('\n'.join(body))
+            fences.append((start_line, source))
+    return fences
+
+
+def check_python_fences(paths: list[Path] | None = None) -> None:
+    """Syntax-check every inline Python fenced code block in `docs/` and `README.md`."""
+    markdown_files = (
+        [*sorted(DOCS.rglob('*.md')), ROOT / 'README.md'] if paths is None else paths
+    )
+    errors: list[str] = []
+    for path in markdown_files:
+        for start_line, source in _extract_python_fences(path):
+            stripped = source.strip()
+            if not stripped:
+                continue
+            try:
+                ast.parse(source, filename=str(path))
+            except SyntaxError as exc:
+                # Top-level `await ...` snippets in async guides are valid
+                # inside an async function body; retry wrapped in `async def`.
+                wrapped = 'async def _doc_snippet():\n' + textwrap.indent(
+                    source, '    '
+                )
+                try:
+                    ast.parse(wrapped, filename=str(path))
+                except SyntaxError:
+                    line = start_line + (exc.lineno or 1) - 1
+                    errors.append(f'{path}:{line}: {exc.msg}')
+    if errors:
+        raise AssertionError(
+            'inline Python code fences failed syntax check:\n' + '\n'.join(errors)
+        )
+
+
 def main() -> int:
     sys.path.insert(0, str(ROOT.parent / 'tools' / 'docs'))
     from check_discovery import collect_discovery_errors
@@ -404,9 +497,12 @@ def main() -> int:
     check_configuration(rendered)
     check_api(rendered)
     check_benchmark_results()
+    check_python_fences()
     discovery_errors = collect_discovery_errors(SITE, 'https://h2corn.monicz.dev/')
     if discovery_errors:
-        raise AssertionError('discovery/caching checks failed:\n' + '\n'.join(discovery_errors))
+        raise AssertionError(
+            'discovery/caching checks failed:\n' + '\n'.join(discovery_errors)
+        )
     check_examples()
     caddy_validated = check_proxy_syntax()
     status = (
@@ -415,8 +511,8 @@ def main() -> int:
         else 'optional Caddy syntax validation was not run'
     )
     print(
-        'h2corn docs: rendered links, Config/API, discovery/caching, benchmark '
-        f'alternatives, and examples passed; {status}'
+        'h2corn docs: rendered links, Config/API, Python fences, discovery/caching, '
+        f'benchmark alternatives, and examples passed; {status}'
     )
     return 0
 

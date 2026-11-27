@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from h2corn._config import Config
     from h2corn._lib import _PreparedTls
     from h2corn._server import ProcessIdentity
-    from h2corn._types import Application, ApplicationFactory
+    from h2corn.types import Application, ApplicationFactory
 
 _WORKER_FAILURE_WINDOW = 5.0
 _WORKER_FAILURE_BACKOFF_INITIAL = 0.1
@@ -291,7 +291,7 @@ def _worker_entry(
                 asyncio.create_task(
                     _heartbeat_loop(config.timeout_worker_healthcheck / 3)
                 )
-                if config.timeout_worker_healthcheck > 0
+                if config.timeout_worker_healthcheck is not None
                 else None
             )
             try:
@@ -299,7 +299,7 @@ def _worker_entry(
                     list(fds),
                     retire_trigger=(
                         (lambda: _send_control(_CONTROL_RETIRE))
-                        if config.max_requests > 0
+                        if config.max_requests is not None
                         else None
                     ),
                     ready_trigger=_mark_ready,
@@ -498,7 +498,7 @@ class _Supervisor:
             os.close(control_write_fd)
             raise
         worker_max_requests = self.config.max_requests
-        if worker_max_requests > 0 and self.config.max_requests_jitter > 0:
+        if worker_max_requests is not None and self.config.max_requests_jitter > 0:
             worker_max_requests += random.randint(0, self.config.max_requests_jitter)
         worker_config = replace(self.config, max_requests=worker_max_requests)
         inherited_supervisor_fds = self._child_discard_fds(
@@ -574,7 +574,7 @@ class _Supervisor:
                     os.close(fd)
             _terminate_and_close_process(process)
             raise
-        if self.config.timeout_worker_healthcheck > 0:
+        if self.config.timeout_worker_healthcheck is not None:
             worker.health_deadline = (
                 time.monotonic() + self.config.timeout_worker_healthcheck
             )
@@ -743,7 +743,7 @@ class _Supervisor:
                 return
             if (
                 _CONTROL_HEARTBEAT[0] in data or _CONTROL_READY[0] in data
-            ) and self.config.timeout_worker_healthcheck > 0:
+            ) and self.config.timeout_worker_healthcheck is not None:
                 worker.health_deadline = (
                     time.monotonic() + self.config.timeout_worker_healthcheck
                 )
@@ -768,7 +768,7 @@ class _Supervisor:
                     retirement.phase = _RetirementPhase.LIFESPAN_SHUTDOWN
                     retirement.deadline = (
                         None
-                        if self.config.timeout_lifespan_shutdown <= 0
+                        if self.config.timeout_lifespan_shutdown is None
                         else time.monotonic() + self.config.timeout_lifespan_shutdown
                     )
 
@@ -810,7 +810,7 @@ class _Supervisor:
             self.kill_expired_retirements()
 
     def check_worker_healthchecks(self) -> None:
-        if self.config.timeout_worker_healthcheck <= 0:
+        if self.config.timeout_worker_healthcheck is None:
             return
         now = time.monotonic()
         for sentinel, worker in tuple(self.workers.items()):

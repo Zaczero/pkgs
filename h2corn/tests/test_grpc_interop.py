@@ -668,7 +668,7 @@ async def test_factory_and_lifespan_use_the_serving_loop() -> None:
         )
         assert service.resource_open
 
-    assert not server.releasing
+    assert not server.is_draining
     assert len(factory_calls) == 1
     factory_loop, was_running = factory_calls[0]
     assert was_running
@@ -831,7 +831,7 @@ async def test_grpc_over_mutual_tls_uses_existing_certificate_helpers(
             certfile=server_cert,
             keyfile=server_key,
             ca_certs=ca_cert,
-            cert_reqs='required',
+            client_cert_mode='required',
         ),
     )
 

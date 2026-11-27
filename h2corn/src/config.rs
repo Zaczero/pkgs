@@ -9,10 +9,11 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyString;
 use tokio_rustls::TlsAcceptor;
 
-use crate::h2_frame::DEFAULT_MAX_FRAME_SIZE;
 use crate::http::policy::RequestPolicies;
 use crate::http::types::ResponseHeaderKind;
 use crate::proxy_protocol::{ProxyProtocolMode, TrustedPeer};
+
+pub(crate) const DEFAULT_MAX_INBOUND_FRAME_SIZE: u32 = 0x0001_0000;
 
 /// Floor charged against the outbound response budget for one queued file
 /// segment.
@@ -81,8 +82,8 @@ impl Default for Http2Config {
             max_concurrent_streams: NonZeroU32::new(256).expect("non-zero"),
             max_header_list_size: None,
             max_header_block_size: None,
-            max_inbound_frame_size: NonZeroU32::new(DEFAULT_MAX_FRAME_SIZE as u32)
-                .expect("default HTTP/2 frame size is non-zero"),
+            max_inbound_frame_size: NonZeroU32::new(DEFAULT_MAX_INBOUND_FRAME_SIZE)
+                .expect("default HTTP/2 inbound frame size is non-zero"),
             initial_stream_window_size: NonZeroU32::new(8 << 20)
                 .expect("default stream window is non-zero"),
             initial_connection_window_size: NonZeroU32::new(8 << 20)

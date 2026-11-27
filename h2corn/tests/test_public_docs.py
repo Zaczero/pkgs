@@ -57,16 +57,19 @@ def _rendered_configuration() -> dict[str, _Anchors]:
 
 
 def _rendered_api() -> dict[str, _Anchors]:
-    import h2corn._types as public_types
+    import h2corn.types as public_types
 
-    parts: list[str] = []
-    for name in h2corn.__all__:
-        parts.append(f'<h2 id="h2corn.{name}">{name}</h2>')
+    parts: list[str] = [
+        f'<h2 id="h2corn.{name}">{name}</h2>' for name in h2corn.__all__
+    ]
+    for name in public_types.__all__:
+        parts.append(f'<h2 id="h2corn.types.{name}">{name}</h2>')
         value = getattr(public_types, name, None)
         annotations = getattr(value, '__annotations__', None)
         if annotations and hasattr(value, '__required_keys__'):
             parts.extend(
-                f'<h3 id="h2corn.{name}.{field}">{field}</h3>' for field in annotations
+                f'<h3 id="h2corn.types.{name}.{field}">{field}</h3>'
+                for field in annotations
             )
     parser = _Anchors()
     parser.feed(''.join(parts))
@@ -136,7 +139,7 @@ def test_rendered_api_gate_rejects_removed_export() -> None:
 def test_rendered_api_gate_rejects_removed_literal_typeddict_field() -> None:
     rendered = _rendered_api()
     page = rendered['api/index.html']
-    identifier = 'h2corn.HTTPExtensions.http.response.pathsend'
+    identifier = 'h2corn.types.HTTPExtensions.http.response.pathsend'
     page.ids.remove(identifier)
     with pytest.raises(AssertionError, match='TypedDict fields'):
         check_api(rendered=rendered)
@@ -401,14 +404,20 @@ def test_benchmark_table_does_not_claim_a_winner_without_a_comparator() -> None:
 
 
 def test_api_docs_partition_every_top_level_export_once() -> None:
+    import h2corn.types as public_types
+
     text = '\n'.join(
         path.read_text(encoding='utf-8') for path in (ROOT / 'docs/api').glob('*.md')
     )
     directives = re.findall(
-        r'^::: h2corn\.([A-Za-z_][A-Za-z0-9_]*)', text, re.MULTILINE
+        r'^::: (h2corn(?:\.types)?\.[A-Za-z_][A-Za-z0-9_]*)', text, re.MULTILINE
     )
-    assert set(directives) == set(h2corn.__all__)
-    assert len(directives) == len(h2corn.__all__)
+    expected = [
+        *(f'h2corn.{name}' for name in h2corn.__all__),
+        *(f'h2corn.types.{name}' for name in public_types.__all__),
+    ]
+    assert set(directives) == set(expected)
+    assert len(directives) == len(expected)
 
 
 # The accessible description restates the bars in words, which is the only form
@@ -418,7 +427,7 @@ _SPELLED_SECONDS = {10: 'ten', 30: 'thirty', 90: 'ninety', 100: 'one hundred'}
 
 
 def _operations_page() -> str:
-    return (ROOT / 'docs/deployment/operations.md').read_text(encoding='utf-8')
+    return (ROOT / 'docs/guide/operations.md').read_text(encoding='utf-8')
 
 
 def _gantt(text: str) -> tuple[str, list[tuple[str, str, tuple[str, ...], int, int]]]:
@@ -545,6 +554,7 @@ def _check_start_budget(text: str, config: h2corn.Config) -> None:
     # pin incidental representation. A budget at or below the timeout is the
     # reachable failure: systemd kills the worker part-way through lifespan.
     for budget in budgets:
+        assert config.timeout_lifespan_startup is not None
         assert budget > config.timeout_lifespan_startup, (
             f'TimeoutStartSec={budget}s does not cover '
             f'timeout_lifespan_startup={config.timeout_lifespan_startup}s'
@@ -582,7 +592,7 @@ def test_public_docstrings_match_behavior() -> None:
 
     import h2corn._config as config_module
     import h2corn._server as server_module
-    import h2corn._types as types_module
+    import h2corn.types as types_module
 
     for module in (h2corn, config_module, server_module, types_module):
         result = doctest.testmod(module, optionflags=doctest.ELLIPSIS)

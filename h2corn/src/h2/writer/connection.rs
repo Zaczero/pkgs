@@ -18,6 +18,9 @@ use crate::bridge::PayloadBytes;
 use crate::config::ServerConfig;
 use crate::error::H2CornError;
 use crate::h2::deadline::DeadlineQueue;
+use crate::h2::frame::{
+    self, ErrorCode, FramePayloadLen, PeerSettings, Settings, StreamId, WindowIncrement,
+};
 use crate::h2::writer::header_encode::HeaderEncodeState;
 use crate::h2::writer::ingress::{DrainedIngressWrites, WriterIngress};
 use crate::h2::writer::stream_state::{
@@ -31,9 +34,6 @@ use crate::h2::writer::{
     FRAME_BUFFER_CAPACITY, H2_OUTBOUND_DATA_FRAME_SIZE_TARGET, H2_OUTBOUND_RESPONSE_BYTE_CAPACITY,
     H2_WRITER_BUFFER_CAPACITY, ResponseClose, ResponseCloseBatch, WRITER_CHANNEL_CAPACITY,
     WindowTarget, WriterCommand, WriterCommandBatch,
-};
-use crate::h2_frame::{
-    self, ErrorCode, FramePayloadLen, PeerSettings, Settings, StreamId, WindowIncrement,
 };
 use crate::http::header::apply_default_response_headers;
 use crate::http::pathsend::FileStreamer;
@@ -227,9 +227,9 @@ impl<W: WriteTarget> WriterState<W> {
             response_closes: ResponseCloseBatch::new(),
             unflushed_closes: SmallVec::new(),
             input_credits: SmallVec::new(),
-            connection_send_window: i64::from(h2_frame::DEFAULT_WINDOW_SIZE),
-            initial_stream_send_window: i64::from(h2_frame::DEFAULT_WINDOW_SIZE),
-            peer_max_frame_size: FramePayloadLen::constant(h2_frame::DEFAULT_MAX_FRAME_SIZE),
+            connection_send_window: i64::from(frame::DEFAULT_WINDOW_SIZE),
+            initial_stream_send_window: i64::from(frame::DEFAULT_WINDOW_SIZE),
+            peer_max_frame_size: FramePayloadLen::constant(frame::DEFAULT_MAX_FRAME_SIZE),
             response_deadlines: DeadlineQueue::default(),
             dirty: false,
             flushing: false,
@@ -416,7 +416,7 @@ impl<W: WriteTarget> WriterState<W> {
                 error_code,
             } => {
                 self.frame_buf.clear();
-                h2_frame::append_rst_stream(&mut self.frame_buf, stream_id, error_code);
+                frame::append_rst_stream(&mut self.frame_buf, stream_id, error_code);
                 self.active = Some(ActiveOutput::Control {
                     written: 0,
                     input_credit: None,
@@ -434,7 +434,7 @@ impl<W: WriteTarget> WriterState<W> {
             },
             WriterCommand::StopRequest(stream_id) => {
                 self.frame_buf.clear();
-                h2_frame::append_rst_stream(&mut self.frame_buf, stream_id, ErrorCode::NO_ERROR);
+                frame::append_rst_stream(&mut self.frame_buf, stream_id, ErrorCode::NO_ERROR);
                 self.active = Some(ActiveOutput::Control {
                     written: 0,
                     input_credit: None,
@@ -442,7 +442,7 @@ impl<W: WriteTarget> WriterState<W> {
             },
             WriterCommand::SendSettingsAck => {
                 self.frame_buf.clear();
-                h2_frame::append_settings_ack(&mut self.frame_buf);
+                frame::append_settings_ack(&mut self.frame_buf);
                 self.active = Some(ActiveOutput::Control {
                     written: 0,
                     input_credit: None,
@@ -450,7 +450,7 @@ impl<W: WriteTarget> WriterState<W> {
             },
             WriterCommand::SendWindowUpdate { target, increment } => {
                 self.frame_buf.clear();
-                h2_frame::append_window_update(
+                frame::append_window_update(
                     &mut self.frame_buf,
                     match target {
                         WindowTarget::Connection => None,
@@ -465,7 +465,7 @@ impl<W: WriteTarget> WriterState<W> {
             },
             WriterCommand::PingAck(payload) => {
                 self.frame_buf.clear();
-                h2_frame::append_ping_ack(&mut self.frame_buf, payload);
+                frame::append_ping_ack(&mut self.frame_buf, payload);
                 self.active = Some(ActiveOutput::Control {
                     written: 0,
                     input_credit: None,
@@ -477,7 +477,7 @@ impl<W: WriteTarget> WriterState<W> {
                 debug,
             } => {
                 self.frame_buf.clear();
-                h2_frame::append_goaway(&mut self.frame_buf, last_stream_id, error_code, &debug);
+                frame::append_goaway(&mut self.frame_buf, last_stream_id, error_code, &debug);
                 self.active = Some(ActiveOutput::Control {
                     written: 0,
                     input_credit: None,
@@ -1111,6 +1111,17 @@ impl<W: WriteTarget> WriterState<W> {
         error_code: ErrorCode,
     ) -> Result<(), H2CornError> {
         self.retire_stream(stream_id);
+        if self.commands.iter().any(|command| {
+            matches!(
+                command,
+                WriterCommand::SendReset {
+                    stream_id: existing,
+                    ..
+                } if *existing == stream_id
+            )
+        }) {
+            return Ok(());
+        }
         self.queue_command(WriterCommand::SendReset {
             stream_id,
             error_code,
@@ -1126,7 +1137,7 @@ impl<W: WriteTarget> WriterState<W> {
         let delta = next
             .checked_sub(self.initial_stream_send_window)
             .expect("difference of admitted 31-bit settings fits i64");
-        let max = i64::from(h2_frame::MAX_FLOW_CONTROL_WINDOW);
+        let max = i64::from(frame::MAX_FLOW_CONTROL_WINDOW);
         if delta > 0
             && self.streams.values().any(|stream| {
                 i64::from(stream.send_window)
@@ -1178,7 +1189,7 @@ impl<W: WriteTarget> WriterState<W> {
             .connection_send_window
             .checked_add(i64::from(increment.get()))
             .ok_or(WindowOverflow)?;
-        if next > i64::from(h2_frame::MAX_FLOW_CONTROL_WINDOW) {
+        if next > i64::from(frame::MAX_FLOW_CONTROL_WINDOW) {
             return Err(WindowOverflow);
         }
         self.connection_send_window = next;
@@ -1207,7 +1218,7 @@ impl<W: WriteTarget> WriterState<W> {
 
 fn initial_settings(config: &ServerConfig) -> Settings {
     Settings {
-        header_table_size: Some(h2_frame::DEFAULT_HEADER_TABLE_SIZE as u32),
+        header_table_size: Some(frame::DEFAULT_HEADER_TABLE_SIZE as u32),
         enable_push: Some(false),
         max_concurrent_streams: Some(config.http2.max_concurrent_streams.get()),
         initial_window_size: Some(config.http2.initial_stream_window_size.get()),
@@ -1226,15 +1237,15 @@ pub(crate) async fn init_writer<W: WriteTarget>(
     settings: Option<PeerSettings>,
 ) -> Result<(WriterState<W>, H2WriterHandle), H2CornError> {
     let mut state = WriterState::new(writer, Arc::clone(&config));
-    h2_frame::append_settings(&mut state.frame_buf, initial_settings(&config));
+    frame::append_settings(&mut state.frame_buf, initial_settings(&config));
     let window = config.http2.initial_connection_window_size.get();
-    if window > h2_frame::DEFAULT_WINDOW_SIZE {
-        h2_frame::append_window_update(
+    if window > frame::DEFAULT_WINDOW_SIZE {
+        frame::append_window_update(
             &mut state.frame_buf,
             None,
             WindowIncrement::new(
                 window
-                    .checked_sub(h2_frame::DEFAULT_WINDOW_SIZE)
+                    .checked_sub(frame::DEFAULT_WINDOW_SIZE)
                     .expect("configured receive window exceeds initial credit"),
             )
             .expect("positive initial credit"),

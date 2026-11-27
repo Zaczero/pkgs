@@ -98,7 +98,7 @@ async def test_proxy_headers_are_ignored_from_untrusted_peer() -> None:
     config = Config(
         port=0,
         proxy_headers=True,
-        forwarded_allow_ips=('10.0.0.0/8',),
+        trusted_peers=('10.0.0.0/8',),
     )
     async with running_server(app, config) as server:
         port = server_port(server)
@@ -147,7 +147,7 @@ async def test_default_forwarded_fields_strip_unselected_trusted_headers() -> No
     config = Config(
         port=0,
         proxy_headers=True,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         port = server_port(server)
@@ -192,7 +192,7 @@ async def test_proxy_headers_strip_underscore_spellings(transport: str) -> None:
     config = Config(
         port=0,
         proxy_headers=True,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         port = server_port(server)
@@ -246,7 +246,7 @@ async def test_proxy_headers_infer_default_port_from_forwarded_scheme() -> None:
         port=0,
         proxy_headers=True,
         forwarded_fields=('for', 'proto', 'host'),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -291,7 +291,7 @@ async def test_proxy_headers_join_forwarded_prefix_and_root_path(
         root_path=root_path,
         proxy_headers=True,
         forwarded_fields=('prefix',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -323,7 +323,7 @@ async def test_proxy_headers_support_bracketed_ipv6_forwarded_values() -> None:
         port=0,
         proxy_headers=True,
         forwarded_fields=('forwarded',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -360,7 +360,7 @@ async def test_proxy_headers_support_mixed_case_forwarded_parameters() -> None:
         port=0,
         proxy_headers=True,
         forwarded_fields=('forwarded',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -396,7 +396,7 @@ async def test_forwarded_dialect_is_selected_without_x_family_fallback(
         port=0,
         proxy_headers=True,
         forwarded_fields=('forwarded',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -437,7 +437,7 @@ async def test_malformed_forwarded_keeps_defaults_and_does_not_apply_unselected_
         port=0,
         proxy_headers=True,
         forwarded_fields=('forwarded',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         port = server_port(server)
@@ -488,7 +488,7 @@ async def test_non_utf8_forwarded_keeps_transport_defaults(transport: str) -> No
         port=0,
         proxy_headers=True,
         forwarded_fields=('forwarded',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         port = server_port(server)
@@ -545,7 +545,7 @@ async def test_proxy_headers_walk_forwarded_for_through_trusted_hops() -> None:
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         # The edge proxy is trusted too, so the walk has to pass through it.
-        forwarded_allow_ips=('127.0.0.1', '198.51.100.7'),
+        trusted_peers=('127.0.0.1', '198.51.100.7'),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -586,7 +586,7 @@ async def test_proxy_headers_use_backend_facing_forwarded_hop() -> None:
         port=0,
         proxy_headers=True,
         forwarded_fields=('forwarded',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -631,7 +631,7 @@ async def test_proxy_headers_reject_repeated_forwarded_fields(
         port=0,
         proxy_headers=True,
         forwarded_fields=('forwarded',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     port = None
     async with running_server(app, config) as server:
@@ -683,7 +683,7 @@ async def test_proxy_headers_walk_x_forwarded_for_from_backend_facing_end() -> N
         port=0,
         proxy_headers=True,
         forwarded_fields=('for', 'proto', 'host'),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -718,7 +718,7 @@ async def test_proxy_headers_use_backend_facing_proto_and_host_tokens() -> None:
         port=0,
         proxy_headers=True,
         forwarded_fields=('proto', 'host'),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -754,7 +754,7 @@ async def test_proxy_headers_use_backend_facing_port_and_prefix_tokens() -> None
         root_path='/root',
         proxy_headers=True,
         forwarded_fields=('proto', 'host', 'port', 'prefix'),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -781,7 +781,7 @@ async def test_http1_requires_proxy_header_when_proxy_protocol_is_configured() -
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
     async with running_server(app, config) as server:
@@ -812,7 +812,7 @@ async def test_proxy_protocol_v1_rewrites_scope_from_trusted_peer() -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
     async with running_server(app, config) as server:
@@ -841,7 +841,7 @@ async def test_proxy_protocol_v1_rejects_overlong_header_line() -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
     async with running_server(app, config) as server:
@@ -877,7 +877,7 @@ async def test_proxy_protocol_v2_and_forwarded_headers_stack_cleanly() -> None:
         port=0,
         proxy_headers=True,
         forwarded_fields=('proto', 'host', 'prefix'),
-        forwarded_allow_ips=('127.0.0.1/32',),
+        trusted_peers=('127.0.0.1/32',),
         proxy_protocol='v2',
     )
     async with running_server(app, config) as server:
@@ -918,7 +918,7 @@ async def test_proxy_protocol_v2_zero_destination_keeps_bind_server_tuple() -> N
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
     async with running_server(app, config) as server:
@@ -961,7 +961,7 @@ async def test_proxy_protocol_v2_zero_destination_uses_actual_multi_bind_listene
     ports = (find_free_port(), find_free_port())
     config = Config(
         bind=tuple(f'127.0.0.1:{port}' for port in ports),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
     async with running_server(app, config):
@@ -998,7 +998,7 @@ async def test_proxy_protocol_v2_ignores_trailing_tlvs() -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
     async with running_server(app, config) as server:
@@ -1027,7 +1027,7 @@ async def test_proxy_protocol_v1_requires_header_in_strict_mode() -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
     async with running_server(app, config) as server:
@@ -1047,7 +1047,7 @@ async def test_proxy_protocol_v1_rejects_address_family_mismatch() -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
     async with running_server(app, config) as server:
@@ -1079,7 +1079,7 @@ async def test_untrusted_proxy_protocol_header_is_rejected() -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('10.0.0.0/8',),
+        trusted_peers=('10.0.0.0/8',),
         proxy_protocol='v1',
     )
     async with running_server(app, config) as server:
@@ -1112,7 +1112,7 @@ async def test_untrusted_proxy_protocol_configuration_fault_is_reported(
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('10.0.0.0/8',),
+        trusted_peers=('10.0.0.0/8',),
         proxy_protocol='v1',
     )
     async with running_server(app, config) as server:
@@ -1163,7 +1163,7 @@ async def test_proxy_v2_maximum_payload_followed_by_http() -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
     async with running_server(app, config) as server:
@@ -1190,7 +1190,7 @@ async def test_proxy_v2_maximum_payload_truncated() -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
     async with running_server(app, config) as server:
@@ -1228,7 +1228,7 @@ async def test_proxy_v2_local_and_proxy_minimums() -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1', '::1'),
+        trusted_peers=('127.0.0.1', '::1'),
         proxy_protocol='v2',
     )
     async with running_server(app, config) as server:
@@ -1272,7 +1272,7 @@ async def test_proxy_v2_ipv6_proxy_minimum_maps_exactly() -> None:
 
     config = Config(
         bind=('[::1]:0',),
-        forwarded_allow_ips=('::1',),
+        trusted_peers=('::1',),
         proxy_protocol='v2',
     )
     async with running_server(app, config) as server:
@@ -1312,7 +1312,7 @@ async def test_proxy_v2_invalid_version_family_transport(
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
     async with running_server(app, config) as server:
@@ -1358,7 +1358,7 @@ async def test_proxy_v2_prefix_split_at_every_boundary(split_at: int) -> None:
 
     config = Config(
         port=0,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
     async with running_server(app, config) as server:

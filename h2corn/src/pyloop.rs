@@ -47,7 +47,9 @@ use tokio::task::AbortHandle;
 use crate::app_call::AppCallArgs;
 use crate::bridge::ReadyNone;
 use crate::error::H2CornError;
-pub(crate) use crate::pyloop::future::{ResolveOp, ResolvePayload, RustFuture, new_rust_future};
+pub(crate) use crate::pyloop::future::{
+    CancelTicket, ResolveOp, ResolvePayload, RustFuture, new_rust_future,
+};
 pub(crate) use crate::pyloop::slot::{SlotFuture, TaskSlot};
 use crate::runtime::{AppRuntimeHandle, RequestTaskGuard};
 
@@ -731,7 +733,7 @@ impl Drop for ShardThread {
     }
 }
 
-fn panic_message(panic: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
     panic.downcast_ref::<String>().map_or_else(
         || {
             panic.downcast_ref::<&'static str>().map_or_else(
@@ -863,7 +865,7 @@ where
     Arc::clone(&slot).wait(shard)
 }
 
-struct CatchUnwindFuture<F>(F);
+pub(crate) struct CatchUnwindFuture<F>(pub(crate) F);
 
 impl<F: Future> Future for CatchUnwindFuture<F> {
     type Output = Result<F::Output, Box<dyn Any + Send>>;

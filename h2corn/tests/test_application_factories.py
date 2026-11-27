@@ -1,11 +1,13 @@
+from __future__ import annotations
+
 import asyncio
 import socket
 import threading
 import weakref
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
-from h2corn import ApplicationFactory, Config, Server
+from h2corn import Config, Server
 
 from tests._support import (
     HANG_BOUND,
@@ -14,6 +16,9 @@ from tests._support import (
     stop_serving,
     wait_for_server,
 )
+
+if TYPE_CHECKING:
+    from h2corn.types import ApplicationFactory
 
 pytestmark = pytest.mark.asyncio
 
@@ -152,7 +157,7 @@ async def test_factory_failures_are_fatal_under_auto_lifespan(result) -> None:
     with pytest.raises(error, match=match):
         await server.serve()
     assert server.addresses == ()
-    assert not server.releasing
+    assert not server.is_draining
 
 
 async def test_factory_shutdown_preserves_tasks_on_borrowed_primary_loop() -> None:
@@ -200,7 +205,7 @@ async def test_startup_failure_is_published_before_primary_cleanup_settles() -> 
 
     server = Server(
         create_app,
-        Config(port=0, lifespan='on', timeout_lifespan_startup=0, access_log=False),
+        Config(port=0, lifespan='on', timeout_lifespan_startup=None, access_log=False),
         factory=True,
     )
     ready = asyncio.create_task(server.wait_started())
@@ -280,8 +285,8 @@ async def test_failed_factory_startup_retains_peer_cleanup_without_readiness() -
             port=0,
             loop_threads=3,
             lifespan='on',
-            timeout_lifespan_startup=0,
-            timeout_lifespan_shutdown=0,
+            timeout_lifespan_startup=None,
+            timeout_lifespan_shutdown=None,
             access_log=False,
         ),
         factory=True,
@@ -295,7 +300,7 @@ async def test_failed_factory_startup_retains_peer_cleanup_without_readiness() -
         with pytest.raises(RuntimeError, match='peer failed'):
             await ready
         assert await asyncio.to_thread(cleanup_started.wait, HANG_BOUND)
-        assert server.releasing
+        assert server.is_draining
         assert server.addresses == ()
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', ports[0]))
@@ -315,7 +320,7 @@ async def test_failed_factory_startup_retains_peer_cleanup_without_readiness() -
             ready.cancel()
     assert primary_closed.is_set()
     assert all(loop.is_closed() for loop in loops if loop is not main_loop)
-    assert not server.releasing
+    assert not server.is_draining
     assert next_ready is not None
     assert not next_ready.done()
     serving_again = asyncio.create_task(server.serve())

@@ -1,7 +1,7 @@
 use bytes::BytesMut;
 
+use crate::h2::frame;
 use crate::h2::writer::ENCODED_HEADER_BLOCK_CAPACITY;
-use crate::h2_frame;
 use crate::hpack::Encoder;
 use crate::http::digits;
 use crate::http::types::{
@@ -20,7 +20,7 @@ macro_rules! common_status_hpack_index_match {
     };
 }
 
-const LOCAL_ENCODER_TABLE_SIZE: usize = h2_frame::DEFAULT_HEADER_TABLE_SIZE;
+const LOCAL_ENCODER_TABLE_SIZE: usize = frame::DEFAULT_HEADER_TABLE_SIZE;
 
 pub(super) struct HeaderEncodeState {
     encoder: Encoder,

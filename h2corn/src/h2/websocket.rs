@@ -6,8 +6,8 @@ use tokio::sync::mpsc;
 use crate::bridge::HttpOutboundEvent;
 use crate::error::{H2CornError, H2Error};
 use crate::h2::H2WriterHandle;
+use crate::h2::frame::{ErrorCode, StreamId};
 use crate::h2::http::H2HttpTransport;
-use crate::h2_frame::{ErrorCode, StreamId};
 use crate::http::app::AdmittedHttpOutboundEvent;
 use crate::http::response::{
     HttpResponseTransport, ResponseAction, ResponseActions, ResponseBytePermit,

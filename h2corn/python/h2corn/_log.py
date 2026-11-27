@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-LogFormat = Literal['text', 'json']
+    from h2corn.types import LogFormat
 
 
 class Event(Enum):

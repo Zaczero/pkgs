@@ -7,13 +7,14 @@ hide:
 # Benchmarks
 
 **h2corn delivered 9.9–35× the throughput of the compared servers** in the
-one-worker HTTP/1.1 GET comparison. All serve the same Starlette application
-over loopback; h2corn uses its profile-guided release wheel.
+one-worker HTTP/1.1 GET comparison. All serve the same
+[Starlette](https://www.starlette.io/) application over loopback; h2corn uses
+its profile-guided release wheel.
 
-**Connect on h2corn delivered 1.1–2.1× the throughput of grpc.aio** in seven
-of eight gRPC workloads. Upload remained inconclusive. These
-compare complete stacks using common Python handlers and protobuf codecs,
-not the host server in isolation.
+**Connect on h2corn delivered 1.1–2.1× the throughput of
+[grpc.aio](https://grpc.io/docs/languages/python/)** in seven of eight gRPC
+workloads. Upload remained inconclusive. These compare complete stacks using
+common Python handlers and protobuf codecs, not the host server in isolation.
 
 --8<-- "bench/results/_generated/benchmark-results.md"
 
@@ -66,7 +67,8 @@ one-percent buckets.
 U0, U32, and U64K are unary calls with 0-byte, 32-byte, and 64 KiB payloads.
 Upload and Download transfer sixteen 64 KiB messages per RPC; Duplex exchanges
 64 messages of 256 bytes in each direction. TLS rows repeat U32 and Duplex.
-The grpclib comparison covers U32, U64K, and Duplex.
+The [grpclib](https://github.com/vmagamedov/grpclib) comparison covers U32,
+U64K, and Duplex.
 
 ### Known gRPC failures {#grpc-qualification}
 

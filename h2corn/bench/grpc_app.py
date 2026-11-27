@@ -370,7 +370,7 @@ async def serve(args: argparse.Namespace) -> None:
                 lifespan='on',
                 loop='asyncio',
                 access_log=False,
-                max_concurrent_streams=256,
+                h2_max_concurrent_streams=256,
                 certfile=args.cert / 'cert.pem' if args.cert else None,
                 keyfile=args.cert / 'key.pem' if args.cert else None,
             )

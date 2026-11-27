@@ -1,4 +1,5 @@
 mod deadline;
+pub(crate) mod frame;
 mod http;
 mod request;
 mod state;
@@ -22,6 +23,10 @@ use tokio::time::{Instant as TokioInstant, sleep_until, timeout_at};
 
 use crate::async_util::with_optional_timeout;
 use crate::error::{ErrorExt as _, ErrorKind, H2CornError, H2Error};
+use crate::h2::frame::{
+    ErrorCode, FrameFlags, FrameHeader, FrameRead, FrameReadError, FrameType, HandledFrameKind,
+    PeerSettings, RawFrame, StreamId, WindowIncrement,
+};
 use crate::h2::http::spawn_request_stream;
 use crate::h2::request::{
     HeaderBlockFragment, HeaderBlockTarget, PendingHeaderBlock, RequestHeadError,
@@ -34,10 +39,6 @@ use crate::h2::state::{
 };
 use crate::h2::writer::{
     H2WriterHandle, ResponseClose, WindowOverflow, WindowTarget, WriterState, init_writer,
-};
-use crate::h2_frame::{
-    self, ErrorCode, FrameFlags, FrameHeader, FrameRead, FrameReadError, FrameType,
-    HandledFrameKind, PeerSettings, RawFrame, StreamId, WindowIncrement,
 };
 use crate::hpack::DecoderError;
 use crate::http::body::RequestBodyProgress;
@@ -717,7 +718,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static + WriteTarget,
 {
-    let mut reader = h2_frame::BufferedConnectionReader::with_buffer(reader, upgraded.buffer);
+    let mut reader = frame::BufferedConnectionReader::with_buffer(reader, upgraded.buffer);
     with_optional_timeout(
         connection.config.timeout_handshake,
         read_h2_preface(&mut reader),
@@ -737,7 +738,7 @@ where
 }
 
 pub(crate) fn serve_connection<R, W>(
-    reader: h2_frame::BufferedConnectionReader<R>,
+    reader: frame::BufferedConnectionReader<R>,
     writer: W,
     context: ConnectionContext,
     shutdown: watch::Receiver<ShutdownState>,
@@ -753,7 +754,7 @@ where
 }
 
 async fn drive_connection<R, W>(
-    reader: h2_frame::BufferedConnectionReader<R>,
+    reader: frame::BufferedConnectionReader<R>,
     writer: W,
     context: ConnectionContext,
     shutdown: watch::Receiver<ShutdownState>,
@@ -767,7 +768,7 @@ where
 }
 
 async fn start_h2_connection<R, W>(
-    reader: h2_frame::BufferedConnectionReader<R>,
+    reader: frame::BufferedConnectionReader<R>,
     writer: W,
     context: ConnectionContext,
     shutdown: watch::Receiver<ShutdownState>,
@@ -1364,27 +1365,7 @@ where
                 reset_stream,
                 error,
             } => {
-                // RFC 9113 6.3 makes a wrong-length PRIORITY a stream error,
-                // but 6.4 forbids sending RST_STREAM for an idle stream and
-                // requires a peer that receives one to fail the connection. An
-                // idle stream therefore has to be answered at connection
-                // scope; the sibling WINDOW_UPDATE and RST_STREAM paths below
-                // resolve the same conflict the same way.
-                if let Some(stream_id) =
-                    reset_stream.filter(|stream_id| state.receive_state(*stream_id).is_some())
-                {
-                    state.peer_failure(H2PeerFailure::stream(
-                        stream_id,
-                        ErrorCode::FRAME_SIZE_ERROR,
-                    ))?;
-                } else {
-                    // Through `peer_failure` rather than writing GOAWAY here:
-                    // that path owns the fatal linger and stops the connection,
-                    // where writing the frame directly left the loop running to
-                    // emit a second, contradictory `GOAWAY(NO_ERROR)` after the
-                    // error one.
-                    state.peer_failure(H2PeerFailure::frame_size(error))?;
-                }
+                handle_frame_length_exceeded(state, reset_stream, error)?;
             },
             IngestEvent::Deadline(deadline) => match deadline {
                 ConnectionDeadline::Drain(_) | ConnectionDeadline::KeepAlive(_) => {
@@ -1427,6 +1408,47 @@ where
                 if advance_connection_with_peer_frame(state, frame)? {
                     stop_after_flush = true;
                 }
+                // Drain any additional complete frames already sitting in the
+                // read buffer before re-entering `tokio::select!` and
+                // recomputing deadlines. Bounded by `MAX_CONSECUTIVE_PEER_FRAMES`
+                // and shutdown visibility to preserve fairness and cancellation.
+                while !(stop_after_flush
+                    || state.should_stop()
+                    || consecutive_peer_frames >= MAX_CONSECUTIVE_PEER_FRAMES
+                    || (state.drain_state.server_deadline().is_none()
+                        && state.shutdown.has_changed().unwrap_or(false)))
+                {
+                    match state
+                        .reader
+                        .try_read_buffered_frame(state.local_max_frame_size.as_usize())
+                    {
+                        Ok(Some(buffered_frame)) => {
+                            consecutive_peer_frames = consecutive_peer_frames
+                                .checked_add(1)
+                                .expect("peer-frame turns are bounded by their fairness quantum");
+                            if advance_connection_with_peer_frame(state, buffered_frame)? {
+                                stop_after_flush = true;
+                            }
+                        },
+                        Ok(None) => break,
+                        Err(err) => {
+                            match map_frame_ingest_result(Err(err))? {
+                                IngestEvent::FrameLengthExceeded {
+                                    reset_stream,
+                                    error,
+                                } => handle_frame_length_exceeded(state, reset_stream, error)?,
+                                IngestEvent::Continue
+                                | IngestEvent::ShutdownChanged
+                                | IngestEvent::Frame(_)
+                                | IngestEvent::PeerClosed
+                                | IngestEvent::Deadline(_) => {
+                                    unreachable!("error mapping only produces FrameLengthExceeded")
+                                },
+                            }
+                            break;
+                        },
+                    }
+                }
             },
         }
 
@@ -1437,6 +1459,37 @@ where
             yield_now().await;
             consecutive_peer_frames = 0;
         }
+    }
+}
+
+fn handle_frame_length_exceeded<R, W>(
+    state: &mut H2ConnectionState<R, W>,
+    reset_stream: Option<StreamId>,
+    error: H2Error,
+) -> Result<(), H2CornError>
+where
+    W: WriteTarget,
+{
+    // RFC 9113 6.3 makes a wrong-length PRIORITY a stream error,
+    // but 6.4 forbids sending RST_STREAM for an idle stream and
+    // requires a peer that receives one to fail the connection. An
+    // idle stream therefore has to be answered at connection
+    // scope; the sibling WINDOW_UPDATE and RST_STREAM paths below
+    // resolve the same conflict the same way.
+    if let Some(stream_id) =
+        reset_stream.filter(|stream_id| state.receive_state(*stream_id).is_some())
+    {
+        state.peer_failure(H2PeerFailure::stream(
+            stream_id,
+            ErrorCode::FRAME_SIZE_ERROR,
+        ))
+    } else {
+        // Through `peer_failure` rather than writing GOAWAY here:
+        // that path owns the fatal linger and stops the connection,
+        // where writing the frame directly left the loop running to
+        // emit a second, contradictory `GOAWAY(NO_ERROR)` after the
+        // error one.
+        state.peer_failure(H2PeerFailure::frame_size(error))
     }
 }
 
@@ -1652,16 +1705,12 @@ fn validate_settings_frame(frame: &RawFrame) -> Result<SettingsFrame, H2PeerFail
         }
         return Ok(SettingsFrame::Ack);
     }
-    if !frame
-        .payload
-        .len()
-        .is_multiple_of(h2_frame::SETTING_ENTRY_LEN)
-    {
+    if !frame.payload.len().is_multiple_of(frame::SETTING_ENTRY_LEN) {
         return Err(H2PeerFailure::frame_size(
             H2Error::SettingsPayloadLengthInvalid,
         ));
     }
-    h2_frame::parse_settings_payload(frame.payload.as_ref())
+    frame::parse_settings_payload(frame.payload.as_ref())
         .map(SettingsFrame::Update)
         .map_err(|err| H2PeerFailure::protocol(H2Error::invalid_peer_settings(err)))
 }
@@ -1725,7 +1774,7 @@ fn validate_window_update_frame(frame: &RawFrame) -> Result<WindowUpdateFrame, H
         ));
     };
     let stream_id = frame.header.stream_id;
-    WindowIncrement::new(u32::from_be_bytes(raw) & h2_frame::MAX_FLOW_CONTROL_WINDOW).map_or_else(
+    WindowIncrement::new(u32::from_be_bytes(raw) & frame::MAX_FLOW_CONTROL_WINDOW).map_or_else(
         || {
             Err(stream_id.map_or_else(
                 || H2PeerFailure::protocol(H2Error::WindowUpdateIncrementZero),
@@ -2229,7 +2278,7 @@ mod tests {
         peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
         let (shutdown, shutdown_rx) = watch::channel(ShutdownState::Running);
         let mut state = H2ConnectionState::new(
-            h2_frame::BufferedConnectionReader::new(input),
+            frame::BufferedConnectionReader::new(input),
             handle,
             output,
             context,
@@ -2358,7 +2407,7 @@ mod tests {
         let (_peer, input) = duplex(256);
         let (_shutdown, shutdown_rx) = watch::channel(ShutdownState::Running);
         let mut state = H2ConnectionState::new(
-            h2_frame::BufferedConnectionReader::new(input),
+            frame::BufferedConnectionReader::new(input),
             handle,
             output,
             context,
@@ -2377,12 +2426,12 @@ mod tests {
                 8 << 20,
             ),
         );
-        let budget = ResponseByteBudget::new(32 * 1024);
+        let budget = ResponseByteBudget::new(48 * 1024);
         let mut commands = WriterCommandBatch::new();
         commands.push_back(WriterCommand::SendData {
             stream_id: failed,
-            data: bytes::Bytes::from(vec![b'x'; 32 * 1024]).into(),
-            credit: budget.acquire(32 * 1024).await.unwrap(),
+            data: bytes::Bytes::from(vec![b'x'; 48 * 1024]).into(),
+            credit: budget.acquire(48 * 1024).await.unwrap(),
             end_stream: false,
         });
         state
@@ -2400,7 +2449,7 @@ mod tests {
             .application_failed();
         prepare_connection_egress(&mut state).await.unwrap();
         assert!(!state.streams.contains_key(&failed));
-        budget.try_acquire(32 * 1024).unwrap_err();
+        budget.try_acquire(48 * 1024).unwrap_err();
 
         state.writer.register_stream(sibling, None);
         let mut commands = WriterCommandBatch::new();
@@ -2437,7 +2486,7 @@ mod tests {
         );
         prepare_connection_egress(&mut state).await.unwrap();
         let output = gate.lock().bytes.clone();
-        let mut reader = h2_frame::BufferedConnectionReader::new(output.as_slice());
+        let mut reader = frame::BufferedConnectionReader::new(output.as_slice());
         let mut frames = Vec::new();
         while let Some(frame) = reader.read_frame(16 * 1024).await.unwrap() {
             let FrameRead::Handled(frame, _) = frame else {
@@ -2445,24 +2494,27 @@ mod tests {
             };
             frames.push(frame);
         }
-        assert_eq!(frames.len(), 4);
+        assert_eq!(frames.len(), 5);
         assert_eq!(frames[0].header.frame_type, FrameType::DATA);
         assert_eq!(frames[0].header.stream_id, Some(failed));
         assert_eq!(frames[0].payload.as_ref(), &[b'x'; 16 * 1024]);
-        assert_eq!(frames[1].header.frame_type, FrameType::RST_STREAM);
+        assert_eq!(frames[1].header.frame_type, FrameType::DATA);
         assert_eq!(frames[1].header.stream_id, Some(failed));
+        assert_eq!(frames[1].payload.as_ref(), &[b'x'; 16 * 1024]);
+        assert_eq!(frames[2].header.frame_type, FrameType::RST_STREAM);
+        assert_eq!(frames[2].header.stream_id, Some(failed));
         assert_eq!(
-            frames[1].payload.as_ref(),
+            frames[2].payload.as_ref(),
             ErrorCode::INTERNAL_ERROR.to_be_bytes()
         );
-        assert_eq!(frames[2].header.frame_type, FrameType::HEADERS);
-        assert_eq!(frames[2].header.stream_id, Some(sibling));
-        assert_eq!(frames[2].payload.as_ref(), &[0x88]);
-        assert_eq!(frames[3].header.frame_type, FrameType::DATA);
+        assert_eq!(frames[3].header.frame_type, FrameType::HEADERS);
         assert_eq!(frames[3].header.stream_id, Some(sibling));
-        assert!(frames[3].header.flags.contains(FrameFlags::END_STREAM));
-        assert_eq!(frames[3].payload.as_ref(), b"sibling");
-        budget.try_acquire(32 * 1024).unwrap();
+        assert_eq!(frames[3].payload.as_ref(), &[0x88]);
+        assert_eq!(frames[4].header.frame_type, FrameType::DATA);
+        assert_eq!(frames[4].header.stream_id, Some(sibling));
+        assert!(frames[4].header.flags.contains(FrameFlags::END_STREAM));
+        assert_eq!(frames[4].payload.as_ref(), b"sibling");
+        budget.try_acquire(48 * 1024).unwrap();
     }
 
     #[expect(
@@ -2496,7 +2548,7 @@ mod tests {
         let (_peer, input) = duplex(256);
         let (_shutdown, shutdown_rx) = watch::channel(ShutdownState::Running);
         let mut state = H2ConnectionState::new(
-            h2_frame::BufferedConnectionReader::new(input),
+            frame::BufferedConnectionReader::new(input),
             handle,
             output,
             context,
@@ -2558,12 +2610,12 @@ mod tests {
                 .expect("complete HTTP/2 header");
             let len = u32::from_be_bytes([0, a, b, c]) as usize;
             let (payload, rest) = rest.split_at_checked(len).expect("complete HTTP/2 payload");
-            let stream_id = u32::from_be_bytes([s0, s1, s2, s3]) & h2_frame::STREAM_ID_MASK;
+            let stream_id = u32::from_be_bytes([s0, s1, s2, s3]) & frame::STREAM_ID_MASK;
 
             if frame_type == 8 && len == 4 {
                 let increment =
                     u32::from_be_bytes(payload.try_into().expect("four-byte window update"))
-                        & h2_frame::MAX_FLOW_CONTROL_WINDOW;
+                        & frame::MAX_FLOW_CONTROL_WINDOW;
                 updates.push((stream_id, increment));
             }
 

@@ -607,7 +607,7 @@ async def test_content_length_mismatch_is_rejected() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'unreachable'})
 
-    config = Config(port=0, max_request_body_size=0)
+    config = Config(port=0, max_request_body_size=None)
     async with running_server(app, config) as server:
         kind, detail = await _h2_expect_error(
             port=server_port(server),
@@ -1115,7 +1115,7 @@ async def test_max_concurrent_stream_limit_is_enforced() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'hello'})
 
-    config = Config(port=0, max_concurrent_streams=1)
+    config = Config(port=0, h2_max_concurrent_streams=1)
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1213,7 +1213,7 @@ async def test_closed_stream_backlog_does_not_consume_concurrency_quota() -> Non
 
     config = Config(
         port=0,
-        max_concurrent_streams=1,
+        h2_max_concurrent_streams=1,
         access_log=False,
         lifespan='off',
         timeout_keep_alive=0.05,
@@ -1279,7 +1279,7 @@ async def test_closed_stream_backlog_does_not_consume_concurrency_quota() -> Non
                 )
 
             # One retained generation plus one just-closed pending app is the
-            # explicit work budget at max_concurrent_streams=1. A third stream
+            # explicit work budget at h2_max_concurrent_streams=1. A third stream
             # is refused even though neither predecessor is protocol-active.
             third = conn.get_next_available_stream_id()
             conn.send_headers(
@@ -1336,7 +1336,7 @@ async def test_keep_alive_bounds_post_response_app_with_retained_body_backlog() 
 
     config = Config(
         port=0,
-        max_concurrent_streams=1,
+        h2_max_concurrent_streams=1,
         access_log=False,
         lifespan='off',
         timeout_keep_alive=0.1,
@@ -1444,7 +1444,7 @@ async def test_server_settings_advertise_header_list_size() -> None:
 
     config = Config(
         port=0,
-        max_concurrent_streams=456,
+        h2_max_concurrent_streams=456,
         h2_max_header_list_size=123_456,
     )
     async with running_server(app, config) as server:
@@ -2381,7 +2381,7 @@ async def test_h2_response_stall_policies_are_owned_per_stream() -> None:
 
     config = Config(
         port=0,
-        h2_timeout_response_stall=0,
+        h2_timeout_response_stall=None,
         request_policies=(
             RequestPolicy(
                 path='/finite',
@@ -2702,7 +2702,7 @@ async def test_h2_backlogged_small_body_frames_are_coalesced_without_early_credi
 
             release.set()
             await asyncio.wait_for(completed.wait(), timeout=3)
-            assert body_event_sizes == ([1] * 32) + [8]
+            assert body_event_sizes == [32, 8]
         finally:
             release.set()
             writer.close()

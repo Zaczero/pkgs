@@ -184,7 +184,7 @@ async def test_cancelled_startup_releases_public_caller_before_lifespan_cleanup(
 
     retained_generation = server._generation
     assert retained_generation is not None
-    assert server.releasing is True
+    assert server.is_draining is True
     assert not retained_generation.released.done()
     with pytest.raises(RuntimeError, match='still releasing a previous serve'):
         await server.serve()
@@ -243,13 +243,13 @@ async def test_startup_timeout_returns_before_retained_lifespan_cleanup() -> Non
 
     generation = server._generation
     assert generation is not None
-    assert server.releasing is True
+    assert server.is_draining is True
     assert not generation.released.done()
 
     release_cleanup.set()
     with pytest.raises(RuntimeError, match='lifespan startup timed out'):
         await asyncio.wait_for(asyncio.shield(generation.released), timeout=2)
-    assert server.releasing is False
+    assert server.is_draining is False
     await assert_serve_reusable(server)
 
 
@@ -297,13 +297,13 @@ async def test_shutdown_timeout_returns_before_retained_lifespan_cleanup() -> No
 
     generation = server._generation
     assert generation is not None
-    assert server.releasing is True
+    assert server.is_draining is True
     assert not generation.released.done()
 
     release_cleanup.set()
     with pytest.raises(RuntimeError, match='lifespan shutdown timed out'):
         await asyncio.wait_for(asyncio.shield(generation.released), timeout=2)
-    assert server.releasing is False
+    assert server.is_draining is False
     await assert_serve_reusable(server)
 
 
@@ -319,7 +319,7 @@ async def test_embedded_serve_rejects_pidfile_across_privilege_drop(
     pid = tmp_path / 'h2corn.pid'
     server = Server(
         app,
-        Config(bind=('127.0.0.1:0',), pid=pid, access_log=False, **identity),
+        Config(bind=('127.0.0.1:0',), pidfile=pid, access_log=False, **identity),
     )
 
     def reject_privilege_drop(_identity) -> None:
@@ -665,7 +665,7 @@ async def test_shutdown_waits_for_cancelled_request_cleanup_before_reuse() -> No
     with pytest.raises(RuntimeError, match='requests still running'):
         await asyncio.wait_for(serving, timeout=2)
     assert not cleanup_done.is_set(), 'the app is still cleaning up'
-    assert server.releasing is True
+    assert server.is_draining is True
 
     # The generation still owns the app, its shards and its lifespan, so
     # reuse stays blocked until it has really let go.
@@ -680,7 +680,7 @@ async def test_shutdown_waits_for_cancelled_request_cleanup_before_reuse() -> No
     await asyncio.wait_for(cleanup_done.wait(), timeout=5)
     await asyncio.wait_for(asyncio.shield(generation.released), timeout=5)
     await asyncio.gather(request, return_exceptions=True)
-    assert server.releasing is False
+    assert server.is_draining is False
 
     await assert_serve_reusable(server)
 
@@ -741,7 +741,7 @@ async def test_lifespan_shutdown_runs_only_after_request_releases_the_app() -> N
     with pytest.raises(RuntimeError, match='requests still running'):
         await asyncio.wait_for(serving, timeout=2)
 
-    assert server.releasing is True
+    assert server.is_draining is True
     assert order == [], 'nothing may have shut down while the request runs'
     with pytest.raises(RuntimeError, match='still releasing a previous serve'):
         await server.serve()
@@ -752,7 +752,7 @@ async def test_lifespan_shutdown_runs_only_after_request_releases_the_app() -> N
     await asyncio.wait_for(asyncio.shield(generation.released), timeout=5)
     await asyncio.gather(request, return_exceptions=True)
     assert order == ['request-cleanup-done', 'lifespan-shutdown']
-    assert server.releasing is False
+    assert server.is_draining is False
     await assert_serve_reusable(server)
 
 
@@ -2062,7 +2062,7 @@ async def test_server_serve_writes_and_cleans_up_pid_file(tmp_path: Path) -> Non
         await send({'type': 'http.response.body', 'body': b'pid'})
 
     pid_path = tmp_path / 'h2corn.pid'
-    config = Config(pid=pid_path, port=0)
+    config = Config(pidfile=pid_path, port=0)
     async with running_server(app, config):
         assert pid_path.read_text() == f'{os.getpid()}\n'
 
@@ -2194,7 +2194,7 @@ async def test_worker_supervisor_writes_and_cleans_up_pid_file(
             await send({'type': 'http.response.body', 'body': b'pidfile'})
         """,
         workers=1,
-        extra_args=['--pid', str(pid_path)],
+        extra_args=['--pidfile', str(pid_path)],
     )
 
     try:
@@ -2404,12 +2404,12 @@ async def test_max_requests_jitter_applied_once(
     def rng_must_not_run(*_args: object) -> int:
         raise AssertionError('zero budget or zero jitter must not draw randomness')
 
-    assert spawn_with(Config(workers=1, max_requests=0), rng_must_not_run) != -1
-    assert captured_configs[-1].max_requests == 0
+    assert spawn_with(Config(workers=1, max_requests=None), rng_must_not_run) != -1
+    assert captured_configs[-1].max_requests is None
     # A nonzero jitter without a budget is rejected at configuration ingress,
     # so no worker path can draw randomness for that illegal state.
     with pytest.raises(ValueError, match='jitter requires max_requests'):
-        Config(workers=1, max_requests=0, max_requests_jitter=7)
+        Config(workers=1, max_requests=None, max_requests_jitter=7)
     assert (
         spawn_with(
             Config(workers=1, max_requests=11, max_requests_jitter=0), rng_must_not_run

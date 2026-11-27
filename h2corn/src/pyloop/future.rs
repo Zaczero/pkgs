@@ -5,6 +5,7 @@
 //! which invokes the stored done-callbacks directly.
 
 use std::fmt::{self, Formatter};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{mem, ptr};
 
@@ -60,11 +61,17 @@ impl ResolvePayload {
     }
 }
 
+/// Cancellation target for a shared persistent waiter keyed by ticket.
+pub(crate) trait CancelTicket: Send + Sync {
+    fn cancel(&self, ticket: u64);
+}
+
 type Callbacks = SmallVec<[(Py<PyAny>, Py<PyAny>); 1]>;
 
 enum Cancellation {
     Task(AbortHandle),
     Registration(FinishedRegistration),
+    Ticket(Arc<dyn CancelTicket>, u64),
 }
 
 impl Cancellation {
@@ -72,6 +79,7 @@ impl Cancellation {
         match self {
             Self::Task(handle) => handle.abort(),
             Self::Registration(registration) => drop(registration),
+            Self::Ticket(target, ticket) => target.cancel(ticket),
         }
     }
 }
@@ -132,6 +140,22 @@ impl RustFuture {
             FutureState::Cancelled { .. } => {
                 drop(state);
                 handle.abort();
+            },
+            FutureState::Ready(_) | FutureState::Failed(_) => {},
+        }
+    }
+
+    /// Attach a ticketed cancellation target for a persistent waiter.
+    pub(crate) fn set_cancel_ticket(&self, target: Arc<dyn CancelTicket>, ticket: u64) {
+        let mut state = self.state.lock();
+        match &mut *state {
+            FutureState::Pending { cancellation, .. } => {
+                debug_assert!(cancellation.is_none(), "future waiter is installed once");
+                *cancellation = Some(Cancellation::Ticket(target, ticket));
+            },
+            FutureState::Cancelled { .. } => {
+                drop(state);
+                target.cancel(ticket);
             },
             FutureState::Ready(_) | FutureState::Failed(_) => {},
         }

@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable
     from typing import Any
 
-    from h2corn._types import (
+    from h2corn.types import (
         Application,
         ApplicationFactory,
         FrameworkASGIApp,

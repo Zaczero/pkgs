@@ -16,13 +16,28 @@ hide:
 
 Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, and gRPC.
 
-Up to **35× the throughput** of the compared Uvicorn, Hypercorn, and Gunicorn
-configurations in a one-worker GET test. [Explore the benchmarks](benchmarks.md).
+Up to **35× the throughput** of the compared [Uvicorn](https://www.uvicorn.org/),
+[Hypercorn](https://hypercorn.readthedocs.io/), and
+[Gunicorn](https://gunicorn.org/) configurations in a one-worker GET test.
+[Explore the benchmarks](benchmarks.md).
 
-[Get started :material-arrow-right:](quickstart.md){ .md-button .md-button--primary }
+[Get started :material-arrow-right:](installation.md){ .md-button .md-button--primary }
+[Quickstart](quickstart.md){ .md-button }
 [User guide](guide/index.md){ .md-button }
 
 </div>
+
+=== "uv"
+
+    ```bash
+    uv add h2corn
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install h2corn
+    ```
 
 <span id="why-h2corn"></span>
 
@@ -66,8 +81,10 @@ configurations in a one-worker GET test. [Explore the benchmarks](benchmarks.md)
 ## Benchmarks
 
 In a one-worker HTTP/1.1 GET benchmark, h2corn delivered **9.9–35× the
-throughput** of the compared Uvicorn, Hypercorn, and Gunicorn configurations.
-All four served the same Starlette application using standard asyncio.
+throughput** of the compared [Uvicorn](https://www.uvicorn.org/),
+[Hypercorn](https://hypercorn.readthedocs.io/), and
+[Gunicorn](https://gunicorn.org/) configurations. All four served the same
+[Starlette](https://www.starlette.io/) application using standard asyncio.
 
 <picture>
   <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-narrow.svg">

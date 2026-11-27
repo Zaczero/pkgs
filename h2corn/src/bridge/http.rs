@@ -6,17 +6,21 @@ use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyWeakrefReference};
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Notify, mpsc};
 
 use crate::bridge::{
-    EventSource, HttpInboundEvent, Requeueable, build_http_inbound_event,
+    EventSource, HttpInboundEvent, ReceiveDriver, build_http_inbound_event,
     build_http_inbound_event_ref, parse_http_outbound_event, ready_awaitable, receive_or_await,
 };
 use crate::error::AsgiError;
 use crate::http::app::{HttpSendDisposition, HttpSendState};
 use crate::pyapi::errors::into_pyerr;
 use crate::pyloop::{PumpEvent, ResolvePayload, Shard, WeakShard, new_rust_future};
-use crate::runtime::StreamInput;
+use crate::runtime::{StreamInput, merge_h2_input_credit};
+
+/// Maximum total bytes coalesced across consecutive immediately-available
+/// `StreamInput::Data` chunks into a single `HttpInboundEvent::RequestBatch`.
+const HTTP_RECEIVE_COALESCE_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 struct HttpReceiveState {
@@ -33,6 +37,7 @@ enum HttpReceiveInput {
 #[derive(Debug, Default)]
 struct HttpInputQueue {
     receiver: Option<mpsc::Receiver<StreamInput>>,
+    pending: Option<StreamInput>,
     waker: Option<std::task::Waker>,
 }
 
@@ -66,8 +71,10 @@ impl RequestInputShared {
         self.retired.store(true, Ordering::Release);
         let mut input = self.input.lock();
         let receiver = input.receiver.take();
+        let pending = input.pending.take();
         let waker = input.waker.take();
         drop(input);
+        drop(pending);
         drop(receiver);
         if let Some(waker) = waker {
             waker.wake();
@@ -179,10 +186,68 @@ enum HttpReceiveKind {
         body: Mutex<Option<Bytes>>,
         finished: HttpSendState,
     },
-    Stream(Arc<AsyncMutex<Requeueable<HttpReceiveState>>>),
+    Stream(ReceiveDriver<HttpReceiveState>),
 }
 
 impl HttpReceiveState {
+    fn coalesce_data_locked(
+        queue: &mut HttpInputQueue,
+        first_body: Bytes,
+        mut total_credit: Option<crate::runtime::H2InputCredit>,
+    ) -> HttpInboundEvent {
+        let mut total_bytes = first_body.len();
+        if total_bytes >= HTTP_RECEIVE_COALESCE_MAX_BYTES {
+            return HttpInboundEvent::Request {
+                body: first_body,
+                more_body: true,
+                credit: total_credit,
+            };
+        }
+        let mut first_body = Some(first_body);
+        let mut bodies = Vec::new();
+        while total_bytes < HTTP_RECEIVE_COALESCE_MAX_BYTES {
+            let Some(receiver) = queue.receiver.as_mut() else {
+                break;
+            };
+            match receiver.try_recv() {
+                Ok(StreamInput::Data { body, credit }) => {
+                    let Some(combined) = total_bytes.checked_add(body.len()) else {
+                        queue.pending = Some(StreamInput::Data { body, credit });
+                        break;
+                    };
+                    if combined > HTTP_RECEIVE_COALESCE_MAX_BYTES {
+                        queue.pending = Some(StreamInput::Data { body, credit });
+                        break;
+                    }
+                    if let Some(first) = first_body.take() {
+                        bodies.push(first);
+                    }
+                    total_bytes = combined;
+                    bodies.push(body);
+                    merge_h2_input_credit(&mut total_credit, credit);
+                },
+                Ok(other) => {
+                    queue.pending = Some(other);
+                    break;
+                },
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        if bodies.is_empty() {
+            HttpInboundEvent::Request {
+                body: first_body.expect("single chunk remains when nothing coalesced"),
+                more_body: true,
+                credit: total_credit,
+            }
+        } else {
+            HttpInboundEvent::RequestBatch {
+                bodies,
+                body_bytes: total_bytes,
+                credit: total_credit,
+            }
+        }
+    }
+
     fn map_input(&mut self, input: Option<StreamInput>) -> HttpInboundEvent {
         match input {
             Some(StreamInput::Data { body, credit }) => HttpInboundEvent::Request {
@@ -235,18 +300,20 @@ impl EventSource for HttpReceiveState {
         let input = match &mut self.input {
             HttpReceiveInput::Disconnected => return Some(HttpInboundEvent::HttpDisconnect),
             HttpReceiveInput::Open => {
-                let received = self
-                    .disconnect
-                    .input
-                    .lock()
-                    .receiver
-                    .as_mut()
-                    .map(mpsc::Receiver::try_recv);
-                match received {
-                    Some(Ok(input)) => Some(input),
-                    Some(Err(TryRecvError::Empty)) => return None,
-                    None | Some(Err(TryRecvError::Disconnected)) => None,
+                let mut queue = self.disconnect.input.lock();
+                let first = if let Some(pending) = queue.pending.take() {
+                    Some(pending)
+                } else {
+                    match queue.receiver.as_mut().map(mpsc::Receiver::try_recv) {
+                        Some(Ok(input)) => Some(input),
+                        Some(Err(TryRecvError::Empty)) => return None,
+                        None | Some(Err(TryRecvError::Disconnected)) => None,
+                    }
+                };
+                if let Some(StreamInput::Data { body, credit }) = first {
+                    return Some(Self::coalesce_data_locked(&mut queue, body, credit));
                 }
+                first
             },
         };
         Some(self.map_input(input))
@@ -258,6 +325,9 @@ impl EventSource for HttpReceiveState {
             HttpReceiveInput::Open => {
                 std::future::poll_fn(|cx| {
                     let mut input = self.disconnect.input.lock();
+                    if let Some(pending) = input.pending.take() {
+                        return std::task::Poll::Ready(Some(pending));
+                    }
                     let Some(receiver) = &mut input.receiver else {
                         return std::task::Poll::Ready(None);
                     };
@@ -270,6 +340,10 @@ impl EventSource for HttpReceiveState {
                 .await
             },
         };
+        if let Some(StreamInput::Data { body, credit }) = input {
+            let mut queue = self.disconnect.input.lock();
+            return Self::coalesce_data_locked(&mut queue, body, credit);
+        }
         self.map_input(input)
     }
 
@@ -307,12 +381,10 @@ impl PyHttpReceive {
         disconnect.bind_input(rx);
         Self {
             shard: Arc::downgrade(shard),
-            kind: HttpReceiveKind::Stream(Arc::new(AsyncMutex::new(Requeueable::new(
-                HttpReceiveState {
-                    input: HttpReceiveInput::Open,
-                    disconnect,
-                },
-            )))),
+            kind: HttpReceiveKind::Stream(ReceiveDriver::new(HttpReceiveState {
+                input: HttpReceiveInput::Open,
+                disconnect,
+            })),
         }
     }
 
@@ -339,7 +411,7 @@ mod tests {
     use super::{
         EventSource as _, HttpInboundEvent, HttpReceiveInput, HttpReceiveState, RequestInputShared,
     };
-    use crate::h2_frame::{ErrorCode, StreamId};
+    use crate::h2::frame::{ErrorCode, StreamId};
     use crate::runtime::{H2InputCreditQueue, StreamInput};
 
     fn receive_state(rx: mpsc::Receiver<StreamInput>) -> HttpReceiveState {
@@ -490,6 +562,83 @@ mod tests {
         released.clear();
         flow.drain_into(&mut released);
         assert!(released.is_empty());
+    }
+
+    #[test]
+    fn try_pull_coalesces_consecutive_data_chunks_until_end_stream() {
+        let flow = Arc::new(H2InputCreditQueue::default());
+        let id = StreamId::new(1).unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        for chunk in [b"hello ".as_slice(), b"world".as_slice()] {
+            tx.try_send(StreamInput::h2_data(
+                Bytes::copy_from_slice(chunk),
+                flow.credit(id, NonZeroU32::new(chunk.len() as u32).unwrap()),
+            ))
+            .unwrap();
+        }
+        tx.try_send(StreamInput::EndStream).unwrap();
+        let mut state = receive_state(rx);
+
+        let Some(HttpInboundEvent::RequestBatch {
+            bodies,
+            body_bytes,
+            credit,
+        }) = state.try_pull()
+        else {
+            panic!("consecutive data chunks should coalesce into RequestBatch");
+        };
+        assert_eq!(body_bytes, 11);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0].as_ref(), b"hello ");
+        assert_eq!(bodies[1].as_ref(), b"world");
+        drop(credit);
+
+        let mut released = Vec::new();
+        flow.drain_into(&mut released);
+        assert_eq!(
+            released.iter().map(|c| c.bytes.get()).sum::<u32>(),
+            11,
+            "merged credit must cover all coalesced chunks"
+        );
+
+        let Some(HttpInboundEvent::Request {
+            body,
+            more_body: false,
+            credit: None,
+        }) = state.try_pull()
+        else {
+            panic!("EndStream saved in pending must arrive on next try_pull");
+        };
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn try_pull_coalescing_caps_at_64kib_and_preserves_overflow() {
+        let (tx, rx) = mpsc::channel(4);
+        let chunk = Bytes::from(vec![b'a'; 40 * 1024]);
+        tx.try_send(StreamInput::data(chunk.clone())).unwrap();
+        tx.try_send(StreamInput::data(chunk)).unwrap();
+        let mut state = receive_state(rx);
+
+        let Some(HttpInboundEvent::Request {
+            body,
+            more_body: true,
+            ..
+        }) = state.try_pull()
+        else {
+            panic!("overflowing second chunk should leave first chunk single");
+        };
+        assert_eq!(body.len(), 40 * 1024);
+
+        let Some(HttpInboundEvent::Request {
+            body,
+            more_body: true,
+            ..
+        }) = state.try_pull()
+        else {
+            panic!("overflow chunk stored in pending must be returned next");
+        };
+        assert_eq!(body.len(), 40 * 1024);
     }
 }
 

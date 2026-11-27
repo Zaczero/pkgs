@@ -36,16 +36,16 @@ h2corn hello:app \
   --certfile /etc/ssl/example/fullchain.pem \
   --keyfile /etc/ssl/example/privkey.pem \
   --ca-certs /etc/ssl/example/client-ca.pem \
-  --cert-reqs required
+  --client-cert-mode required
 ```
 
-| [`--cert-reqs`](../configuration.md#option-cert_reqs) | Behavior                                                     |
+| [`--client-cert-mode`](../configuration.md#option-client_cert_mode) | Behavior                                                     |
 | ------------- | ------------------------------------------------------------ |
 | `none`        | No client certificate is requested. Default.                 |
 | `optional`    | Request a client certificate and verify it if presented.     |
 | `required`    | Reject the handshake when no valid client certificate is presented. |
 
-When [`--cert-reqs`](../configuration.md#option-cert_reqs) is anything other than `none`, [`--ca-certs`](../configuration.md#option-ca_certs) is
+When [`--client-cert-mode`](../configuration.md#option-client_cert_mode) is anything other than `none`, [`--ca-certs`](../configuration.md#option-ca_certs) is
 required, and the listener must already have a server certificate and
 key configured.
 
@@ -54,7 +54,7 @@ key configured.
 When a client certificate is presented, its verification decides whether the
 handshake succeeds. The [ASGI TLS extension](https://asgi.readthedocs.io/en/latest/specs/tls.html)
 exposes the verified identity and negotiated parameters under the
-[TLS extension mapping](../api/scopes.md#h2corn.HTTPExtensions.tls):
+[TLS extension mapping](../api/scopes.md#h2corn.types.HTTPExtensions.tls):
 
 ```python title="partial application fragment"
 async def app(scope, receive, send):
@@ -70,7 +70,7 @@ async def app(scope, receive, send):
 Present only on connections h2corn terminated itself; absent behind a
 TLS-terminating proxy.
 
-`client_cert_chain` is empty unless [`--cert-reqs`](../configuration.md#option-cert_reqs) asked for a
+`client_cert_chain` is empty unless [`--client-cert-mode`](../configuration.md#option-client_cert_mode) asked for a
 certificate. When it is not empty, every certificate in it was verified
 against [`--ca-certs`](../configuration.md#option-ca_certs) during the handshake, so an application may trust
 the verified certificate identity. `client_cert_name` is the leaf subject as

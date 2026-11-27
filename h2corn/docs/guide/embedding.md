@@ -29,15 +29,15 @@ process; `serve()` runs several through the same multi-process
 supervisor as the CLI.
 
 `Server.serve()` owns an in-process lifecycle, so it rejects a configuration
-that combines [`pid`](../configuration.md#option-pid) with [`user`](../configuration.md#option-user) or [`group`](../configuration.md#option-group): the pidfile and privilege change
+that combines [`pidfile`](../configuration.md#option-pidfile) with [`user`](../configuration.md#option-user) or [`group`](../configuration.md#option-group): the pidfile and privilege change
 need one supervisor to own their ordering. On Unix, use
-`h2corn.serve()` or the CLI for that topology; their
+[`serve()`][h2corn.serve] or the CLI for that topology; their
 supervisor owns the pidfile and manages worker privilege changes.
 
 ## Knowing when the server is up
 
 `serve()` runs until the server stops, so run it as a task when readiness is
-needed. `Server.wait_started()` resolves once the
+needed. [`Server.wait_started()`][h2corn.Server.wait_started] resolves once the
 server is accepting requests:
 
 ```python title="partial readiness fragment"
@@ -56,7 +56,8 @@ Readiness is a fact about the process rather than about one event loop, so a
 
 ## Binding to any free port
 
-Bind port `0` and read the kernel-assigned address back from `Server.addresses`:
+Bind port `0` and read the kernel-assigned address back from
+[`Server.addresses`][h2corn.Server.addresses]:
 
 ```python title="partial embedding fragment"
 server = Server(app, Config(bind=('127.0.0.1:0',)))
@@ -82,7 +83,7 @@ both drain periods, `serve()` raises `RuntimeError`; supervised workers are the
 option when a process-level hard-kill bound is required.
 
 Requests that outlive the budget still own the application: lifespan shutdown
-waits for them, [`releasing`][h2corn.Server.releasing] stays true, and another
+waits for them, [`is_draining`][h2corn.Server.is_draining] stays true, and another
 `serve()` call made in that window raises
 `RuntimeError: this Server is still releasing a previous serve() call`.
 
@@ -119,7 +120,7 @@ let go of everything it held.
   still running, or still winding down, raises
   `RuntimeError: this Server already has an active serve() call` or
   `RuntimeError: this Server is still releasing a previous serve() call`.
-  `releasing` distinguishes these states:
+  [`is_draining`][h2corn.Server.is_draining] distinguishes these states:
   it stays true after `serve()` returns until reuse is safe.
 - **Cancellation drains gracefully.** Cancelling the task running `serve()`
   does not abort in-flight work — it starts the same bounded drain as

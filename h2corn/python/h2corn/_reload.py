@@ -486,7 +486,7 @@ class _InotifyNotifier:
         if sys.platform == 'linux':
             fd = inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
         else:
-            raise RuntimeError('inotify requires Linux')
+            raise NotImplementedError('inotify requires Linux')
         if fd < 0:
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error))

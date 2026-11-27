@@ -6,11 +6,15 @@ from h2corn._lifespan import PreparedApplication
 from h2corn._server import TlsMaterial
 
 __all__ = [
+    'SendAfterCloseError',
     '_PreparedTls',
     'emit_banner',
     'prepare_tls',
     'serve_fds',
 ]
+
+class SendAfterCloseError(OSError):
+    """Raised when an application sends on a stream the server has already closed."""
 
 @final
 class _PreparedTls:
@@ -36,6 +40,11 @@ def prepare_tls(
 
     Returns:
         _PreparedTls: The prepared acceptor, to be handed to every worker.
+
+    Raises:
+        ValueError: If `config` contains an invalid native setting or
+            `tls_material` contains invalid PEM certificates, private key, or
+            CA bundle data.
     """
 
 def emit_banner(config: Config, tls: _PreparedTls) -> None:
@@ -47,6 +56,9 @@ def emit_banner(config: Config, tls: _PreparedTls) -> None:
 
     Returns:
         None: The banner has been emitted.
+
+    Raises:
+        ValueError: If `config` contains an invalid native setting.
     """
 
 def serve_fds(
@@ -85,4 +97,13 @@ def serve_fds(
 
     Returns:
         Awaitable[None]: Completes when the worker has stopped serving.
+
+    Raises:
+        ValueError: If `fds` or `config` contains an invalid value,
+            `runtime_threads` differs from an earlier call in the same process,
+            or `loop_threads > 1` is requested on a custom event loop.
+        OSError: If duplicating or adopting a listener or quiesce descriptor
+            fails.
+        RuntimeError: If no asyncio event loop is running, loop-thread startup
+            fails, or the server task panics.
     """

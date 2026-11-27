@@ -207,7 +207,7 @@ def _build_unix_listener(
 ) -> _CreatedListener:
     uds_path = os.fspath(path)
     if sys.platform == 'win32':
-        raise OSError('Unix sockets are not supported on Windows')
+        raise NotImplementedError('Unix sockets are not supported on Windows')
     listener = _CreatedListener(socket=None, path=None)
     try:
         try:
@@ -236,8 +236,8 @@ def _build_unix_listener(
                 -1 if owner_gid is None else owner_gid,
             )
         listener.socket.listen(config.backlog)
-        if config.uds_permissions is not None:
-            os.chmod(uds_path, config.uds_permissions)
+        if config.unix_permissions is not None:
+            os.chmod(uds_path, config.unix_permissions)
         if not getattr(socket, 'SOCK_NONBLOCK', 0):
             listener.socket.setblocking(False)
     except BaseException:
@@ -293,7 +293,7 @@ def _prepare_tcp_listener(sock: socket.socket, *, reuse_port: bool = False):
 
     if reuse_port:
         if sys.platform == 'win32':
-            raise ValueError('reuse_port is not supported on this platform')
+            raise NotImplementedError('reuse_port is not supported on this platform')
         else:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
 

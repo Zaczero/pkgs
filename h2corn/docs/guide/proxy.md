@@ -52,14 +52,15 @@ A separate proxy is optional: `h2corn` can terminate TLS itself; see
 ## Proxy headers and PROXY protocol
 
 `h2corn` accepts two kinds of proxy metadata, both opt-in and
-restricted by [`--forwarded-allow-ips`](../configuration.md#option-forwarded_allow_ips):
+restricted by [`--trusted-peers`](../configuration.md#option-trusted_peers):
 
 - **[`--proxy-headers`](../configuration.md#option-proxy_headers)** enables standard `Forwarded` and `X-Forwarded-*`
-  processing for peers in `--forwarded-allow-ips`. By default it interprets
+  processing for peers in `--trusted-peers`. By default it interprets
   `X-Forwarded-For` and `X-Forwarded-Proto`. Use
   [`--forwarded-fields`](../configuration.md#option-forwarded_fields) `for,proto,host,port,prefix` to select additional
-  `X-Forwarded-*` facts, or `--forwarded-fields forwarded` to select the RFC
-  7239 dialect. The two dialects cannot be combined.
+  `X-Forwarded-*` facts, or `--forwarded-fields forwarded` to select the
+  [RFC 7239](https://datatracker.ietf.org/doc/html/rfc7239) dialect. The two
+  dialects cannot be combined.
 - **[`--proxy-protocol`](../configuration.md#option-proxy_protocol) `v1|v2`** parses HAProxy's
   [PROXY protocol](https://github.com/haproxy/haproxy/blob/master/doc/proxy-protocol.txt)
   on inbound connections. It carries transport-level peer information
@@ -69,7 +70,7 @@ Proxy headers carry request metadata. Add PROXY protocol when the upstream is
 explicitly configured to send it.
 
 `h2corn` reads a forwarding header from the right, skipping hops that match
-`--forwarded-allow-ips` and taking the first address outside that set. Client-
+`--trusted-peers` and taking the first address outside that set. Client-
 prepended values sit to the left of the proxy values and are ignored. A proxy
 that *appends* rather than replaces — nginx's `proxy_add_x_forwarded_for`,
 HAProxy's `option forwardfor`, Caddy's default — matches the parser's expected
@@ -77,18 +78,19 @@ append order.
 
 nginx and Caddy emit `X-Forwarded-*` natively; HAProxy can send `Forwarded`
 with `option forwarded`. The selected fields are applied only for a peer in
-`--forwarded-allow-ips`. With `--proxy-headers` enabled, h2corn removes every
+`--trusted-peers`. With `--proxy-headers` enabled, h2corn removes every
 recognized forwarding header that is not selected or does not come from a
 trusted peer before building `scope["headers"]`. Selected, consumed headers
 remain visible to the application.
 
 Removal includes underscore spellings such as `X_Forwarded_For`. Applications
-that read forwarding headers directly, including Django with
-`USE_X_FORWARDED_HOST`, see only the selected headers from trusted peers.
+that read forwarding headers directly, including
+[Django](https://www.djangoproject.com/) with `USE_X_FORWARDED_HOST`, see only
+the selected headers from trusted peers.
 
 [`--proxy-headers`](../configuration.md#option-proxy_headers) with an empty
 `--forwarded-fields`, or an empty
-[`--forwarded-allow-ips`](../configuration.md#option-forwarded_allow_ips), is
+[`--trusted-peers`](../configuration.md#option-trusted_peers), is
 rejected at startup.
 
 ## nginx
@@ -124,7 +126,7 @@ h2corn hello:app \
   --bind 127.0.0.1:8000 \
   --proxy-headers \
   --forwarded-fields for,proto,host,port \
-  --forwarded-allow-ips 127.0.0.1,::1
+  --trusted-peers 127.0.0.1,::1
 ```
 
 ## Caddy
@@ -150,7 +152,7 @@ h2corn hello:app \
   --bind 127.0.0.1:8000 \
   --proxy-headers \
   --forwarded-fields for,proto,host,port \
-  --forwarded-allow-ips 127.0.0.1,::1,unix
+  --trusted-peers 127.0.0.1,::1,unix
 ```
 
 ## HAProxy
@@ -179,7 +181,7 @@ h2corn hello:app \
   --proxy-protocol v2 \
   --proxy-headers \
   --forwarded-fields for,proto,host,port \
-  --forwarded-allow-ips 127.0.0.1,::1,unix \
+  --trusted-peers 127.0.0.1,::1,unix \
   --no-http1
 ```
 

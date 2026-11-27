@@ -18,10 +18,10 @@ use crate::async_util::{TryPush, try_push};
 use crate::bridge::{RequestBodyCounter, RequestInputShared};
 use crate::error::{H2CornError, unexpected_join_error};
 use crate::h2::deadline::DeadlineQueue;
+use crate::h2::frame::{self, FramePayloadLen, StreamId, WindowIncrement};
 use crate::h2::request::{HeaderBlockTarget, HeaderLimits, PendingHeaderBlock};
 use crate::h2::writer::{H2WriterHandle, WriterState};
 use crate::h2::{StreamMap, new_stream_map};
-use crate::h2_frame::{self, FramePayloadLen, StreamId, WindowIncrement};
 use crate::hpack::Decoder;
 use crate::http::body::{RequestBodyFinish, RequestBodyState};
 use crate::http::policy::ResolvedRequestPolicy;
@@ -728,7 +728,7 @@ impl Drop for RequestTasks {
 }
 
 pub(super) struct H2ConnectionState<R, W> {
-    pub(super) reader: h2_frame::BufferedConnectionReader<R>,
+    pub(super) reader: frame::BufferedConnectionReader<R>,
     pub(super) connection: H2WriterHandle,
     pub(super) writer: WriterState<W>,
     pub(super) context: ConnectionContext,
@@ -898,7 +898,7 @@ impl<R, W> H2ConnectionState<R, W> {
         self.request_tasks
     }
     pub(super) fn new(
-        reader: h2_frame::BufferedConnectionReader<R>,
+        reader: frame::BufferedConnectionReader<R>,
         connection: H2WriterHandle,
         writer: WriterState<W>,
         context: ConnectionContext,
@@ -919,7 +919,7 @@ impl<R, W> H2ConnectionState<R, W> {
             writer,
             context,
             shutdown,
-            decoder: Decoder::new(h2_frame::DEFAULT_HEADER_TABLE_SIZE),
+            decoder: Decoder::new(frame::DEFAULT_HEADER_TABLE_SIZE),
             streams: new_stream_map(),
             retained_closed_streams: 0,
             pending_headers: None,
@@ -1123,7 +1123,7 @@ impl RequestInputDeadlineKey {
 
     const fn with_instant(self, instant: TokioInstant) -> RequestInputDeadline {
         let raw = self.0.get();
-        let stream_id = StreamId::new(raw & h2_frame::STREAM_ID_MASK)
+        let stream_id = StreamId::new(raw & frame::STREAM_ID_MASK)
             .expect("a deadline key contains a valid stream identifier");
         if raw & Self::BODY_TAG == 0 {
             RequestInputDeadline::Headers(stream_id, instant)
@@ -1183,7 +1183,7 @@ mod tests {
         RequestInputClose, RequestInputDeadline, RequestInputDeadlineKey, RequestTaskCancellation,
         RequestTasks,
     };
-    use crate::h2_frame::{STREAM_ID_MASK, StreamId, WindowIncrement};
+    use crate::h2::frame::{STREAM_ID_MASK, StreamId, WindowIncrement};
     use crate::http::policy::ResolvedRequestPolicy;
     use crate::runtime::{H2InputCreditQueue, StreamInput};
 
@@ -1559,7 +1559,7 @@ mod tests {
         delivery.push(data(b"backlog"));
         assert!(delivery.has_backlog());
 
-        delivery.stop_with(StreamInput::Reset(crate::h2_frame::ErrorCode::CANCEL));
+        delivery.stop_with(StreamInput::Reset(super::frame::ErrorCode::CANCEL));
         assert!(matches!(delivery, InputDelivery::Stopped));
         assert_data(
             rx.recv()
@@ -1864,7 +1864,7 @@ mod tests {
 
     #[test]
     fn receive_window_releases_back_to_the_31_bit_maximum() {
-        let max = crate::h2_frame::MAX_FLOW_CONTROL_WINDOW;
+        let max = super::frame::MAX_FLOW_CONTROL_WINDOW;
         let mut window = ReceiveWindowState::new(max);
         assert!(window.receive(u32::MAX).is_err());
         assert_eq!(window.recv_window.0, i32::MAX);

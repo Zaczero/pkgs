@@ -26,7 +26,6 @@ mod config;
 mod error;
 mod h1;
 mod h2;
-mod h2_frame;
 mod hpack;
 mod http;
 mod inline_fifo;
@@ -60,6 +59,10 @@ fn init_lib_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(h2corn_pgo_collect)]
     pyo3_extra::add_functions!(m; pgo::begin, pgo::finish);
     m.add_class::<pyapi::PreparedTls>()?;
+    m.add(
+        "SendAfterCloseError",
+        m.py().get_type::<pyapi::errors::SendAfterCloseError>(),
+    )?;
     pyo3_extra::add_functions!(m; pyapi::prepare_tls, pyapi::emit_banner, pyapi::serve_fds);
     Ok(())
 }

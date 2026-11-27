@@ -23,7 +23,7 @@ use crate::h1::parse::chunk::parse_chunk_size;
 use crate::h1::{
     ConnectionPersistence, ParsedRequest, RequestBodyKind, RequestRoute, UpgradeRequest,
 };
-use crate::h2_frame::{PeerSettings, SETTING_ENTRY_LEN, parse_settings_payload};
+use crate::h2::frame::{PeerSettings, SETTING_ENTRY_LEN, parse_settings_payload};
 use crate::http::body::{RequestBodyFinish, RequestBodyProgress, RequestBodyState};
 use crate::http::header::{
     ConnectionHeaderTokens, TransferCoding, classify_transfer_coding, header_contains_token,

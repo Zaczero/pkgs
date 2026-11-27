@@ -10,135 +10,25 @@ The two entrypoints are:
   (Unix) or in-process (Windows). This matches the behavior of the `h2corn` CLI.
 - [`Server`][h2corn.Server] — embed a single-worker server in your own event loop.
 
-Configuration is provided through [`Config`][h2corn.Config], which is also
-constructable from environment variables or a TOML file.
+Configuration is provided through [`Config`][h2corn.Config] and
+[`RequestPolicy`][h2corn.RequestPolicy], and ASGI/configuration typing aliases
+live in `h2corn.types`.
 """
 
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any as _Any
 
-from h2corn._config import (
-    CertReqsMode,
-    Config,
-    LifespanMode,
-    LoopImpl,
-    ProxyProtocolMode,
-    RequestPolicy,
-    ServerHeaderMode,
-)
-from h2corn._log import LogFormat
+from h2corn._config import Config, RequestPolicy
 
 if _TYPE_CHECKING:
+    from h2corn._lib import SendAfterCloseError
     from h2corn._server import Server, serve
-    from h2corn._types import (
-        Application,
-        ApplicationFactory,
-        ASGIApp,
-        ASGIVersions,
-        ExtensionParameters,
-        Extensions,
-        FrameworkASGIApp,
-        Headers,
-        HTTPASGIVersions,
-        HTTPDisconnect,
-        HTTPExtensions,
-        HTTPRequest,
-        HTTPResponseBody,
-        HTTPResponseEarlyHint,
-        HTTPResponsePathsend,
-        HTTPResponseStart,
-        HTTPResponseTrailers,
-        HTTPResponseZeroCopySend,
-        HTTPScope,
-        LifespanASGIVersions,
-        LifespanScope,
-        LifespanShutdown,
-        LifespanShutdownComplete,
-        LifespanShutdownFailed,
-        LifespanStartup,
-        LifespanStartupComplete,
-        LifespanStartupFailed,
-        Message,
-        Receive,
-        ReceiveMessage,
-        Scope,
-        ScopeHeaders,
-        Send,
-        SendMessage,
-        State,
-        TLSExtension,
-        WebSocketAccept,
-        WebSocketClose,
-        WebSocketConnect,
-        WebSocketDisconnect,
-        WebSocketExtensions,
-        WebSocketHTTPResponseBody,
-        WebSocketHTTPResponseStart,
-        WebSocketReceiveBytes,
-        WebSocketReceiveText,
-        WebSocketScope,
-        WebSocketSendBytes,
-        WebSocketSendText,
-    )
 
 __all__ = (
-    'ASGIApp',
-    'ASGIVersions',
-    'Application',
-    'ApplicationFactory',
-    'CertReqsMode',
     'Config',
-    'ExtensionParameters',
-    'Extensions',
-    'FrameworkASGIApp',
-    'HTTPASGIVersions',
-    'HTTPDisconnect',
-    'HTTPExtensions',
-    'HTTPRequest',
-    'HTTPResponseBody',
-    'HTTPResponseEarlyHint',
-    'HTTPResponsePathsend',
-    'HTTPResponseStart',
-    'HTTPResponseTrailers',
-    'HTTPResponseZeroCopySend',
-    'HTTPScope',
-    'Headers',
-    'LifespanASGIVersions',
-    'LifespanMode',
-    'LifespanScope',
-    'LifespanShutdown',
-    'LifespanShutdownComplete',
-    'LifespanShutdownFailed',
-    'LifespanStartup',
-    'LifespanStartupComplete',
-    'LifespanStartupFailed',
-    'LogFormat',
-    'LoopImpl',
-    'Message',
-    'ProxyProtocolMode',
-    'Receive',
-    'ReceiveMessage',
     'RequestPolicy',
-    'Scope',
-    'ScopeHeaders',
-    'Send',
-    'SendMessage',
+    'SendAfterCloseError',
     'Server',
-    'ServerHeaderMode',
-    'State',
-    'TLSExtension',
-    'WebSocketAccept',
-    'WebSocketClose',
-    'WebSocketConnect',
-    'WebSocketDisconnect',
-    'WebSocketExtensions',
-    'WebSocketHTTPResponseBody',
-    'WebSocketHTTPResponseStart',
-    'WebSocketReceiveBytes',
-    'WebSocketReceiveText',
-    'WebSocketScope',
-    'WebSocketSendBytes',
-    'WebSocketSendText',
     'serve',
 )
 
@@ -148,10 +38,10 @@ def __getattr__(name: str) -> _Any:
         import h2corn._server as server_module
 
         value = getattr(server_module, name)
-    elif name in __all__:
-        import h2corn._types as types_module
+    elif name == 'SendAfterCloseError':
+        import h2corn._lib as lib_module
 
-        value = getattr(types_module, name)
+        value = getattr(lib_module, name)
     else:
         raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 

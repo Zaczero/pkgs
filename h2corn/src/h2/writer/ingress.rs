@@ -6,9 +6,9 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::error::{ErrorExt as _, H2CornError, H2Error};
+use crate::h2::frame::StreamId;
 use crate::h2::writer::{WRITER_CHANNEL_CAPACITY, WriterCommandBatch};
 use crate::h2::{StreamMap, new_stream_map};
-use crate::h2_frame::StreamId;
 use crate::inline_fifo::InlineFifo;
 use crate::runtime::ApplicationFailure;
 
@@ -511,8 +511,8 @@ mod tests {
     use tokio::task::yield_now;
 
     use super::{WRITER_CHANNEL_CAPACITY, WriterIngress};
+    use crate::h2::frame::StreamId;
     use crate::h2::writer::{WriterCommand, WriterCommandBatch};
-    use crate::h2_frame::StreamId;
     use crate::http::response::ResponseByteBudget;
 
     #[tokio::test]

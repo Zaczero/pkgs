@@ -15,7 +15,7 @@ use super::{
 };
 use crate::bridge::PayloadBytes;
 use crate::h2::ResponseClose;
-use crate::h2_frame::{self, ErrorCode, FramePayloadLen, StreamId, WindowIncrement};
+use crate::h2::frame::{self, ErrorCode, FramePayloadLen, StreamId, WindowIncrement};
 use crate::http::pathsend::FileStreamer;
 use crate::http::response::ResponseByteBudget;
 use crate::http::types::{ResponseHeaders, status_code};
@@ -389,12 +389,12 @@ async fn reset_during_partial_data_finishes_only_the_active_frame() {
     writer.flush().await.unwrap();
     gate.lock().bytes.clear();
     gate.lock().allowance = 12;
-    let budget = ResponseByteBudget::new(32 * 1024);
-    let credit = budget.acquire(32 * 1024).await.unwrap();
+    let budget = ResponseByteBudget::new(48 * 1024);
+    let credit = budget.acquire(48 * 1024).await.unwrap();
     writer
         .process_command(WriterCommand::SendData {
             stream_id: id,
-            data: bytes::Bytes::from(vec![0x62; 32 * 1024]).into(),
+            data: bytes::Bytes::from(vec![0x62; 48 * 1024]).into(),
             credit,
             end_stream: true,
         })
@@ -410,16 +410,18 @@ async fn reset_during_partial_data_finishes_only_the_active_frame() {
     release(&gate);
     writer.flush().await.unwrap();
     let output = frames(&gate.lock().bytes);
-    assert_eq!(output.len(), 2);
+    assert_eq!(output.len(), 3);
     assert_eq!((output[0].0, output[0].1, output[0].2), (0, 0, 1));
     assert_eq!(output[0].3.as_ref(), &[0x62; 16 * 1024]);
-    assert_eq!((output[1].0, output[1].2), (3, 1));
-    assert_eq!(output[1].3.as_ref(), &ErrorCode::CANCEL.to_be_bytes());
+    assert_eq!((output[1].0, output[1].1, output[1].2), (0, 0, 1));
+    assert_eq!(output[1].3.as_ref(), &[0x62; 16 * 1024]);
+    assert_eq!((output[2].0, output[2].2), (3, 1));
+    assert_eq!(output[2].3.as_ref(), &ErrorCode::CANCEL.to_be_bytes());
     assert_eq!(
         writer.connection_send_window,
-        i64::from(h2_frame::DEFAULT_WINDOW_SIZE) - 16 * 1024
+        i64::from(frame::DEFAULT_WINDOW_SIZE) - 32 * 1024
     );
-    budget.try_acquire(32 * 1024).unwrap();
+    budget.try_acquire(48 * 1024).unwrap();
 }
 
 #[rstest::rstest]
@@ -640,7 +642,7 @@ async fn producer_failure_discards_admitted_sibling_before_output_starts() {
                 stream_id: id,
                 status: status_code::OK,
                 headers: ResponseHeaders::new(),
-                data: bytes::Bytes::from(vec![b'x'; 16 * 1024]).into(),
+                data: bytes::Bytes::from(vec![b'x'; 32 * 1024]).into(),
                 credit: None,
             })
             .await
@@ -1569,8 +1571,8 @@ fn settings_initial_window_update_is_atomic_at_every_boundary() {
     let mut writer = WriterState::new_test(TestWriter);
     let first = StreamId::new(1).expect("stream id is non-zero");
     let second = StreamId::new(3).expect("stream id is non-zero");
-    let default = i64::from(h2_frame::DEFAULT_WINDOW_SIZE);
-    let max = i64::from(h2_frame::MAX_FLOW_CONTROL_WINDOW);
+    let default = i64::from(frame::DEFAULT_WINDOW_SIZE);
+    let max = i64::from(frame::MAX_FLOW_CONTROL_WINDOW);
     let default_stream = i32::try_from(default).expect("HTTP/2 window fits i32");
     let max_stream = i32::try_from(max).expect("HTTP/2 window fits i32");
     writer.streams = StreamWriteStates::new();
@@ -1584,8 +1586,8 @@ fn settings_initial_window_update_is_atomic_at_every_boundary() {
     let unchanged_frame_size = writer.peer_max_frame_size;
     let overflow = PeerSettings {
         header_table_size: Some(0),
-        initial_window_size: Some(h2_frame::MAX_FLOW_CONTROL_WINDOW),
-        max_frame_size: FramePayloadLen::new(h2_frame::DEFAULT_MAX_FRAME_SIZE * 2),
+        initial_window_size: Some(frame::MAX_FLOW_CONTROL_WINDOW),
+        max_frame_size: FramePayloadLen::new(frame::DEFAULT_MAX_FRAME_SIZE * 2),
     };
     assert!(writer.update_peer_settings(overflow).is_err());
     assert_eq!(writer.initial_stream_send_window, default);
@@ -1615,7 +1617,7 @@ fn settings_initial_window_update_is_atomic_at_every_boundary() {
     writer
         .update_peer_settings(PeerSettings {
             header_table_size: None,
-            initial_window_size: Some(h2_frame::MAX_FLOW_CONTROL_WINDOW),
+            initial_window_size: Some(frame::MAX_FLOW_CONTROL_WINDOW),
             max_frame_size: None,
         })
         .expect("the exact maximum is legal");
@@ -1666,7 +1668,7 @@ fn settings_initial_window_update_is_atomic_at_every_boundary() {
 #[test]
 fn settings_changes_preserve_signed_stream_window_debt() {
     let stream_id = StreamId::new(1).expect("stream id is non-zero");
-    let max = i64::from(h2_frame::MAX_FLOW_CONTROL_WINDOW);
+    let max = i64::from(frame::MAX_FLOW_CONTROL_WINDOW);
     let max_stream = i32::try_from(max).expect("HTTP/2 window fits i32");
     let mut writer = WriterState::new_test(TestWriter);
     writer.initial_stream_send_window = max;
@@ -1696,7 +1698,7 @@ fn settings_changes_preserve_signed_stream_window_debt() {
     writer
         .update_peer_settings(PeerSettings {
             header_table_size: None,
-            initial_window_size: Some(h2_frame::MAX_FLOW_CONTROL_WINDOW),
+            initial_window_size: Some(frame::MAX_FLOW_CONTROL_WINDOW),
             max_frame_size: None,
         })
         .expect("restoring SETTINGS_INITIAL_WINDOW_SIZE is valid");
@@ -1707,5 +1709,24 @@ fn settings_changes_preserve_signed_stream_window_debt() {
             .expect("test stream exists")
             .send_window,
         0
+    );
+}
+
+#[tokio::test]
+async fn reset_stream_before_flush_preserves_first_error_code() {
+    let target = GatedWriter::new(usize::MAX, true);
+    let gate = Arc::clone(&target.0);
+    let mut writer = WriterState::new_test(target);
+    let id = StreamId::new(1).unwrap();
+    writer.register_stream(id, None);
+    writer.reset_stream(id, ErrorCode::PROTOCOL_ERROR).unwrap();
+    writer.reset_stream(id, ErrorCode::STREAM_CLOSED).unwrap();
+    writer.flush().await.unwrap();
+    let output = frames(&gate.lock().bytes);
+    assert_eq!(output.len(), 1);
+    assert_eq!((output[0].0, output[0].2), (3, 1));
+    assert_eq!(
+        output[0].3.as_ref(),
+        &ErrorCode::PROTOCOL_ERROR.to_be_bytes()
     );
 }

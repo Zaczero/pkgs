@@ -17,14 +17,23 @@ Requires CPython 3.11 or newer; see
 Install h2corn and the
 [published Connect Python package](https://pypi.org/project/connectrpc/):
 
-```console
-pip install h2corn connectrpc
-```
+=== "uv"
+
+    ```bash
+    uv add h2corn connectrpc
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install h2corn connectrpc
+    ```
 
 Generate a Connect ASGI application with the
 [Connect Python guide](https://connectrpc.com/docs/python/getting-started/).
 Serve that application directly or mount it in an ASGI framework such as
-Starlette or FastAPI.
+[Starlette](https://www.starlette.io/) or
+[FastAPI](https://fastapi.tiangolo.com/).
 
 ## Enable native gRPC
 
@@ -35,8 +44,9 @@ Native gRPC admission is opt-in. For the CLI, pass
 h2corn myservice.asgi:app --grpc
 ```
 
-For embedded servers, set `Config(grpc=True)` on `Server` or
-`serve`. The [`grpc` configuration reference](../configuration.md#option-grpc)
+For embedded servers, set [`Config(grpc=True)`][h2corn.Config] on
+[`Server`][h2corn.Server] or [`serve()`][h2corn.serve]. The
+[`grpc` configuration reference](../configuration.md#option-grpc)
 lists its accepted media types and the other supported input forms.
 
 The setting controls whether native gRPC requests reach the ASGI application;
@@ -70,9 +80,12 @@ headers; [Direct TLS](tls.md) covers TLS and ALPN in h2corn.
 With native gRPC enabled, unmatched gRPC requests bypass the ordinary global
 request-body size and body-idle limits. The global HTTP/2 response-stall and
 transport write limits remain active. A matching
-[`RequestPolicy`](../configuration.md#option-request_policies) replaces all three
-of its values and can set explicit body-size, body-idle, and response-stall
-limits for a service path.
+[`RequestPolicy`][h2corn.RequestPolicy]
+([`request_policies`](../configuration.md#option-request_policies)) overrides
+whichever of `max_request_body_size`, `timeout_request_body_idle`, and
+`h2_timeout_response_stall` it specifies; omitted (`None`) fields inherit the
+global [`Config`][h2corn.Config] value, and `0` disables that limit for
+matching paths.
 
 Connect and gRPC-Web requests remain ordinary HTTP and use the global body-size
 and body-idle limits unless a request policy matches. A body-idle timeout

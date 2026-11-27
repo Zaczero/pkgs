@@ -1,7 +1,8 @@
 import asyncio
 from urllib.request import urlopen
 
-from h2corn import Config, Receive, Scope, Send, Server
+from h2corn import Config, Server
+from h2corn.types import Receive, Scope, Send
 
 
 async def app(scope: Scope, receive: Receive, send: Send) -> None:

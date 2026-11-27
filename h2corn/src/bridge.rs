@@ -1,11 +1,13 @@
 mod http;
 mod websocket;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fmt, future, ptr};
 
 use bytes::Bytes;
+use parking_lot::Mutex as SyncMutex;
 use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
@@ -14,7 +16,7 @@ use pyo3::types::{
 };
 use pyo3_extra::dict;
 use pyo3_extra::types::cast_exact_first;
-use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc};
 /// Everything only `http.response.zerocopysend` needs, which exists only on
 /// Unix. Grouped so the extension leaves no trace in a build that cannot serve
 /// it, rather than seven separately gated imports.
@@ -28,6 +30,7 @@ use {
 };
 
 use crate::async_util::{TryPush, try_push};
+use crate::bridge::http::HttpReceiveWaitGuard;
 pub(crate) use crate::bridge::http::{
     PyHttpReceive, PyHttpSend, RequestBodyCounter, RequestInputShared,
 };
@@ -56,7 +59,8 @@ use crate::http::types::{
 };
 use crate::pyapi::errors::into_pyerr;
 use crate::pyloop::{
-    ResolveOp, ResolvePayload, Shard, WeakShard, new_rust_future, spawn_observed_waiter,
+    CancelTicket, CatchUnwindFuture, PumpEvent, ResolveOp, ResolvePayload, Shard, WeakShard,
+    new_rust_future, panic_message, runtime, spawn_observed_waiter,
 };
 use crate::runtime::H2InputCredit;
 use crate::websocket::{
@@ -855,22 +859,208 @@ pub(crate) fn ready_awaitable(py: Python<'_>, result: Py<PyAny>) -> PyResult<Bou
     .into_any())
 }
 
+struct ParkedReceive {
+    ticket: u64,
+    shard: Shard,
+    fut: Py<PyWeakrefReference>,
+    wait_guard: Option<HttpReceiveWaitGuard>,
+}
+
+#[derive(Default)]
+struct ReceiveWaiterQueue {
+    next_ticket: u64,
+    queue: VecDeque<ParkedReceive>,
+    active_ticket: Option<u64>,
+    active_cancelled: bool,
+    worker_running: bool,
+    driver_dropped: bool,
+}
+
+impl ReceiveWaiterQueue {
+    const fn is_idle(&self) -> bool {
+        self.active_ticket.is_none() && self.queue.is_empty()
+    }
+
+    fn is_cancelled(&self, ticket: u64) -> bool {
+        self.active_ticket == Some(ticket) && self.active_cancelled
+    }
+}
+
+struct ReceiveDriverShared<S: EventSource> {
+    source: Arc<Mutex<Requeueable<S>>>,
+    waiter: SyncMutex<ReceiveWaiterQueue>,
+    wake: Notify,
+    cancel_notify: Notify,
+}
+
+impl<S: EventSource> CancelTicket for ReceiveDriverShared<S> {
+    fn cancel(&self, ticket: u64) {
+        let mut queue = self.waiter.lock();
+        if queue.active_ticket == Some(ticket) {
+            queue.active_cancelled = true;
+            drop(queue);
+            self.cancel_notify.notify_one();
+            return;
+        }
+        let pos = queue.queue.iter().position(|entry| entry.ticket == ticket);
+        let removed = pos.and_then(|index| queue.queue.remove(index));
+        drop(queue);
+        drop(removed);
+    }
+}
+
+/// Persistent per-stream receive coordinator.
+///
+/// The first parked `receive()` lazily spawns one Tokio worker task that stays
+/// alive for subsequent parked receives on the same stream, avoiding a per-chunk
+/// `tokio::spawn` while preserving FIFO ordering, cancellation, and requeueing.
+pub(crate) struct ReceiveDriver<S: EventSource> {
+    shared: Arc<ReceiveDriverShared<S>>,
+}
+
+impl<S: EventSource> ReceiveDriver<S> {
+    pub(crate) fn new(source: S) -> Self {
+        Self {
+            shared: Arc::new(ReceiveDriverShared {
+                source: Arc::new(Mutex::new(Requeueable::new(source))),
+                waiter: SyncMutex::new(ReceiveWaiterQueue::default()),
+                wake: Notify::new(),
+                cancel_notify: Notify::new(),
+            }),
+        }
+    }
+}
+
+impl<S: EventSource> Drop for ReceiveDriver<S> {
+    fn drop(&mut self) {
+        let mut queue = self.shared.waiter.lock();
+        queue.driver_dropped = true;
+        drop(queue);
+        self.shared.wake.notify_one();
+    }
+}
+
 #[expect(
     clippy::significant_drop_tightening,
     reason = "the receive guard travels with the event until it is committed or requeued"
 )]
+async fn run_receive_worker<S: EventSource>(
+    shared: Arc<ReceiveDriverShared<S>>,
+    build_event: fn(Python<'_>, &S::Event) -> PyResult<Py<PyAny>>,
+) {
+    loop {
+        let next = loop {
+            let notified = shared.wake.notified();
+            let step = {
+                let mut queue = shared.waiter.lock();
+                if let Some(entry) = queue.queue.pop_front() {
+                    queue.active_ticket = Some(entry.ticket);
+                    queue.active_cancelled = false;
+                    Some(Some(entry))
+                } else if queue.driver_dropped {
+                    queue.worker_running = false;
+                    Some(None)
+                } else {
+                    None
+                }
+            };
+            match step {
+                Some(Some(entry)) => break entry,
+                Some(None) => return,
+                None => notified.await,
+            }
+        };
+
+        let ParkedReceive {
+            ticket,
+            shard,
+            fut,
+            wait_guard,
+        } = next;
+
+        let outcome = CatchUnwindFuture(async {
+            let cancel = async {
+                loop {
+                    let notified = shared.cancel_notify.notified();
+                    if shared.waiter.lock().is_cancelled(ticket) {
+                        return;
+                    }
+                    notified.await;
+                }
+            };
+            let pull = async {
+                let mut guard = Arc::clone(&shared.source).lock_owned().await;
+                let wait_guard =
+                    wait_guard.or_else(|| guard.wait_signal().map(|signal| signal.begin_wait()));
+                let event = guard.next().await;
+                let payload = ResolvePayload::Op(Box::new(ReceiveResolve {
+                    event,
+                    guard,
+                    build_event,
+                }));
+                (payload, wait_guard)
+            };
+            tokio::select! {
+                biased;
+                () = cancel => None,
+                result = pull => Some(result),
+            }
+        })
+        .await;
+
+        {
+            let mut queue = shared.waiter.lock();
+            if queue.active_ticket == Some(ticket) {
+                queue.active_ticket = None;
+                queue.active_cancelled = false;
+            }
+        }
+
+        match outcome {
+            Ok(Some((payload, wait_guard))) => {
+                shard.push(PumpEvent::Resolve { fut, payload });
+                // Drop strictly after pushing `PumpEvent::Resolve`, preserving
+                // the cancellation ordering handshake with request-input producers.
+                drop(wait_guard);
+            },
+            Ok(None) => {
+                drop(fut);
+            },
+            Err(panic_payload) => {
+                let detail = format!(
+                    "background task failed: {}",
+                    panic_message(panic_payload.as_ref())
+                );
+                crate::server::report_failure(
+                    shard.log_format,
+                    "receive waiter",
+                    Err(H2CornError::from(std::io::Error::other(detail.clone()))),
+                );
+                shard.push(PumpEvent::Resolve {
+                    fut,
+                    payload: ResolvePayload::Simple(Box::new(move |_| {
+                        Err(PyRuntimeError::new_err(detail))
+                    })),
+                });
+            },
+        }
+    }
+}
+
 pub(crate) fn receive_or_await<'py, S>(
     py: Python<'py>,
     shard: &WeakShard,
-    state: &Arc<Mutex<Requeueable<S>>>,
+    driver: &ReceiveDriver<S>,
     build_event: fn(Python<'_>, &S::Event) -> PyResult<Py<PyAny>>,
     disconnected: impl FnOnce() -> S::Event,
 ) -> PyResult<Bound<'py, PyAny>>
 where
     S: EventSource,
 {
-    let wait_signal = if let Ok(mut guard) = state.try_lock() {
-        if let Some(event) = guard.try_next() {
+    let wait_signal = if let Ok(mut guard) = driver.shared.source.try_lock() {
+        if driver.shared.waiter.lock().is_idle()
+            && let Some(event) = guard.try_next()
+        {
             return ready_awaitable(py, build_event(py, &event)?);
         }
         guard.wait_signal()
@@ -885,28 +1075,35 @@ where
     };
     let wait_guard = wait_signal.map(|signal| signal.begin_wait());
 
-    // Slow path: a duck future resolved through the pump. The waiter task
-    // owns the event between consumption and resolution; cancellation either
-    // aborts the waiter before it consumes (mpsc recv is cancel-safe) or the
-    // pump requeues the in-flight event.
+    // Slow path: a duck future resolved through the pump by this stream's
+    // persistent waiter task. Cancellation either unblocks the waiter before it
+    // consumes (mpsc recv is cancel-safe) or the pump requeues the in-flight event.
     let fut = new_rust_future(py, &shard)?;
     let waiter_fut = PyWeakrefReference::new(fut.bind(py).as_any())?.unbind();
-    let state = Arc::clone(state);
-    let abort = spawn_observed_waiter(shard, waiter_fut, "receive waiter", async move {
-        let mut guard = state.lock_owned().await;
-        let wait_guard =
-            wait_guard.or_else(|| guard.wait_signal().map(|signal| signal.begin_wait()));
-        let event = guard.next().await;
-        let payload = ResolvePayload::Op(Box::new(ReceiveResolve {
-            event,
-            guard,
-            build_event,
-        }));
-        // `spawn_observed_waiter` drops `wait_guard` strictly after pushing
-        // `PumpEvent::Resolve`, preserving the cancellation ordering handshake.
-        (payload, wait_guard)
-    });
-    fut.get().set_abort(abort);
+    let (ticket, should_spawn) = {
+        let mut queue = driver.shared.waiter.lock();
+        let ticket = queue.next_ticket;
+        queue.next_ticket = ticket.wrapping_add(1);
+        queue.queue.push_back(ParkedReceive {
+            ticket,
+            shard,
+            fut: waiter_fut,
+            wait_guard,
+        });
+        let should_spawn = !queue.worker_running;
+        if should_spawn {
+            queue.worker_running = true;
+        }
+        drop(queue);
+        (ticket, should_spawn)
+    };
+    let cancel_target: Arc<dyn CancelTicket> = Arc::clone(&driver.shared) as Arc<dyn CancelTicket>;
+    fut.get().set_cancel_ticket(cancel_target, ticket);
+    if should_spawn {
+        runtime().spawn(run_receive_worker(Arc::clone(&driver.shared), build_event));
+    } else {
+        driver.shared.wake.notify_one();
+    }
     Ok(fut.into_bound(py).into_any())
 }
 

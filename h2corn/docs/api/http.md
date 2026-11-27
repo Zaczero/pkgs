@@ -1,44 +1,48 @@
 ---
-description: HTTP scopes and request and response messages exported by h2corn.
+description: HTTP scopes and request and response messages exported by h2corn.types.
 ---
 
 # HTTP scope and messages
 
-Use these mappings for the HTTP scope and the request and response events
-exchanged with an ASGI application.
+Use these mappings in `h2corn.types` for the HTTP scope and the request and
+response events exchanged with an ASGI application.
 
-::: h2corn.HTTPScope
+::: h2corn.types.HTTPScope
     options:
       show_signature: false
 
-::: h2corn.HTTPRequest
+::: h2corn.types.HTTPRequest
     options:
       show_signature: false
 
-::: h2corn.HTTPDisconnect
+::: h2corn.types.HTTPDisconnect
     options:
       show_signature: false
 
-::: h2corn.HTTPResponseStart
+::: h2corn.types.HTTPResponseStart
     options:
       show_signature: false
 
-::: h2corn.HTTPResponseBody
+::: h2corn.types.HTTPResponseBody
     options:
       show_signature: false
 
-::: h2corn.HTTPResponseTrailers
+::: h2corn.types.HTTPResponseTrailers
     options:
       show_signature: false
 
-::: h2corn.HTTPResponsePathsend
+::: h2corn.types.HTTPResponsePathsend
     options:
       show_signature: false
 
-::: h2corn.HTTPResponseZeroCopySend
+::: h2corn.types.SupportsFileno
     options:
       show_signature: false
 
-::: h2corn.HTTPResponseEarlyHint
+::: h2corn.types.HTTPResponseZeroCopySend
+    options:
+      show_signature: false
+
+::: h2corn.types.HTTPResponseEarlyHint
     options:
       show_signature: false

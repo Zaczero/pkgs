@@ -13,7 +13,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use crate::app_call::AppCallArgs;
 use crate::config::ServerConfig;
 use crate::error::H2CornError;
-use crate::h2_frame::{ErrorCode, StreamId};
+use crate::h2::frame::{ErrorCode, StreamId};
 use crate::http::scope::{ScopeHost, default_scope_view};
 use crate::http::types::RequestHead;
 use crate::proxy_protocol::ConnectionInfo;
@@ -882,7 +882,10 @@ impl StreamInput {
     }
 }
 
-fn merge_h2_input_credit(current: &mut Option<H2InputCredit>, additional: Option<H2InputCredit>) {
+pub(crate) fn merge_h2_input_credit(
+    current: &mut Option<H2InputCredit>,
+    additional: Option<H2InputCredit>,
+) {
     match (current, additional) {
         (Some(current), Some(additional)) => current.merge(additional),
         (slot @ None, Some(additional)) => *slot = Some(additional),
@@ -947,7 +950,7 @@ pub(crate) mod test_fixtures {
         BindTarget, ForwardedFields, Http1Config, Http2Config, LogFormat, ProxyConfig,
         ResponseHeaderConfig, ServerConfig, WebSocketConfig,
     };
-    use crate::h2_frame::DEFAULT_MAX_FRAME_SIZE;
+    use crate::h2::frame::DEFAULT_MAX_FRAME_SIZE;
     use crate::http::policy::RequestPolicies;
     use crate::proxy_protocol::{
         ConnectionInfo, ConnectionPeer, ProxyProtocolMode, ServerAddr, ServerEndpoint,
@@ -1129,7 +1132,7 @@ mod tests {
         AppRuntimeHandle, H2InputCreditQueue, RequestAdmission, RequestCompletion,
         RequestSettlement, RequestTaskGuard, RuntimeLimits, ScopedOwnerTracker,
     };
-    use crate::h2_frame::StreamId;
+    use crate::h2::frame::StreamId;
     use crate::pyloop::TaskSlot;
 
     fn active_owners(tracker: &ScopedOwnerTracker) -> usize {

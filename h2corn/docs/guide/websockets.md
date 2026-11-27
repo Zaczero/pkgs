@@ -36,9 +36,13 @@ async def echo(ws: WebSocket):
         pass
 ```
 
-Once the peer is gone, `send()` raises `OSError` — see
-[What `send()` raises](../asgi.md#what-send-raises). Starlette surfaces that as
-`WebSocketDisconnect`.
+Once the peer is gone, `send()` raises
+[`SendAfterCloseError`][h2corn.SendAfterCloseError] (a subclass of `OSError`) —
+see [What `send()` raises](../asgi.md#what-send-raises).
+[Starlette](https://www.starlette.io/) and
+[FastAPI](https://fastapi.tiangolo.com/) surface that as `WebSocketDisconnect`.
+For typed message contracts, see
+[WebSocket scope and messages](../api/websockets.md).
 
 ## Why the HTTP/2 transport matters
 
@@ -52,18 +56,19 @@ than a hijacked socket. Two practical consequences:
 
 ## Limits and keep-alives
 
-See [WebSocket options](../configuration.md#websocket) for defaults and CLI flags:
+See [WebSocket options](../configuration.md#websocket) and
+[`Config`][h2corn.Config] for defaults and CLI flags:
 
 - [`websocket_max_message_size`](../configuration.md#option-websocket_max_message_size) caps a reassembled message, not one
   frame: fragments are accounted as they arrive, and a compressed
-  message is measured after decompression. Set it to `0` to remove the
-  cap entirely.
+  message is measured after decompression. Set it to `none` on the CLI (or
+  `None` in Python) to remove the cap entirely.
 - [`websocket_per_message_deflate`](../configuration.md#option-websocket_per_message_deflate) controls whether the server accepts
   the [permessage-deflate](https://datatracker.ietf.org/doc/html/rfc7692)
   compression extension when a client offers it.
-- [`websocket_ping_interval`](../configuration.md#option-websocket_ping_interval) and [`websocket_ping_timeout`](../configuration.md#option-websocket_ping_timeout) keep idle
+- [`websocket_ping_interval`](../configuration.md#option-websocket_ping_interval) and [`timeout_websocket_ping`](../configuration.md#option-timeout_websocket_ping) keep idle
   connections alive and detect dead peers. Setting `websocket_ping_interval`
-  to `0` disables both pings and their timeout.
+  to `none` on the CLI (or `None` in Python) disables both pings and their timeout.
 
 ## HTTP/2-only deployment
 

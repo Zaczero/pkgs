@@ -6,7 +6,8 @@ import math
 import os
 import socket
 import string
-from collections.abc import Callable, Mapping
+import sys
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import MISSING, InitVar, dataclass, field, fields
 from functools import cache
 from pathlib import Path
@@ -21,16 +22,19 @@ from typing import (
     overload,
 )
 
-from h2corn._log import LogFormat
+from h2corn.types import (
+    ClientCertMode,
+    ForwardedField,
+    LifespanMode,
+    LogFormat,
+    LoopImpl,
+    ProxyProtocolMode,
+    ServerHeaderMode,
+)
 
 if TYPE_CHECKING:
     from typing import Self
 
-ProxyProtocolMode = Literal['off', 'v1', 'v2']
-LifespanMode = Literal['auto', 'on', 'off']
-ServerHeaderMode = Literal['off', 'on', 'full']
-CertReqsMode = Literal['none', 'optional', 'required']
-LoopImpl = Literal['auto', 'asyncio', 'uvloop']
 _CliAction = Literal['bool', 'append']
 _StringCollection = tuple[object, ...] | list[object] | set[object] | frozenset[object]
 _StringTupleValue = str | _StringCollection | None
@@ -41,7 +45,7 @@ _PROXY_PROTOCOL_MODES = get_args(ProxyProtocolMode)
 _LOG_FORMATS = get_args(LogFormat)
 _LIFESPAN_MODES = get_args(LifespanMode)
 _SERVER_HEADER_MODES = get_args(ServerHeaderMode)
-_CERT_REQS_MODES = get_args(CertReqsMode)
+_CLIENT_CERT_MODES = get_args(ClientCertMode)
 _LOOP_IMPLS = get_args(LoopImpl)
 CONFIG_PATH_ENV_VAR = 'H2CORN_CONFIG'
 _OPTION_METADATA_KEY = 'h2corn_option'
@@ -52,6 +56,15 @@ _H2_MAX_WINDOW_SIZE = 2_147_483_647
 _U32_MAX = (1 << 32) - 1
 _U64_MAX = (1 << 64) - 1
 DEFAULT_BIND = ('127.0.0.1:8000',)
+
+
+class _DefaultBind(tuple[str, ...]):
+    __slots__ = ()
+
+
+# Distinct sentinel tuple so `Config(bind=DEFAULT_BIND, port=9000)` is detected
+# as an explicit `bind` argument rather than conflated with the default.
+_DEFAULT_BIND_SENTINEL: tuple[str, ...] = _DefaultBind(DEFAULT_BIND)
 # `host` and `port` are not options in their own right -- they compose into
 # `bind` -- so both ingresses have to convert them by hand. One table, so the
 # environment and a parsed mapping cannot disagree about what `port` accepts.
@@ -68,7 +81,7 @@ def _identity(value: Any) -> Any:
     return value
 
 
-def _parse_bool(value: str):
+def _parse_bool(value: str) -> bool:
     normalized = value.strip().lower()
     if normalized in {'1', 'true', 'yes', 'on'}:
         return True
@@ -77,15 +90,29 @@ def _parse_bool(value: str):
     raise ValueError(f'invalid boolean value: {value!r}')
 
 
-def _parse_octal(value: str):
+def _parse_optional_int(value: str) -> int | None:
+    stripped = value.strip()
+    if stripped.lower() == 'none':
+        return None
+    return int(stripped)
+
+
+def _parse_optional_float(value: str) -> float | None:
+    stripped = value.strip()
+    if stripped.lower() == 'none':
+        return None
+    return float(stripped)
+
+
+def _parse_octal(value: str) -> int:
     return int(value, 8)
 
 
-def _parse_csv_tuple(value: str):
+def _parse_csv_tuple(value: str) -> tuple[str, ...]:
     return tuple(stripped for item in value.split(',') if (stripped := item.strip()))
 
 
-def _parse_header_lines(value: str):
+def _parse_header_lines(value: str) -> tuple[str, ...]:
     """Split an environment value into `name: value` headers, one per line.
 
     Not comma-separated like the other list options: a comma is ordinary
@@ -96,7 +123,7 @@ def _parse_header_lines(value: str):
     return tuple(stripped for item in value.splitlines() if (stripped := item.strip()))
 
 
-def _parse_bind_env(value: str):
+def _parse_bind_env(value: str) -> tuple[str, ...]:
     return tuple(
         stripped
         for line in value.splitlines()
@@ -105,7 +132,7 @@ def _parse_bind_env(value: str):
     )
 
 
-def _validate_forwarded_allow_ip(value: str):
+def _validate_trusted_peer(value: str) -> str:
     if value in {'*', 'unix'}:
         return value
     try:
@@ -114,15 +141,15 @@ def _validate_forwarded_allow_ip(value: str):
         else:
             ipaddress.ip_address(value)
     except ValueError as exc:
-        raise ValueError(f'invalid forwarded_allow_ips entry: {value!r}') from exc
+        raise ValueError(f'invalid trusted_peers entry: {value!r}') from exc
     return value
 
 
-def _invalid_bind_target(kind: str, value: str, detail: str):
+def _invalid_bind_target(kind: str, value: str, detail: str) -> ValueError:
     return ValueError(f'invalid {kind} bind target {value!r}: {detail}')
 
 
-def _normalize_str_tuple(value: _StringTupleValue):
+def _normalize_str_tuple(value: _StringTupleValue) -> tuple[str, ...]:
     """Map None to (), split strings on commas, and stringify collection entries."""
     if value is None:
         return ()
@@ -145,17 +172,17 @@ def _normalize_header_tuple(value: _StringTupleValue) -> tuple[str, ...]:
     return tuple(str(item) for item in value)
 
 
-def _normalize_forwarded_allow_ips(value: _StringTupleValue) -> tuple[str, ...]:
+def _normalize_trusted_peers(value: _StringTupleValue) -> tuple[str, ...]:
     """Normalize a string or collection, then validate each proxy peer."""
-    return tuple(
-        _validate_forwarded_allow_ip(entry) for entry in _normalize_str_tuple(value)
-    )
+    return tuple(_validate_trusted_peer(entry) for entry in _normalize_str_tuple(value))
 
 
-_FORWARDED_FIELD_NAMES = ('for', 'proto', 'host', 'port', 'prefix', 'forwarded')
+_FORWARDED_FIELD_NAMES: tuple[ForwardedField, ...] = get_args(ForwardedField)
 
 
-def _normalize_forwarded_fields(value: _StringTupleValue) -> tuple[str, ...]:
+def _normalize_forwarded_fields(
+    value: _StringTupleValue,
+) -> tuple[ForwardedField, ...]:
     """Trim, lowercase, deduplicate, and validate forwarded-field names."""
     fields = tuple(
         dict.fromkeys(
@@ -176,18 +203,18 @@ def _normalize_forwarded_fields(value: _StringTupleValue) -> tuple[str, ...]:
             "forwarded_fields cannot combine 'forwarded' with "
             f'X-family field(s): {", ".join(repr(field) for field in x_family)}'
         )
-    return fields
+    return cast('tuple[ForwardedField, ...]', fields)
 
 
-def _optional_path(value: _PathValue):
+def _optional_path(value: _PathValue) -> Path | None:
     """Convert string and PathLike inputs to Path while preserving None."""
     if value is None or isinstance(value, Path):
         return value
     return Path(value)
 
 
-def _optional_principal(name: str):
-    def normalize(value: _PrincipalValue):
+def _optional_principal(name: str) -> Callable[[_PrincipalValue], str | int | None]:
+    def normalize(value: _PrincipalValue) -> str | int | None:
         """Accept None, an exact int, or a non-empty str; decimal strings become ints."""
         if value is None:
             return None
@@ -258,9 +285,9 @@ def format_tcp_bind(host: str, port: int) -> str:
     return f'{host}:{port}'
 
 
-def _normalize_bind_specs(value: _BindValue):
+def _normalize_bind_specs(value: _BindValue) -> tuple[str, ...]:
     """Normalize bind strings or collections to validated listener strings."""
-    if value is None:
+    if value is None or value is _DEFAULT_BIND_SENTINEL:
         return DEFAULT_BIND
     if isinstance(value, str):
         items = _parse_bind_env(value)
@@ -288,7 +315,7 @@ def _normalize_bind_specs(value: _BindValue):
 def bind_from_convenience(
     host: str | None,
     port: int | None,
-):
+) -> tuple[str, ...] | None:
     if host is None and port is None:
         return None
     if port is not None:
@@ -329,7 +356,7 @@ _normalize_server_header = _choice_normalizer(
 )
 _normalize_log_format = _choice_normalizer('log format', _LOG_FORMATS)
 _normalize_lifespan = _choice_normalizer('lifespan mode', _LIFESPAN_MODES)
-_normalize_cert_reqs = _choice_normalizer('cert_reqs mode', _CERT_REQS_MODES)
+_normalize_client_cert_mode = _choice_normalizer('client_cert_mode', _CLIENT_CERT_MODES)
 _normalize_loop = _choice_normalizer('loop implementation', _LOOP_IMPLS)
 
 
@@ -373,7 +400,7 @@ def _optional_bounded_int(
     return normalize
 
 
-def _non_negative_float(name: str) -> Callable[[int | float], float]:
+def _non_negative_float(name: str) -> Callable[[float], float]:
     def normalize(value: float) -> float:
         """Convert exact integers to float; reject bool, non-finite, and negative values."""
         # Exact int or float only; bool is a subclass of int and must not
@@ -392,6 +419,42 @@ def _non_negative_float(name: str) -> Callable[[int | float], float]:
             raise ValueError(f'{name} must be a finite number of seconds')
         if value < 0:
             raise ValueError(f'{name} must be non-negative')
+        return value
+
+    return normalize
+
+
+def _optional_non_negative_float(
+    name: str,
+) -> Callable[[float | None], float | None]:
+    normalize_float = _non_negative_float(name)
+
+    def normalize(value: float | None) -> float | None:
+        """Accept None or a non-negative finite int/float; normalize ints to float."""
+        if value is None:
+            return None
+        return normalize_float(value)
+
+    return normalize
+
+
+def _optional_positive_float(
+    name: str,
+) -> Callable[[float | None], float | None]:
+    def normalize(value: float | None) -> float | None:
+        """Accept None or a positive finite int/float; normalize ints to float."""
+        if value is None:
+            return None
+        if type(value) is int:
+            value = float(value)
+        elif type(value) is not float:
+            raise TypeError(
+                f'{name} must be an int, float, or None, got {type(value).__name__}'
+            )
+        if not math.isfinite(value):
+            raise ValueError(f'{name} must be a finite number of seconds')
+        if value <= 0:
+            raise ValueError(f'{name} must be positive or None')
         return value
 
     return normalize
@@ -447,16 +510,18 @@ def _request_policy_path(value: str) -> str:
     return value
 
 
-_VALIDATE_POLICY_BODY_SIZE = _bounded_int(
+_VALIDATE_POLICY_BODY_SIZE = _optional_bounded_int(
     'max_request_body_size', minimum=0, maximum=_U64_MAX
 )
-_VALIDATE_POLICY_BODY_IDLE = _non_negative_float('timeout_request_body_idle')
-_VALIDATE_POLICY_RESPONSE_STALL = _non_negative_float('h2_timeout_response_stall')
+_VALIDATE_POLICY_BODY_IDLE = _optional_non_negative_float('timeout_request_body_idle')
+_VALIDATE_POLICY_RESPONSE_STALL = _optional_non_negative_float(
+    'h2_timeout_response_stall'
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RequestPolicy:
-    """Complete body and HTTP/2 response-stall policy for matching request paths.
+    """Path-specific body and HTTP/2 response-stall policy overrides.
 
     Attributes:
         path: An exact ASCII request path or slash-delimited subtree ending in
@@ -464,19 +529,28 @@ class RequestPolicy:
             case-sensitively and percent escapes are not decoded. `/service/*`
             matches `/service/` and its descendants, not `/service` itself.
         max_request_body_size: Maximum request-body bytes as an exact integer
-            from `0` through `18_446_744_073_709_551_615`. Use `0` to disable
-            the cumulative size limit. Unmatched native gRPC requests are exempt
-            when `Config.grpc` is enabled; see `Config.grpc`.
-        timeout_request_body_idle: Maximum seconds without request-body data.
-            Use `0` to disable the idle timer. Unmatched native gRPC requests
-            are exempt when `Config.grpc` is enabled; see `Config.grpc`.
+            from `0` through `18_446_744_073_709_551_615`, or `None` to inherit
+            [`Config.max_request_body_size`][h2corn.Config]. Use `0` to
+            explicitly disable the cumulative size limit for matching paths.
+            Unmatched native gRPC requests are exempt when `Config.grpc` is
+            enabled; see `Config.grpc`.
+        timeout_request_body_idle: Maximum seconds without request-body data,
+            or `None` to inherit
+            [`Config.timeout_request_body_idle`][h2corn.Config]. Use `0` to
+            explicitly disable the idle timer for matching paths. Unmatched
+            native gRPC requests are exempt when `Config.grpc` is enabled; see
+            `Config.grpc`.
         h2_timeout_response_stall: Maximum seconds response bytes may remain
-            blocked by HTTP/2 peer flow control. Use `0` to disable the timer.
+            blocked by HTTP/2 peer flow control, or `None` to inherit
+            [`Config.h2_timeout_response_stall`][h2corn.Config]. Use `0` to
+            explicitly disable the timer for matching paths.
 
-    A matching rule takes precedence over the native gRPC streaming defaults
-    and replaces all three global values; it does not inherit individual values
-    from `Config`. Native gRPC admission is still controlled by `Config.grpc`
-    (when disabled, native gRPC receives HTTP 415 even if a path rule matches).
+    A matching rule takes precedence over the native gRPC streaming defaults.
+    Any omitted (`None`) field inherits the corresponding global `Config`
+    setting, so overriding only `max_request_body_size` for `/upload/*` does
+    not require duplicating timeouts. Native gRPC admission is still controlled
+    by `Config.grpc` (when disabled, native gRPC receives HTTP 415 even if a
+    path rule matches).
 
     Construction accepts exact integers or floats for timeout seconds and
     normalizes them to floats. Booleans, non-finite numbers, and negative
@@ -489,9 +563,9 @@ class RequestPolicy:
     """
 
     path: str
-    max_request_body_size: int
-    timeout_request_body_idle: float
-    h2_timeout_response_stall: float
+    max_request_body_size: int | None = None
+    timeout_request_body_idle: float | None = None
+    h2_timeout_response_stall: float | None = None
 
     def __reduce__(self) -> tuple[object, tuple[Any, ...]]:
         values = {item.name: getattr(self, item.name) for item in fields(self)}
@@ -525,25 +599,28 @@ def _request_policy_from_mapping(value: object) -> RequestPolicy:
         raise TypeError('request_policies entries must be tables')
     mapping = cast('Mapping[str, object]', value)
     keys = set(mapping)
-    expected_fields = set(_REQUEST_POLICY_FIELDS)
-    if keys != expected_fields:
-        missing = sorted(expected_fields - keys)
-        unknown = sorted(keys - expected_fields)
+    unknown = sorted(keys - _REQUEST_POLICY_FIELDS)
+    missing = ['path'] if 'path' not in keys else []
+    if missing or unknown:
         details: list[str] = []
         if missing:
             details.append(f'missing: {", ".join(missing)}')
         if unknown:
             details.append(f'unknown: {", ".join(unknown)}')
         raise ValueError(
-            'request_policies entries must contain exactly path, '
+            'request_policies entries require path and accept only '
             'max_request_body_size, timeout_request_body_idle, and '
             'h2_timeout_response_stall (' + '; '.join(details) + ')'
         )
     return RequestPolicy(
         path=cast('str', mapping['path']),
-        max_request_body_size=cast('int', mapping['max_request_body_size']),
-        timeout_request_body_idle=cast('float', mapping['timeout_request_body_idle']),
-        h2_timeout_response_stall=cast('float', mapping['h2_timeout_response_stall']),
+        max_request_body_size=cast('int | None', mapping.get('max_request_body_size')),
+        timeout_request_body_idle=cast(
+            'float | None', mapping.get('timeout_request_body_idle')
+        ),
+        h2_timeout_response_stall=cast(
+            'float | None', mapping.get('h2_timeout_response_stall')
+        ),
     )
 
 
@@ -726,6 +803,8 @@ def config_options() -> tuple[ConfigOption, ...]:
         else:
             default_factory = cast('Callable[[], Any]', config_field.default_factory)
             default = default_factory()
+        if default is _DEFAULT_BIND_SENTINEL:
+            default = DEFAULT_BIND
         options.append(
             ConfigOption(
                 name=config_field.name,
@@ -762,18 +841,18 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
     OptionGroup(
         'Listeners',
         'How `h2corn` accepts connections.',
-        ('bind', 'uds_permissions', 'backlog', 'reuse_port'),
+        ('bind', 'unix_permissions', 'backlog', 'reuse_port'),
     ),
     OptionGroup(
         'TLS',
         'Direct TLS for TCP listeners. Leave unset when terminating TLS at a proxy.',
-        ('certfile', 'keyfile', 'ca_certs', 'cert_reqs'),
+        ('certfile', 'keyfile', 'ca_certs', 'client_cert_mode'),
     ),
     OptionGroup(
         'Process and workers',
         'Process identity, worker pool, and lifecycle on Unix.',
         (
-            'pid',
+            'pidfile',
             'user',
             'group',
             'umask',
@@ -794,7 +873,7 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
             'grpc',
             'access_log',
             'log_format',
-            'max_concurrent_streams',
+            'h2_max_concurrent_streams',
             'limit_request_head_size',
             'limit_request_line',
             'limit_request_fields',
@@ -814,9 +893,9 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
         'Timeouts',
         (
             'Connection-level timeouts in seconds. For the optional timeouts, '
-            '`0` disables the timer. For `timeout_graceful_shutdown`, `0` means '
-            'no graceful wait — stop immediately rather than waiting for '
-            'in-flight work.'
+            '`None` (or `"none"` in CLI, env, or TOML) disables the timer. For '
+            '`timeout_graceful_shutdown`, `0` means no graceful wait — stop '
+            'immediately rather than waiting for in-flight work.'
         ),
         (
             'timeout_handshake',
@@ -835,7 +914,7 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
             'websocket_max_message_size',
             'websocket_per_message_deflate',
             'websocket_ping_interval',
-            'websocket_ping_timeout',
+            'timeout_websocket_ping',
         ),
     ),
     OptionGroup(
@@ -843,7 +922,7 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
         'Trust boundaries with the upstream proxy and default response headers.',
         (
             'proxy_headers',
-            'forwarded_allow_ips',
+            'trusted_peers',
             'forwarded_fields',
             'proxy_protocol',
             'server_header',
@@ -900,12 +979,19 @@ class Config:
     3. TOML file (via `--config` or `H2CORN_CONFIG`)
     4. Built-in defaults
 
-    Invalid combinations (for example,
-    `certfile` without `keyfile`, or a Unix listener with TLS) raise
-    `ValueError` at construction time.
-
     Unix listeners (`unix:PATH`) and the `user`/`group`/`umask` options
     are POSIX-only.
+
+    Raises:
+        TypeError: An option has the wrong Python type.
+        ValueError: An option value or combination (for example, `certfile`
+            without `keyfile`, `bind` with `host`/`port`, or TLS on a Unix
+            listener) is invalid.
+        NotImplementedError: An option is unsupported on this platform (for
+            example, `reuse_port=True` without `SO_REUSEPORT` or
+            `loop='uvloop'` on Windows).
+        ModuleNotFoundError: `loop='uvloop'` is requested without the `uvloop`
+            package installed.
 
     Examples:
         Configure an option without starting a server:
@@ -935,22 +1021,22 @@ class Config:
         converter=_normalize_lifespan,
         cli_choices=_LIFESPAN_MODES,
     )
-    timeout_lifespan_startup: float = _option(
+    timeout_lifespan_startup: float | None = _option(
         default=60.0,
-        doc='Maximum time to wait for ASGI lifespan startup in seconds. Use 0 to disable.',
-        env_parse=float,
-        converter=_non_negative_float('timeout_lifespan_startup'),
-        cli_type=float,
+        doc='Maximum time to wait for ASGI lifespan startup in seconds. Use None (or "none") to disable.',
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('timeout_lifespan_startup'),
+        cli_type=_parse_optional_float,
     )
-    timeout_lifespan_shutdown: float = _option(
+    timeout_lifespan_shutdown: float | None = _option(
         default=30.0,
-        doc='Maximum time to wait for ASGI lifespan shutdown in seconds. Use 0 to disable.',
-        env_parse=float,
-        converter=_non_negative_float('timeout_lifespan_shutdown'),
-        cli_type=float,
+        doc='Maximum time to wait for ASGI lifespan shutdown in seconds. Use None (or "none") to disable.',
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('timeout_lifespan_shutdown'),
+        cli_type=_parse_optional_float,
     )
     bind: tuple[str, ...] = _option(
-        default_factory=lambda: DEFAULT_BIND,
+        default_factory=lambda: _DEFAULT_BIND_SENTINEL,
         doc='Listener addresses to bind. Repeat the flag to add more listeners. Supports HOST:PORT, [IPv6]:PORT, unix:PATH, and fd://N.',
         env_parse=_parse_bind_env,
         converter=_normalize_bind_specs,
@@ -959,11 +1045,11 @@ class Config:
         cli_type=str,
         cli_metavar='ADDRESS',
     )
-    uds_permissions: int | None = _option(
+    unix_permissions: int | None = _option(
         default=None,
         doc='Octal mask for Unix Domain Socket permissions.',
         env_parse=_parse_octal,
-        converter=_optional_bounded_int('uds_permissions', minimum=0, maximum=0o777),
+        converter=_optional_bounded_int('unix_permissions', minimum=0, maximum=0o777),
         cli_type=_parse_octal,
     )
     backlog: int = _option(
@@ -1001,14 +1087,14 @@ class Config:
         converter=_optional_path,
         cli_type=Path,
     )
-    cert_reqs: CertReqsMode = _option(
+    client_cert_mode: ClientCertMode = _option(
         default='none',
         doc='Client certificate verification mode for direct TLS.',
-        env_parse=_normalize_cert_reqs,
-        converter=_normalize_cert_reqs,
-        cli_choices=_CERT_REQS_MODES,
+        env_parse=_normalize_client_cert_mode,
+        converter=_normalize_client_cert_mode,
+        cli_choices=_CLIENT_CERT_MODES,
     )
-    pid: Path | None = _option(
+    pidfile: Path | None = _option(
         default=None,
         doc='Write the server process PID to this file. On POSIX, only its owner may write it; the process umask may further restrict access.',
         env_parse=Path,
@@ -1075,12 +1161,12 @@ class Config:
         converter=_bounded_int('loop_threads', minimum=1),
         cli_type=int,
     )
-    max_requests: int = _option(
-        default=0,
-        doc='Maximum number of requests or WebSocket sessions a worker should complete before retiring. Use 0 to disable.',
-        env_parse=int,
-        converter=_bounded_int('max_requests', minimum=0),
-        cli_type=int,
+    max_requests: int | None = _option(
+        default=None,
+        doc='Maximum number of requests or WebSocket sessions a worker should complete before retiring. Use None (or "none") to disable.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int('max_requests', minimum=1),
+        cli_type=_parse_optional_int,
     )
     max_requests_jitter: int = _option(
         default=0,
@@ -1089,12 +1175,12 @@ class Config:
         converter=_bounded_int('max_requests_jitter', minimum=0),
         cli_type=int,
     )
-    timeout_worker_healthcheck: float = _option(
+    timeout_worker_healthcheck: float | None = _option(
         default=30.0,
-        doc='Maximum time between worker healthcheck heartbeats before the supervisor replaces the worker. Use 0 to disable.',
-        env_parse=float,
-        converter=_non_negative_float('timeout_worker_healthcheck'),
-        cli_type=float,
+        doc='Maximum time between worker healthcheck heartbeats before the supervisor replaces the worker. Use None (or "none") to disable.',
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('timeout_worker_healthcheck'),
+        cli_type=_parse_optional_float,
     )
     http1: bool = _option(
         default=True,
@@ -1150,54 +1236,58 @@ class Config:
         converter=_normalize_log_format,
         cli_choices=_LOG_FORMATS,
     )
-    max_concurrent_streams: int = _option(
+    h2_max_concurrent_streams: int = _option(
         default=256,
         doc='Maximum active HTTP/2 streams per connection. At least 1.',
         env_parse=int,
-        converter=_bounded_int('max_concurrent_streams', minimum=1, maximum=_U32_MAX),
+        converter=_bounded_int(
+            'h2_max_concurrent_streams', minimum=1, maximum=_U32_MAX
+        ),
         cli_type=int,
     )
-    limit_request_head_size: int = _option(
+    limit_request_head_size: int | None = _option(
         default=1_048_576,
-        doc='Maximum total HTTP/1.1 request head size in bytes. Use 0 for no limit.',
-        env_parse=int,
-        converter=_bounded_int('limit_request_head_size', minimum=0),
-        cli_type=int,
+        doc='Maximum total HTTP/1.1 request head size in bytes. Use None (or "none") for no limit.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int('limit_request_head_size', minimum=1),
+        cli_type=_parse_optional_int,
     )
-    limit_request_line: int = _option(
+    limit_request_line: int | None = _option(
         default=16_384,
-        doc='Maximum HTTP/1.1 request line size in bytes. Use 0 for no limit.',
-        env_parse=int,
-        converter=_bounded_int('limit_request_line', minimum=0),
-        cli_type=int,
+        doc='Maximum HTTP/1.1 request line size in bytes. Use None (or "none") for no limit.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int('limit_request_line', minimum=1),
+        cli_type=_parse_optional_int,
     )
-    limit_request_fields: int = _option(
+    limit_request_fields: int | None = _option(
         default=100,
-        doc='Maximum number of request header fields; HTTP/2 counts every decoded field, including duplicates. Use 0 for no limit.',
-        env_parse=int,
-        converter=_bounded_int('limit_request_fields', minimum=0),
-        cli_type=int,
+        doc='Maximum number of request header fields; HTTP/2 counts every decoded field, including duplicates. Use None (or "none") for no limit.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int('limit_request_fields', minimum=1),
+        cli_type=_parse_optional_int,
     )
-    limit_request_field_size: int = _option(
+    limit_request_field_size: int | None = _option(
         default=32_768,
-        doc='Maximum individual HTTP/1.1 header field size in bytes. Use 0 for no limit.',
-        env_parse=int,
-        converter=_bounded_int('limit_request_field_size', minimum=0),
-        cli_type=int,
+        doc='Maximum individual HTTP/1.1 header field size in bytes. Use None (or "none") for no limit.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int('limit_request_field_size', minimum=1),
+        cli_type=_parse_optional_int,
     )
-    h2_max_header_list_size: int = _option(
+    h2_max_header_list_size: int | None = _option(
         default=1_048_576,
-        doc='Maximum decoded HTTP/2 header list size in bytes. Use 0 for no limit.',
-        env_parse=int,
-        converter=_bounded_int('h2_max_header_list_size', minimum=0, maximum=_U32_MAX),
-        cli_type=int,
+        doc='Maximum decoded HTTP/2 header list size in bytes. Use None (or "none") for no limit.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int(
+            'h2_max_header_list_size', minimum=1, maximum=_U32_MAX
+        ),
+        cli_type=_parse_optional_int,
     )
-    h2_max_header_block_size: int = _option(
+    h2_max_header_block_size: int | None = _option(
         default=1_048_576,
-        doc='Maximum compressed HTTP/2 header block size in bytes while collecting HEADERS and CONTINUATION frames. Use 0 for no limit.',
-        env_parse=int,
-        converter=_bounded_int('h2_max_header_block_size', minimum=0),
-        cli_type=int,
+        doc='Maximum compressed HTTP/2 header block size in bytes while collecting HEADERS and CONTINUATION frames. Use None (or "none") for no limit.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int('h2_max_header_block_size', minimum=1),
+        cli_type=_parse_optional_int,
     )
     h2_max_inbound_frame_size: int = _option(
         default=65_536,
@@ -1232,25 +1322,28 @@ class Config:
         ),
         cli_type=int,
     )
-    max_request_body_size: int = _option(
+    max_request_body_size: int | None = _option(
         default=1_073_741_824,
         doc=(
-            'Maximum request body size in bytes as an exact integer from 0 '
-            'through 18_446_744_073_709_551_615. Use 0 for no limit. Native '
-            'gRPC requests receive HTTP 415 when `grpc=False` and are exempt '
-            'by default when `grpc=True`; Connect and gRPC-Web requests use '
-            'this limit.'
+            'Maximum request body size in bytes as an exact positive integer '
+            'up to 18_446_744_073_709_551_615, or None (or "none") for no limit. '
+            'Native gRPC requests receive HTTP 415 when `grpc=False` and are '
+            'exempt by default when `grpc=True`; Connect and gRPC-Web requests '
+            'use this limit.'
         ),
-        env_parse=int,
-        converter=_bounded_int('max_request_body_size', minimum=0, maximum=_U64_MAX),
-        cli_type=int,
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int(
+            'max_request_body_size', minimum=1, maximum=_U64_MAX
+        ),
+        cli_type=_parse_optional_int,
     )
     request_policies: tuple[RequestPolicy, ...] = _option(
         default_factory=tuple,
         doc=(
             'Ordered path-specific body and HTTP/2 response-stall policies. '
-            'Each rule supplies all three values; the first exact path or '
-            'terminal `/*` subtree match replaces the global values.\n\n'
+            'The first exact path or terminal `/*` subtree match applies; '
+            'omitted (`None`) fields inherit the global `Config` setting, and '
+            '`0` explicitly disables that limit or timer for matching paths.\n\n'
             '**Protocol behavior.** Native '
             'gRPC admission is controlled by `grpc`; when disabled, gRPC '
             'requests receive HTTP 415 even if a path rule matches. When '
@@ -1269,8 +1362,8 @@ class Config:
             '- CLI: repeat `--request-policy` with one TOML inline table per rule. '
             'Explicit CLI rules replace the inherited table as a whole.\n'
             '- Python: pass a tuple of [`RequestPolicy`][h2corn.RequestPolicy] records.\n\n'
-            'Use `0` to disable an individual limit or timer. Config validation rejects '
-            'timeout values outside the runtime monotonic-clock range.'
+            'Config validation rejects timeout values outside the runtime '
+            'monotonic-clock range.'
         ),
         env_parse=_parse_request_policies_toml,
         converter=_normalize_request_policies,
@@ -1279,84 +1372,84 @@ class Config:
         cli_action='append',
         cli_metavar='TOML_TABLE',
     )
-    limit_concurrency: int = _option(
-        default=0,
-        doc='Maximum number of concurrent ASGI request or session tasks per worker. Use 0 for no limit.',
-        env_parse=int,
-        converter=_bounded_int('limit_concurrency', minimum=0),
-        cli_type=int,
+    limit_concurrency: int | None = _option(
+        default=None,
+        doc='Maximum number of concurrent ASGI request or session tasks per worker. Use None (or "none") for no limit.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int('limit_concurrency', minimum=1),
+        cli_type=_parse_optional_int,
     )
-    limit_connections: int = _option(
-        default=0,
-        doc='Maximum number of live client connections per worker. Use 0 for no limit.',
-        env_parse=int,
-        converter=_bounded_int('limit_connections', minimum=0),
-        cli_type=int,
+    limit_connections: int | None = _option(
+        default=None,
+        doc='Maximum number of live client connections per worker. Use None (or "none") for no limit.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int('limit_connections', minimum=1),
+        cli_type=_parse_optional_int,
     )
-    timeout_handshake: float = _option(
+    timeout_handshake: float | None = _option(
         default=5.0,
         doc=(
             'Maximum time from accepting a connection to a finished PROXY '
-            'preamble, TLS handshake and protocol preface, in seconds. Use 0 '
-            'to disable.'
+            'preamble, TLS handshake and protocol preface, in seconds. Use None '
+            '(or "none") to disable.'
         ),
-        env_parse=float,
-        converter=_non_negative_float('timeout_handshake'),
-        cli_type=float,
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('timeout_handshake'),
+        cli_type=_parse_optional_float,
     )
     timeout_graceful_shutdown: float = _option(
         default=30.0,
-        doc='Maximum time for workers to finish in-flight requests on shutdown, in seconds.',
+        doc='Maximum time for workers to finish in-flight requests on shutdown, in seconds. Use 0 to stop immediately.',
         env_parse=float,
         converter=_non_negative_float('timeout_graceful_shutdown'),
         cli_type=float,
     )
-    timeout_keep_alive: float = _option(
+    timeout_keep_alive: float | None = _option(
         default=120.0,
-        doc='Idle keep-alive timeout in seconds. Use 0 to disable.',
-        env_parse=float,
-        converter=_non_negative_float('timeout_keep_alive'),
-        cli_type=float,
+        doc='Idle keep-alive timeout in seconds. Use None (or "none") to disable.',
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('timeout_keep_alive'),
+        cli_type=_parse_optional_float,
     )
-    timeout_request_header: float = _option(
+    timeout_request_header: float | None = _option(
         default=10.0,
-        doc='Idle timeout in seconds while reading an HTTP request head or an HTTP/2 header block. Use 0 to disable.',
-        env_parse=float,
-        converter=_non_negative_float('timeout_request_header'),
-        cli_type=float,
+        doc='Idle timeout in seconds while reading an HTTP request head or an HTTP/2 header block. Use None (or "none") to disable.',
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('timeout_request_header'),
+        cli_type=_parse_optional_float,
     )
-    timeout_request_body_idle: float = _option(
+    timeout_request_body_idle: float | None = _option(
         default=60.0,
         doc=(
-            'Idle timeout in seconds while reading an HTTP request body. Use 0 '
-            'to disable. Native gRPC requests receive HTTP 415 when '
-            '`grpc=False` and are exempt by default when `grpc=True`; Connect and '
-            'gRPC-Web requests use this timeout.'
+            'Idle timeout in seconds while reading an HTTP request body. Use '
+            'None (or "none") to disable. Native gRPC requests receive HTTP 415 '
+            'when `grpc=False` and are exempt by default when `grpc=True`; '
+            'Connect and gRPC-Web requests use this timeout.'
         ),
-        env_parse=float,
-        converter=_non_negative_float('timeout_request_body_idle'),
-        cli_type=float,
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('timeout_request_body_idle'),
+        cli_type=_parse_optional_float,
     )
-    h2_timeout_response_stall: float = _option(
+    h2_timeout_response_stall: float | None = _option(
         default=60.0,
-        doc='Timeout in seconds for HTTP/2 response body bytes pinned behind peer flow control. Use 0 to disable.',
-        env_parse=float,
-        converter=_non_negative_float('h2_timeout_response_stall'),
-        cli_type=float,
+        doc='Timeout in seconds for HTTP/2 response body bytes pinned behind peer flow control. Use None (or "none") to disable.',
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('h2_timeout_response_stall'),
+        cli_type=_parse_optional_float,
     )
-    h2_timeout_write: float = _option(
+    h2_timeout_write: float | None = _option(
         default=60.0,
-        doc='Maximum time in seconds to finish pending HTTP/2 frame output and transport flushing. Progress does not renew the deadline; expiry closes the connection and every stream. Use 0 to disable.',
-        env_parse=float,
-        converter=_non_negative_float('h2_timeout_write'),
-        cli_type=float,
+        doc='Maximum time in seconds to finish pending HTTP/2 frame output and transport flushing. Progress does not renew the deadline; expiry closes the connection and every stream. Use None (or "none") to disable.',
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('h2_timeout_write'),
+        cli_type=_parse_optional_float,
     )
-    websocket_max_message_size: int = _option(
+    websocket_max_message_size: int | None = _option(
         default=16_777_216,
-        doc='Maximum WebSocket message size in bytes. Defaults to 16 MiB; use 0 for no limit.',
-        env_parse=int,
-        converter=_bounded_int('websocket_max_message_size', minimum=0),
-        cli_type=int,
+        doc='Maximum WebSocket message size in bytes. Defaults to 16 MiB; use None (or "none") for no limit.',
+        env_parse=_parse_optional_int,
+        converter=_optional_bounded_int('websocket_max_message_size', minimum=1),
+        cli_type=_parse_optional_int,
     )
     websocket_per_message_deflate: bool = _option(
         default=True,
@@ -1365,35 +1458,35 @@ class Config:
         converter=_exact_bool('websocket_per_message_deflate'),
         cli_action='bool',
     )
-    websocket_ping_interval: float = _option(
+    websocket_ping_interval: float | None = _option(
         default=60.0,
-        doc='Interval in seconds between server WebSocket ping frames. Use 0 to disable.',
-        env_parse=float,
-        converter=_non_negative_float('websocket_ping_interval'),
-        cli_type=float,
+        doc='Interval in seconds between server WebSocket ping frames. Use None (or "none") to disable.',
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('websocket_ping_interval'),
+        cli_type=_parse_optional_float,
     )
-    websocket_ping_timeout: float = _option(
+    timeout_websocket_ping: float | None = _option(
         default=30.0,
-        doc='Time limit in seconds to wait for a pong after a server WebSocket ping. Use 0 to disable. No effect while `websocket_ping_interval` is 0.',
-        env_parse=float,
-        converter=_non_negative_float('websocket_ping_timeout'),
-        cli_type=float,
+        doc='Time limit in seconds to wait for a pong after a server WebSocket ping. Use None (or "none") to disable. No effect while `websocket_ping_interval` is None.',
+        env_parse=_parse_optional_float,
+        converter=_optional_positive_float('timeout_websocket_ping'),
+        cli_type=_parse_optional_float,
     )
     proxy_headers: bool = _option(
         default=False,
-        doc='Enable forwarding-header processing for peers in `forwarded_allow_ips`; `forwarded_fields` selects the facts and dialect.',
+        doc='Enable forwarding-header processing for peers in `trusted_peers`; `forwarded_fields` selects the facts and dialect.',
         env_parse=_parse_bool,
         converter=_exact_bool('proxy_headers'),
         cli_action='bool',
     )
-    forwarded_allow_ips: tuple[str, ...] = _option(
+    trusted_peers: tuple[str, ...] = _option(
         default_factory=lambda: ('127.0.0.1', '::1', 'unix'),
-        doc="Allowed IPs or networks (in CIDR notation) for proxy headers. Use '*' to trust all.",
+        doc="Allowed IPs, CIDR networks, or 'unix' for proxy headers. Use '*' to trust all.",
         env_parse=_parse_csv_tuple,
-        converter=_normalize_forwarded_allow_ips,
+        converter=_normalize_trusted_peers,
         cli_type=_parse_csv_tuple,
     )
-    forwarded_fields: tuple[str, ...] = _option(
+    forwarded_fields: tuple[ForwardedField, ...] = _option(
         default_factory=lambda: ('for', 'proto'),
         doc=(
             'Forwarding facts to interpret from a trusted proxy: `for`, `proto`, '
@@ -1449,13 +1542,82 @@ class Config:
     host: InitVar[str | None] = None
     port: InitVar[int | None] = None
 
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            root_path: str = '',
+            lifespan: LifespanMode = 'auto',
+            timeout_lifespan_startup: float | None = 60.0,
+            timeout_lifespan_shutdown: float | None = 30.0,
+            bind: str | Iterable[str] | None = ...,
+            unix_permissions: int | None = None,
+            backlog: int = 1024,
+            reuse_port: bool = False,
+            certfile: str | os.PathLike[str] | None = None,
+            keyfile: str | os.PathLike[str] | None = None,
+            ca_certs: str | os.PathLike[str] | None = None,
+            client_cert_mode: ClientCertMode = 'none',
+            pidfile: str | os.PathLike[str] | None = None,
+            user: str | int | None = None,
+            group: str | int | None = None,
+            umask: int | None = None,
+            workers: int = 1,
+            runtime_threads: int = 2,
+            loop: LoopImpl = 'auto',
+            loop_threads: int = 1,
+            max_requests: int | None = None,
+            max_requests_jitter: int = 0,
+            timeout_worker_healthcheck: float | None = 30.0,
+            http1: bool = True,
+            grpc: bool = False,
+            access_log: bool = True,
+            log_format: LogFormat = 'text',
+            h2_max_concurrent_streams: int = 256,
+            limit_request_head_size: int | None = 1_048_576,
+            limit_request_line: int | None = 16_384,
+            limit_request_fields: int | None = 100,
+            limit_request_field_size: int | None = 32_768,
+            h2_max_header_list_size: int | None = 1_048_576,
+            h2_max_header_block_size: int | None = 1_048_576,
+            h2_max_inbound_frame_size: int = 65_536,
+            h2_initial_stream_window_size: int = 8_388_608,
+            h2_initial_connection_window_size: int = 8_388_608,
+            max_request_body_size: int | None = 1_073_741_824,
+            request_policies: tuple[RequestPolicy, ...] = (),
+            limit_concurrency: int | None = None,
+            limit_connections: int | None = None,
+            timeout_handshake: float | None = 5.0,
+            timeout_graceful_shutdown: float = 30.0,
+            timeout_keep_alive: float | None = 120.0,
+            timeout_request_header: float | None = 10.0,
+            timeout_request_body_idle: float | None = 60.0,
+            h2_timeout_response_stall: float | None = 60.0,
+            h2_timeout_write: float | None = 60.0,
+            websocket_max_message_size: int | None = 16_777_216,
+            websocket_per_message_deflate: bool = True,
+            websocket_ping_interval: float | None = 60.0,
+            timeout_websocket_ping: float | None = 30.0,
+            proxy_headers: bool = False,
+            trusted_peers: str | Iterable[str] | None = ...,
+            forwarded_fields: str | Iterable[ForwardedField] | None = ...,
+            proxy_protocol: ProxyProtocolMode = 'off',
+            server_header: ServerHeaderMode = 'off',
+            date_header: bool = True,
+            response_headers: str | Iterable[str] | None = (),
+            host: str | None = None,
+            port: int | None = None,
+        ) -> None: ...
+
     def __post_init__(self, host: str | None, port: int | None) -> None:
+        bind_was_explicit = self.bind is not _DEFAULT_BIND_SENTINEL
         for option in config_options():
             normalized = option.metadata.normalize(getattr(self, option.name))
             object.__setattr__(self, option.name, normalized)
         convenience_bind = bind_from_convenience(host, port)
         if convenience_bind is not None:
-            if self.bind != DEFAULT_BIND:
+            if bind_was_explicit:
                 raise ValueError('bind cannot be combined with host or port')
             object.__setattr__(self, 'bind', convenience_bind)
         # Port 0 is no exception: listeners that ask for it share the one port
@@ -1469,23 +1631,33 @@ class Config:
             seen.add(spec)
         if self.reuse_port:
             if not hasattr(socket, 'SO_REUSEPORT'):
-                raise ValueError('reuse_port is not supported on this platform')
+                raise NotImplementedError(
+                    'reuse_port is not supported on this platform'
+                )
             for bind in self.bind:
                 if bind.startswith(('unix:', 'fd://')):
                     raise ValueError('reuse_port supports TCP listeners only')
-        if self.loop == 'uvloop' and importlib.util.find_spec('uvloop') is None:
-            raise ValueError(
-                "loop='uvloop' requires the uvloop package — install it with "
-                "the 'h2corn[uvloop]' extra"
-            )
+        if self.loop == 'uvloop':
+            if sys.platform == 'win32':
+                raise NotImplementedError("loop='uvloop' is not supported on Windows")
+            if importlib.util.find_spec('uvloop') is None:
+                raise ModuleNotFoundError(
+                    "loop='uvloop' requires the uvloop package — install it with "
+                    "the 'h2corn[uvloop]' extra",
+                    name='uvloop',
+                )
         tls_enabled = self.certfile is not None or self.keyfile is not None
         if tls_enabled and (self.certfile is None or self.keyfile is None):
             raise ValueError('certfile and keyfile must be configured together')
-        if self.ca_certs is not None and self.cert_reqs == 'none':
-            raise ValueError('ca_certs requires cert_reqs to be optional or required')
-        if self.cert_reqs != 'none' and self.ca_certs is None:
-            raise ValueError('cert_reqs optional/required requires ca_certs')
-        if (self.ca_certs is not None or self.cert_reqs != 'none') and not tls_enabled:
+        if self.ca_certs is not None and self.client_cert_mode == 'none':
+            raise ValueError(
+                'ca_certs requires client_cert_mode to be optional or required'
+            )
+        if self.client_cert_mode != 'none' and self.ca_certs is None:
+            raise ValueError('client_cert_mode optional/required requires ca_certs')
+        if (
+            self.ca_certs is not None or self.client_cert_mode != 'none'
+        ) and not tls_enabled:
             raise ValueError(
                 'client certificate verification requires certfile and keyfile'
             )
@@ -1496,7 +1668,7 @@ class Config:
                         raise ValueError('TLS is supported only on TCP listeners')
                     case TcpBindSpec() | FdBindSpec():
                         pass
-        if self.max_requests_jitter > 0 and self.max_requests == 0:
+        if self.max_requests_jitter > 0 and self.max_requests is None:
             raise ValueError('max_requests_jitter requires max_requests')
         # `proxy_headers` is the only spelling of "believe this peer's
         # forwarding headers". Turning it on while nothing can be believed, or
@@ -1508,9 +1680,9 @@ class Config:
                     'proxy_headers requires at least one forwarded_fields entry '
                     '— use proxy_headers=False to process no forwarding headers'
                 )
-            if not self.forwarded_allow_ips:
+            if not self.trusted_peers:
                 raise ValueError(
-                    'proxy_headers requires at least one forwarded_allow_ips entry '
+                    'proxy_headers requires at least one trusted_peers entry '
                     '— use proxy_headers=False to trust no peer'
                 )
         if self.h2_initial_stream_window_size > self.h2_initial_connection_window_size:
@@ -1528,7 +1700,7 @@ class Config:
         return _restore_config_v1, args
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str]) -> Self:
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
         """
         Build a [`Config`][h2corn.Config] from `H2CORN_*` environment variables.
 
@@ -1540,6 +1712,19 @@ class Config:
 
         The convenience pair `H2CORN_HOST` / `H2CORN_PORT` is accepted only
         when `H2CORN_BIND` is unset.
+
+        Args:
+            env: Mapping of environment variable names to values. Defaults to
+                `os.environ` when `None`.
+
+        Raises:
+            ValueError: An unknown `H2CORN_*` variable is present, a value
+                cannot be parsed, or the resulting configuration is invalid.
+            TypeError: A parsed value has the wrong Python type.
+            NotImplementedError: An enabled option is unsupported on this
+                platform.
+            ModuleNotFoundError: `H2CORN_LOOP=uvloop` is set without `uvloop`
+                installed.
 
         Examples:
             Pass an explicit mapping so the process environment is not involved:
@@ -1553,7 +1738,7 @@ class Config:
         return cls(**env_values(env))
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> Self:
+    def from_mapping(cls, data: Mapping[str, object]) -> Self:
         """
         Build a [`Config`][h2corn.Config] from a plain mapping (e.g. parsed JSON
         or TOML).
@@ -1563,6 +1748,18 @@ class Config:
         are coerced through the same parsing rules as the matching
         environment variable; other values are checked against the option's
         accepted types.
+
+        Args:
+            data: Mapping of `Config` field names (or `host`/`port`) to values.
+
+        Raises:
+            ValueError: Unknown keys are present, a string value cannot be
+                parsed, or the resulting configuration is invalid.
+            TypeError: A value has the wrong Python type.
+            NotImplementedError: An enabled option is unsupported on this
+                platform.
+            ModuleNotFoundError: `loop='uvloop'` is requested without `uvloop`
+                installed.
 
         Examples:
             String values use the same parsing rules as environment values:
@@ -1589,10 +1786,9 @@ class Config:
             else:
                 values[option.name] = value
         values |= {
-            key: CONVENIENCE_PARSERS[key](data[key])
-            if isinstance(data[key], str)
-            else data[key]
+            key: CONVENIENCE_PARSERS[key](raw) if isinstance(raw, str) else raw
             for key in CONVENIENCE_KEYS & data.keys()
+            for raw in (data[key],)
         }
         return cls(**values)
 
@@ -1608,14 +1804,13 @@ class Config:
         bind = ["127.0.0.1:8000"]
         workers = 4
         proxy_headers = true
-        forwarded_allow_ips = ["127.0.0.1", "::1", "unix"]
+        trusted_peers = ["127.0.0.1", "::1", "unix"]
         forwarded_fields = ["for", "proto"]
 
         [[request_policies]]
         path = "/example.Chat/*"
         max_request_body_size = 0
         timeout_request_body_idle = 0
-        h2_timeout_response_stall = 60.0
         ```
 
         Load it with:
@@ -1625,6 +1820,20 @@ class Config:
 
         config = Config.from_toml('h2corn.toml')
         ```
+
+        Args:
+            path: Path to the TOML configuration file.
+
+        Raises:
+            OSError: The file cannot be opened or read.
+            tomllib.TOMLDecodeError: The file is not valid TOML.
+            ValueError: Unknown keys, invalid values, or invalid combinations
+                are present.
+            TypeError: A value has the wrong Python type.
+            NotImplementedError: An enabled option is unsupported on this
+                platform.
+            ModuleNotFoundError: `loop='uvloop'` is requested without `uvloop`
+                installed.
         """
         import tomllib
 

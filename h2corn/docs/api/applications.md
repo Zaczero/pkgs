@@ -1,48 +1,48 @@
 ---
-description: ASGI application aliases, callables, and message unions exported by h2corn.
+description: ASGI application aliases, callables, and message unions exported by h2corn.types.
 ---
 
 # ASGI applications and aliases
 
-These aliases describe the callable boundary between an ASGI application and
-h2corn. [`Application`][h2corn.Application] accepts either the precise
-[`ASGIApp`][h2corn.ASGIApp] contract or the
-broader mutable-mapping annotations used by framework applications.
+These aliases in `h2corn.types` describe the callable boundary between an ASGI
+application and h2corn. [`Application`][h2corn.types.Application] accepts
+either the precise [`ASGIApp`][h2corn.types.ASGIApp] contract or the broader
+mutable-mapping annotations used by framework applications.
 
-::: h2corn.ASGIApp
+::: h2corn.types.ASGIApp
     options:
       show_signature: false
 
-::: h2corn.FrameworkASGIApp
+::: h2corn.types.FrameworkASGIApp
     options:
       show_signature: false
 
-::: h2corn.Application
+::: h2corn.types.Application
 
-::: h2corn.ApplicationFactory
+::: h2corn.types.ApplicationFactory
     options:
       show_signature: false
 
-::: h2corn.Receive
+::: h2corn.types.Receive
     options:
       show_signature: false
 
-::: h2corn.Send
+::: h2corn.types.Send
     options:
       show_signature: false
 
-::: h2corn.Scope
+::: h2corn.types.Scope
     options:
       show_signature: false
 
-::: h2corn.ReceiveMessage
+::: h2corn.types.ReceiveMessage
     options:
       show_signature: false
 
-::: h2corn.SendMessage
+::: h2corn.types.SendMessage
     options:
       show_signature: false
 
-::: h2corn.Message
+::: h2corn.types.Message
     options:
       show_signature: false

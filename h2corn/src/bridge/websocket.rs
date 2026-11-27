@@ -6,10 +6,10 @@ use pyo3::types::PyDict;
 #[cfg(test)]
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::bridge::{
-    EventSource, RequestInputShared, Requeueable, WebSocketInboundEvent, WebSocketOutboundEvent,
+    EventSource, ReceiveDriver, RequestInputShared, WebSocketInboundEvent, WebSocketOutboundEvent,
     build_websocket_inbound_event_ref, parse_websocket_outbound_event, receive_or_await,
     try_send_or_await,
 };
@@ -405,17 +405,17 @@ impl EventSource for WebSocketReceiveState {
 #[pyclass(frozen, immutable_type, name = "_WebSocketReceive")]
 pub(crate) struct PyWebSocketReceive {
     shard: WeakShard,
-    state: Arc<AsyncMutex<Requeueable<WebSocketReceiveState>>>,
+    driver: ReceiveDriver<WebSocketReceiveState>,
 }
 
 impl PyWebSocketReceive {
     pub(crate) fn new_stream(shard: &Shard, rx: WebSocketInboundReceiver) -> Self {
         Self {
             shard: Arc::downgrade(shard),
-            state: Arc::new(AsyncMutex::new(Requeueable::new(WebSocketReceiveState {
+            driver: ReceiveDriver::new(WebSocketReceiveState {
                 rx,
                 phase: WebSocketReceivePhase::PendingConnect,
-            }))),
+            }),
         }
     }
 }
@@ -426,7 +426,7 @@ impl PyWebSocketReceive {
         receive_or_await(
             py,
             &self.shard,
-            &self.state,
+            &self.driver,
             build_websocket_inbound_event_ref,
             || WebSocketInboundEvent::Disconnect {
                 code: close_code::NO_STATUS_RECEIVED,

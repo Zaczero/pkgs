@@ -19,12 +19,13 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from h2corn import ApplicationFactory, Config, Server, _lib
+from h2corn import Config, Server, _lib
 
 from tests._support import HANG_BOUND, gil_is_disabled, open_fd_count
 
 if TYPE_CHECKING:
     from h2corn._socket import ListenerLease
+    from h2corn.types import ApplicationFactory
 
 _posix_supervisor = pytest.mark.skipif(
     sys.platform == 'win32', reason='POSIX worker supervisor'
@@ -376,7 +377,7 @@ def test_event_loop_factory_selection_is_explicit() -> None:
             created_loops.append(automatic_loop)
             assert asyncio.get_event_loop() is automatic_loop
             assert isinstance(automatic_loop, asyncio.BaseEventLoop)
-            with pytest.raises(RuntimeError, match="loop='uvloop' requires"):
+            with pytest.raises(ModuleNotFoundError, match="loop='uvloop' requires"):
                 event_loop_factory('uvloop')
         else:
             automatic_loop = event_loop_factory('auto')()
@@ -811,7 +812,7 @@ def test_worker_entry_imports_after_privilege_drop(
             captured['app'] = app
             self.app = app
             self.config = config
-            self.releasing = False
+            self.is_draining = False
 
         async def _serve_worker_fds(self, *_args, **_kwargs):
             return None
@@ -873,7 +874,7 @@ def test_worker_ready_is_emitted_only_by_serve_fds_ready_callback(
         def __init__(self, app, config):
             self.app = app
             self.config = config
-            self.releasing = False
+            self.is_draining = False
 
         async def _serve_worker_fds(self, *_args, **kwargs):
             assert _supervisor._CONTROL_READY not in messages
@@ -934,7 +935,7 @@ def test_disabled_worker_healthcheck_never_creates_a_deadline(
     read_fd, write_fd = os.pipe()
     os.set_blocking(read_fd, False)
     monkeypatch.setattr(_supervisor.time, 'monotonic', lambda: 10.0)
-    disabled = _supervisor_state(Config(timeout_worker_healthcheck=0))
+    disabled = _supervisor_state(Config(timeout_worker_healthcheck=None))
     enabled = _supervisor_state(Config(timeout_worker_healthcheck=3.5))
     process = _FakeWorkerProcess(7)
     disabled.workers[7] = _supervisor._Worker(process, read_fd, None)
@@ -1006,7 +1007,9 @@ def test_worker_retirement_capacity_evicts_the_oldest_deadline(
         -1,
         None,
         expected_exit=True,
-        retirement=_supervisor._WorkerRetirement('request cleanup', 70.0),
+        retirement=_supervisor._WorkerRetirement(
+            _supervisor._RetirementPhase.REQUEST_CLEANUP, 70.0
+        ),
     )
     now = 11.0
     supervisor.workers[8] = _supervisor._Worker(
@@ -1014,7 +1017,9 @@ def test_worker_retirement_capacity_evicts_the_oldest_deadline(
         -1,
         None,
         expected_exit=True,
-        retirement=_supervisor._WorkerRetirement('request cleanup', 71.0),
+        retirement=_supervisor._WorkerRetirement(
+            _supervisor._RetirementPhase.REQUEST_CLEANUP, 71.0
+        ),
     )
 
     supervisor.reconcile()
@@ -1613,7 +1618,7 @@ def test_pidfile_limits_write_access_independently_of_umask(
     pid_path = tmp_path / 'h2corn.pid'
     previous_umask = os.umask(umask)
     try:
-        with _server._pidfile(Config(pid=pid_path)):
+        with _server._pidfile(Config(pidfile=pid_path)):
             assert pid_path.stat().st_mode & 0o777 == mode
             assert pid_path.read_text() == f'{os.getpid()}\n'
     finally:
@@ -1626,7 +1631,7 @@ def test_pidfile_writes_and_cleans_up_regular_file(tmp_path: Path) -> None:
 
     pid_path = tmp_path / 'h2corn.pid'
 
-    with _server._pidfile(Config(pid=pid_path)):
+    with _server._pidfile(Config(pidfile=pid_path)):
         assert pid_path.read_text() == f'{os.getpid()}\n'
 
     assert not pid_path.exists()
@@ -1641,7 +1646,7 @@ def test_pidfile_rejects_preexisting_symlink(tmp_path: Path) -> None:
     victim.write_text('SECRET\n')
     pid_path.symlink_to(victim)
 
-    with pytest.raises(FileExistsError), _server._pidfile(Config(pid=pid_path)):
+    with pytest.raises(FileExistsError), _server._pidfile(Config(pidfile=pid_path)):
         pass
 
     assert victim.read_text() == 'SECRET\n'
@@ -1657,7 +1662,7 @@ def test_pidfile_cleanup_keeps_replaced_path(tmp_path: Path) -> None:
 
     pid_path = tmp_path / 'h2corn.pid'
 
-    with _server._pidfile(Config(pid=pid_path)):
+    with _server._pidfile(Config(pidfile=pid_path)):
         pid_path.unlink()
         pid_path.write_text('replacement\n')
 
@@ -2019,19 +2024,19 @@ def test_cli_trusted_proxy_flags_replace_base_values(
     config_path = tmp_path / 'h2corn.toml'
     config_path.write_text(
         """
-forwarded_allow_ips = ["127.0.0.1", "::1"]
+trusted_peers = ["127.0.0.1", "::1"]
 """.strip()
     )
     _, app, config = parse_cli([
         '--config',
         str(config_path),
-        '--forwarded-allow-ips',
+        '--trusted-peers',
         '10.0.0.1, unix',
         'example:app',
     ])
     assert app.target == 'example:app'
     assert app.factory is False
-    assert config.forwarded_allow_ips == ('10.0.0.1', 'unix')
+    assert config.trusted_peers == ('10.0.0.1', 'unix')
 
 
 def test_cli_repeated_bind_replaces_base_bind_values(
@@ -2273,10 +2278,10 @@ def test_cli_print_config_round_trips_paths_and_unlimited_values(
         [
             'h2corn',
             '--print-config',
-            '--pid',
+            '--pidfile',
             os.fspath(pid_path),
             '--websocket-max-message-size',
-            '0',
+            'none',
         ],
     )
 
@@ -2284,11 +2289,11 @@ def test_cli_print_config_round_trips_paths_and_unlimited_values(
 
     printed = stdout.getvalue()
     parsed = tomllib.loads(printed)
-    assert parsed['pid'] == os.fspath(pid_path)
-    assert parsed['websocket_max_message_size'] == 0
+    assert parsed['pidfile'] == os.fspath(pid_path)
+    assert parsed['websocket_max_message_size'] == 'none'
     assert Config.from_mapping(parsed) == Config(
-        pid=pid_path,
-        websocket_max_message_size=0,
+        pidfile=pid_path,
+        websocket_max_message_size=None,
     )
 
 
@@ -2680,11 +2685,11 @@ async def test_wait_started_reports_a_configuration_serve_can_never_honour() -> 
         (
             Config(
                 port=0,
-                pid=Path('server.pid'),
+                pidfile=Path('server.pid'),
                 user=os.getuid() if hasattr(os, 'getuid') else 1,
             ),
             ValueError,
-            'cannot combine pid',
+            'cannot combine pidfile',
         ),
         (Config(port=0, workers=2), NotImplementedError, 'only supports workers=1'),
         (Config(port=0, max_requests=1), UserWarning, 'nothing supervises'),
@@ -2944,7 +2949,9 @@ async def test_shutdown_wins_startup_and_waits_for_retained_lifespan() -> None:
             cleanup_finished.set()
             raise
 
-    config = Config(port=0, lifespan='on', timeout_lifespan_startup=0, access_log=False)
+    config = Config(
+        port=0, lifespan='on', timeout_lifespan_startup=None, access_log=False
+    )
     server = Server(app, config)
     public = asyncio.create_task(server.serve())
     try:
@@ -2953,7 +2960,7 @@ async def test_shutdown_wins_startup_and_waits_for_retained_lifespan() -> None:
         await asyncio.wait_for(cancellation_seen.wait(), HANG_BOUND)
         await asyncio.wait_for(asyncio.shield(public), HANG_BOUND)
         assert server.addresses == ()
-        assert server.releasing
+        assert server.is_draining
         assert not cleanup_finished.is_set()
         with pytest.raises(RuntimeError, match='still releasing'):
             await server.serve()
@@ -2963,7 +2970,7 @@ async def test_shutdown_wins_startup_and_waits_for_retained_lifespan() -> None:
         if generation is not None:
             await asyncio.wait_for(asyncio.shield(generation.released), HANG_BOUND)
     assert cleanup_finished.is_set()
-    assert not server.releasing
+    assert not server.is_draining
 
 
 def test_native_setup_failure_survives_lifespan_rollback_failure() -> None:
@@ -3015,7 +3022,7 @@ async def main():
     assert isinstance(context['exception'], RuntimeError), context
     assert 'rollback failed' in str(context['exception']), context
     assert len(reports) == 1, reports
-    assert not server.releasing
+    assert not server.is_draining
 
 asyncio.run(main())
 """,
@@ -3416,7 +3423,7 @@ def test_supervisor_prepares_tls_before_workers_with_mtls_files(
         certfile=certfile,
         keyfile=keyfile,
         ca_certs=ca_cert,
-        cert_reqs='required',
+        client_cert_mode='required',
     )
     try:
         _supervisor.serve_with_supervisor(
@@ -3606,7 +3613,7 @@ def test_pidfile_yields_open_fd(tmp_path: Path) -> None:
     from h2corn import _server
 
     pid_path = tmp_path / 'h2corn.pid'
-    with _server._pidfile(Config(pid=pid_path)) as pid_fd:
+    with _server._pidfile(Config(pidfile=pid_path)) as pid_fd:
         assert pid_fd is not None
         assert os.fstat(pid_fd).st_size > 0
     with _server._pidfile(Config()) as pid_fd:
@@ -3674,11 +3681,11 @@ def test_four_worker_children_drop_supervisor_provenance_fds(
                 str(port),
                 '--workers',
                 '4',
-                '--pid',
+                '--pidfile',
                 str(pidfile),
                 '--no-access-log',
                 '--timeout-worker-healthcheck',
-                '0',
+                'none',
                 '--timeout-graceful-shutdown',
                 '0.5',
             ],

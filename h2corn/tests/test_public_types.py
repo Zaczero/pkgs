@@ -6,28 +6,31 @@ from typing import assert_type, get_origin, get_type_hints
 import h2corn
 import pytest
 from fastapi import FastAPI
-from h2corn import (
+from h2corn import Config, RequestPolicy, SendAfterCloseError, Server, serve
+from h2corn.types import (
     Application,
     ApplicationFactory,
     ASGIApp,
-    Config,
+    ClientCertMode,
     ExtensionParameters,
+    ForwardedField,
     FrameworkASGIApp,
+    HeaderPair,
     Headers,
     HTTPExtensions,
     HTTPRequest,
     HTTPResponseBody,
     HTTPResponseStart,
     HTTPScope,
+    LifespanMode,
     LifespanScope,
     Receive,
     ReceiveMessage,
-    RequestPolicy,
     Scope,
     ScopeHeaders,
     Send,
     SendMessage,
-    Server,
+    SupportsFileno,
     TLSExtension,
     WebSocketClose,
     WebSocketDisconnect,
@@ -35,7 +38,6 @@ from h2corn import (
     WebSocketReceiveBytes,
     WebSocketReceiveText,
     WebSocketScope,
-    serve,
 )
 
 from tests._support import (
@@ -46,7 +48,7 @@ from tests._support import (
 )
 
 
-def test_public_types_are_loaded_only_when_used() -> None:
+def test_public_types_live_in_submodule_and_root_is_clean() -> None:
     subprocess.run(
         [
             sys.executable,
@@ -56,11 +58,25 @@ import sys
 
 import h2corn
 
-assert 'h2corn._types' not in sys.modules
-assert 'HTTPRequest' in dir(h2corn)
-request_type = h2corn.HTTPRequest
-assert 'h2corn._types' in sys.modules
-assert h2corn.HTTPRequest is request_type
+assert h2corn.__all__ == (
+    'Config',
+    'RequestPolicy',
+    'SendAfterCloseError',
+    'Server',
+    'serve',
+)
+assert 'h2corn._server' not in sys.modules
+assert 'h2corn._lib' not in sys.modules
+assert not hasattr(h2corn, 'HTTPRequest')
+
+import h2corn.types as types_module
+
+assert 'HTTPRequest' in types_module.__all__
+assert 'HeaderPair' in types_module.__all__
+assert 'SupportsFileno' in types_module.__all__
+assert 'ForwardedField' in types_module.__all__
+assert 'ClientCertMode' in types_module.__all__
+assert issubclass(h2corn.SendAfterCloseError, OSError)
 """,
         ],
         check=True,
@@ -74,11 +90,33 @@ async def _typed_app(scope: Scope, receive: Receive, send: Send) -> None:
 def _factory_entrypoint_types(
     precise: ApplicationFactory,
     framework: type[FastAPI],
+    dynamic_factory: bool,
 ) -> None:
     assert_type(Server(precise, factory=True), Server)
     assert_type(Server(framework, factory=True), Server)
+    assert_type(Server(precise, factory=dynamic_factory), Server)
     assert_type(serve(precise, factory=True), None)
     assert_type(serve(framework, factory=True), None)
+    assert_type(serve(precise, factory=dynamic_factory), None)
+
+
+def _config_converter_input_types() -> None:
+    cfg = Config(
+        bind='127.0.0.1:8000',
+        certfile='server.pem',
+        keyfile='server.key',
+        ca_certs='ca.pem',
+        client_cert_mode='optional',
+        pidfile='h2corn.pid',
+        trusted_peers='127.0.0.1',
+        forwarded_fields=('for', 'proto'),
+        response_headers='x-demo: 1',
+        timeout_keep_alive=10,
+        max_request_body_size=None,
+    )
+    assert_type(cfg.forwarded_fields, tuple[ForwardedField, ...])
+    assert_type(cfg.client_cert_mode, ClientCertMode)
+    _ = (HeaderPair, SupportsFileno, SendAfterCloseError)
 
 
 def _scope_type_is_discriminated(scope: Scope) -> None:
@@ -130,9 +168,9 @@ def _request_policy_types_are_precise(
     config: Config,
 ) -> None:
     assert_type(policy.path, str)
-    assert_type(policy.max_request_body_size, int)
-    assert_type(policy.timeout_request_body_idle, float)
-    assert_type(policy.h2_timeout_response_stall, float)
+    assert_type(policy.max_request_body_size, int | None)
+    assert_type(policy.timeout_request_body_idle, float | None)
+    assert_type(policy.h2_timeout_response_stall, float | None)
     assert_type(config.request_policies, tuple[RequestPolicy, ...])
 
 
@@ -143,9 +181,12 @@ def test_request_policy_is_available_from_the_public_package() -> None:
         timeout_request_body_idle=0,
         h2_timeout_response_stall=60,
     )
+    partial = RequestPolicy(path='/upload/*', max_request_body_size=0)
 
     assert h2corn.RequestPolicy is RequestPolicy
     assert policy.timeout_request_body_idle == 0.0
+    assert partial.timeout_request_body_idle is None
+    assert partial.h2_timeout_response_stall is None
     assert 'RequestPolicy' in dir(h2corn)
 
 
@@ -224,7 +265,7 @@ def test_scope_types_are_reusable_and_framework_boundary_is_compatible() -> None
 @pytest.mark.parametrize('root_path', ['', '/mounted'])
 @pytest.mark.parametrize('lifespan', ['on', 'off'])
 async def test_http_scope_matches_its_published_contract(
-    protocol: str, root_path: str, lifespan: str
+    protocol: str, root_path: str, lifespan: LifespanMode
 ) -> None:
     """
     The scope the Rust side builds must stay inside `HTTPScope`.

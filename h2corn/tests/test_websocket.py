@@ -10,7 +10,8 @@ import h2.connection
 import h2.events
 import h2.settings
 import pytest
-from h2corn import Config, RequestPolicy, WebSocketScope
+from h2corn import Config, RequestPolicy
+from h2corn.types import WebSocketScope
 
 from tests._support import (
     close_on_error,
@@ -1123,7 +1124,7 @@ async def test_websocket_proxy_headers_rewrite_scope_from_trusted_peer(
         root_path='/root',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     async with running_server(app, config) as server:
         status, headers, body = await asyncio.wait_for(
@@ -1751,7 +1752,7 @@ async def test_http1_websocket_ping_timeout_with_full_inbound_queue(
         port=0,
         websocket_max_message_size=32,
         websocket_ping_interval=interval,
-        websocket_ping_timeout=timeout,
+        timeout_websocket_ping=timeout,
         timeout_graceful_shutdown=5.0,
     )
     async with running_server(app, config) as server:
@@ -1795,7 +1796,7 @@ async def test_h2_websocket_ping_timeout_with_full_inbound_queue(
         port=0,
         websocket_max_message_size=32,
         websocket_ping_interval=interval,
-        websocket_ping_timeout=timeout,
+        timeout_websocket_ping=timeout,
         timeout_graceful_shutdown=5.0,
     )
     async with running_server(app, config) as server:
@@ -1932,8 +1933,8 @@ async def test_websocket_ping_interval_zero_emits_no_ping() -> None:
 
     config = Config(
         port=0,
-        websocket_ping_interval=0.0,
-        websocket_ping_timeout=0.05,
+        websocket_ping_interval=None,
+        timeout_websocket_ping=0.05,
     )
     async with running_server(app, config) as server:
         reader, writer, _ = await _http1_open_websocket_stream(
@@ -2052,7 +2053,7 @@ async def test_websocket_ping_timeout_fires_when_pings_outpace_it() -> None:
     config = Config(
         port=0,
         websocket_ping_interval=interval,
-        websocket_ping_timeout=timeout,
+        timeout_websocket_ping=timeout,
     )
     async with running_server(app, config) as server:
         reader, writer, _ = await _http1_open_websocket_stream(

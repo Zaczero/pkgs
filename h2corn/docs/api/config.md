@@ -8,40 +8,43 @@ Use [`Config`][h2corn.Config] to configure the server and
 [`RequestPolicy`][h2corn.RequestPolicy] for path-specific limits.
 Constructor options are keyword-only. The
 [Configuration reference](../configuration.md) lists their types, defaults,
-CLI flags, environment variables, TOML keys, and precedence.
+CLI flags, environment variables, TOML keys, and precedence. Option literal
+types are exported from `h2corn.types`.
 
 ::: h2corn.Config
     options:
-      show_signature: false
+      merge_init_into_class: false
       members:
         - from_env
         - from_mapping
         - from_toml
 
 ::: h2corn.RequestPolicy
+
+::: h2corn.types.ProxyProtocolMode
     options:
       show_signature: false
 
-::: h2corn.ProxyProtocolMode
+::: h2corn.types.LifespanMode
     options:
       show_signature: false
 
-::: h2corn.LifespanMode
+::: h2corn.types.ClientCertMode
     options:
       show_signature: false
 
-::: h2corn.CertReqsMode
+::: h2corn.types.ForwardedField
     options:
       show_signature: false
 
-::: h2corn.LoopImpl
+::: h2corn.types.LoopImpl
     options:
       show_signature: false
 
-::: h2corn.ServerHeaderMode
+::: h2corn.types.ServerHeaderMode
     options:
       show_signature: false
 
-::: h2corn.LogFormat
+::: h2corn.types.LogFormat
     options:
       show_signature: false

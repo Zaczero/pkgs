@@ -4,14 +4,15 @@ description: Run an ASGI application with h2corn, enable reload, and try HTTP/2.
 
 # Quickstart
 
-Run an existing ASGI app with `h2corn module:app`, or start with the FastAPI
-example below.
+Run an existing ASGI app with `h2corn module:app`, or start with the
+[FastAPI](https://fastapi.tiangolo.com/) example below.
 
 ## Install
 
-Requires **CPython 3.11 or newer**. See
-[Python compatibility and wheels](about/compatibility.md) for runtime and platform
-support. Multiple workers require Unix; Windows runs one worker.
+Requires **CPython 3.11 or newer**. See [Installation](installation.md) and
+[Python compatibility and wheels](about/compatibility.md) for optional extras
+such as `h2corn[uvloop]`, runtime support, and platform details. Multiple
+workers require Unix; Windows runs one worker.
 
 === "uv"
 

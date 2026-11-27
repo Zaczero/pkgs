@@ -1,5 +1,5 @@
 ---
-description: Reference for h2corn.serve() and the Server class.
+description: Reference for h2corn.serve(), the Server class, and SendAfterCloseError.
 ---
 
 # Server entrypoints
@@ -14,7 +14,9 @@ For startup, readiness, and shutdown examples, see [Embedding](../guide/embeddin
     options:
       members:
         - addresses
-        - releasing
+        - is_draining
         - serve
         - shutdown
         - wait_started
+
+::: h2corn.SendAfterCloseError

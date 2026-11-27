@@ -20,7 +20,7 @@ use super::{
 };
 use crate::config::{ConfiguredResponseHeader, ResponseHeaderConfig};
 use crate::error::{AsgiContainer, AsgiError, ErrorKind, HttpResponseError, WebSocketError};
-use crate::h2_frame::StreamId;
+use crate::h2::frame::StreamId;
 use crate::http::header::{
     ResponseConnectionDirective, inspect_response_headers,
     prepare_fixed_length_response_headers_with_scan,

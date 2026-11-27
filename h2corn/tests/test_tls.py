@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import os
 import signal
@@ -6,8 +8,7 @@ import subprocess
 import sys
 import textwrap
 from contextlib import suppress
-from pathlib import Path
-from typing import TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import h2.config
 import h2.connection
@@ -15,7 +16,12 @@ import h2.settings
 import pytest
 import trustme
 from cryptography import x509
-from h2corn import Config, TLSExtension, _server
+from h2corn import Config, _server
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from h2corn.types import ProxyProtocolMode, TLSExtension
 
 from tests._support import (
     close_on_error,
@@ -286,8 +292,8 @@ async def test_h2_socket_backpressure_preserves_upload_reset_and_sibling_respons
         lifespan='off',
         certfile=certfile,
         keyfile=keyfile,
-        h2_timeout_response_stall=0,
-        h2_timeout_write=0,
+        h2_timeout_response_stall=None,
+        h2_timeout_write=None,
     )
     context = client_context(certfile, alpn=['h2']) if certfile is not None else None
     async with running_server(app, config) as server:
@@ -408,7 +414,7 @@ async def test_tls_http2_trusted_forwarded_proto_overrides_tls_scheme(
         keyfile=keyfile,
         proxy_headers=True,
         forwarded_fields=('forwarded',),
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     context = client_context(certfile, alpn=['h2'])
     async with running_server(app, config) as server:
@@ -458,7 +464,7 @@ async def test_tls_http1_absolute_form_preserves_tls_scheme(tmp_path: Path) -> N
 @pytest.mark.parametrize('proxy_protocol', ['v1', 'v2'])
 async def test_tls_proxy_protocol_rewrites_h2_scope(
     tmp_path: Path,
-    proxy_protocol: str,
+    proxy_protocol: ProxyProtocolMode,
 ) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
 
@@ -476,7 +482,7 @@ async def test_tls_proxy_protocol_rewrites_h2_scope(
         certfile=certfile,
         keyfile=keyfile,
         proxy_protocol=proxy_protocol,
-        forwarded_allow_ips=('127.0.0.1',),
+        trusted_peers=('127.0.0.1',),
     )
     prefix_args = {
         'client_host': '203.0.113.10',
@@ -770,7 +776,7 @@ async def test_required_client_certificate_accepts_trusted_client(
         certfile=server_cert,
         keyfile=server_key,
         ca_certs=ca_cert,
-        cert_reqs='required',
+        client_cert_mode='required',
     )
     context = client_context(ca_cert, certfile=client_cert, keyfile=client_key)
     async with running_server(app, config) as server:
@@ -792,7 +798,7 @@ async def test_required_client_certificate_rejects_missing_client_cert(
         certfile=server_cert,
         keyfile=server_key,
         ca_certs=ca_cert,
-        cert_reqs='required',
+        client_cert_mode='required',
     )
     context = client_context(ca_cert)
     async with running_server(app, config) as server:
@@ -824,7 +830,7 @@ async def test_optional_client_certificate_allows_missing_client_cert(
         certfile=server_cert,
         keyfile=server_key,
         ca_certs=ca_cert,
-        cert_reqs='optional',
+        client_cert_mode='optional',
     )
     context = client_context(ca_cert)
     async with running_server(app, config) as server:
@@ -899,7 +905,7 @@ async def test_tls_extension_reports_the_verified_client_certificate(
         certfile=server_cert,
         keyfile=server_key,
         ca_certs=ca_cert,
-        cert_reqs='required',
+        client_cert_mode='required',
     )
     context = client_context(ca_cert, certfile=client_cert, keyfile=client_key)
     async with running_server(app, config) as server:
@@ -964,7 +970,7 @@ async def test_client_certificate_chain_exact_der_order(tmp_path: Path) -> None:
         certfile=server_cert,
         keyfile=server_key,
         ca_certs=root_path,
-        cert_reqs='required',
+        client_cert_mode='required',
     )
     context = client_context(root_path, certfile=client_cert, keyfile=client_key)
     async with running_server(app, config) as server_instance:
@@ -1068,10 +1074,10 @@ async def test_tls_extension_is_built_once_per_connection(tmp_path: Path) -> Non
     per-request, since that is the dict applications write to.
     """
     certfile, keyfile = write_self_signed_cert(tmp_path)
-    seen: list[int] = []
+    seen: list[object] = []
 
     async def app(scope, receive, send):
-        seen.append(id(scope['extensions']['tls']))
+        seen.append(scope['extensions']['tls'])
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
@@ -1093,8 +1099,8 @@ async def test_tls_extension_is_built_once_per_connection(tmp_path: Path) -> Non
         await tls_http1_request(port, context)
 
     assert len(seen) == 4
-    assert len(set(seen[:3])) == 1
-    assert seen[3] not in seen[:3]
+    assert seen[0] is seen[1] is seen[2]
+    assert seen[3] is not seen[0]
 
 
 async def test_tls_extension_reaches_a_websocket_scope(tmp_path: Path) -> None:
@@ -1153,44 +1159,48 @@ async def test_prepare_tls_rejects_empty_and_malformed_pem(tmp_path: Path) -> No
     good_key = keyfile.read_bytes()
     junk = b'not-a-pem'
 
-    with pytest.raises((ValueError, OSError), match=r'certfile|no certificates'):
+    with pytest.raises(ValueError, match=r'certfile|no certificates'):
         prepare_tls(
             Config(certfile=certfile, keyfile=keyfile),
             TlsMaterial(certificate=b'', private_key=good_key, client_ca=None),
         )
 
     with pytest.raises(
-        (ValueError, OSError), match=r'certfile|could not be parsed|no certificates'
+        ValueError, match=r'certfile|could not be parsed|no certificates'
     ):
         prepare_tls(
             Config(certfile=certfile, keyfile=keyfile),
             TlsMaterial(certificate=junk, private_key=good_key, client_ca=None),
         )
-    with pytest.raises((ValueError, OSError), match='keyfile'):
+    with pytest.raises(ValueError, match='keyfile'):
         prepare_tls(
             Config(certfile=certfile, keyfile=keyfile),
             TlsMaterial(certificate=good_cert, private_key=b'', client_ca=None),
         )
-    with pytest.raises((ValueError, OSError), match='keyfile'):
+    with pytest.raises(ValueError, match='keyfile'):
         prepare_tls(
             Config(certfile=certfile, keyfile=keyfile),
             TlsMaterial(certificate=good_cert, private_key=junk, client_ca=None),
         )
     ca_path = tmp_path / 'ca.pem'
     ca_path.write_bytes(b'')
-    with pytest.raises((ValueError, OSError), match='ca_certs'):
+    with pytest.raises(ValueError, match='ca_certs'):
         prepare_tls(
             Config(
                 certfile=certfile,
                 keyfile=keyfile,
                 ca_certs=ca_path,
-                cert_reqs='required',
+                client_cert_mode='required',
             ),
             TlsMaterial(
                 certificate=good_cert,
                 private_key=good_key,
                 client_ca=b'',
             ),
+        )
+    with pytest.raises(FileNotFoundError):
+        _server.load_tls_material(
+            Config(certfile=tmp_path / 'missing.pem', keyfile=keyfile)
         )
 
 
@@ -1233,7 +1243,7 @@ async def test_check_config_validates_tls_in_subprocess(tmp_path: Path) -> None:
             str(keyfile),
             '--ca-certs',
             str(tmp_path / 'missing-ca.pem'),
-            '--cert-reqs',
+            '--client-cert-mode',
             'required',
         ),
         (
@@ -1243,7 +1253,7 @@ async def test_check_config_validates_tls_in_subprocess(tmp_path: Path) -> None:
             str(keyfile),
             '--ca-certs',
             str(empty),
-            '--cert-reqs',
+            '--client-cert-mode',
             'required',
         ),
     ]
@@ -1330,7 +1340,7 @@ async def test_supervisor_replacement_uses_inherited_tls_material(
         str(server_key),
         '--ca-certs',
         str(ca_cert),
-        '--cert-reqs',
+        '--client-cert-mode',
         'required',
         env=env,
         stdout=asyncio.subprocess.DEVNULL,
@@ -1400,7 +1410,7 @@ async def test_client_cert_name_matches_leaf_rfc4514(tmp_path: Path) -> None:
         certfile=server_cert,
         keyfile=server_key,
         ca_certs=ca_cert,
-        cert_reqs='required',
+        client_cert_mode='required',
     )
     context = client_context(ca_cert, certfile=client_cert, keyfile=client_key)
     async with running_server(app, config) as server:
@@ -1533,7 +1543,7 @@ async def test_rfc4514_client_name_matches_cryptography(
         certfile=srv_cert,
         keyfile=srv_key,
         ca_certs=ca_path,
-        cert_reqs='required',
+        client_cert_mode='required',
     )
     ctx = client_context(srv_cert, certfile=c_cert, keyfile=c_key)
     async with running_server(app, config) as server:

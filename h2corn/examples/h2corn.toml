@@ -2,7 +2,7 @@ bind = ["127.0.0.1:8000"]
 workers = 4
 
 proxy_headers = true
-forwarded_allow_ips = ["127.0.0.1", "::1", "unix"]
+trusted_peers = ["127.0.0.1", "::1", "unix"]
 forwarded_fields = ["for", "proto"]
 
 # Rolling worker recycling: each worker retires after handling

@@ -62,7 +62,10 @@ where
             | HttpResponseError::StatusMustBeThreeDigitCode { .. }
             | HttpResponseError::StatusOutsideSigned64BitRange { .. }
             | HttpResponseError::InformationalStatusUnsupported { .. }
-            | HttpResponseError::EarlyHintBeforeStart),
+            | HttpResponseError::StreamedBodyExceedsContentLength
+            | HttpResponseError::StreamedBodyLengthMismatch
+            | HttpResponseError::SuppressedBodyLengthOverflow
+            | HttpResponseError::Http2UpgradeUnsupported),
         ) => PyValueError::new_err(err.to_string()),
         // Messages that are individually well formed but arrive in an order
         // the response state machine does not allow.
@@ -77,6 +80,7 @@ where
             | HttpResponseError::PathsendBeforeStart
             | HttpResponseError::PathsendMixedWithBody
             | HttpResponseError::TrailersBeforeBodyCompleted
+            | HttpResponseError::EarlyHintBeforeStart
             | HttpResponseError::AppReturnedWithoutStartingResponse
             | HttpResponseError::AppReturnedWithoutCompletingResponse),
         ) => PyRuntimeError::new_err(err.to_string()),
@@ -98,11 +102,11 @@ where
             | WebSocketError::UnexpectedEvent { .. }),
         ) => PyRuntimeError::new_err(err.to_string()),
         ErrorKind::Pathsend(PathsendError::OpenFailed { path, source }) => {
-            let error = PyRuntimeError::new_err(format!(
-                "http.response.pathsend failed for file {path:?}: {source}"
-            ));
-            pyo3::Python::attach(|py| error.set_cause(py, Some(source.into())));
-            error
+            if let Some(errno) = source.raw_os_error() {
+                PyOSError::new_err((errno, source.to_string(), path.into_string()))
+            } else {
+                source.into()
+            }
         },
         // The application named a path that cannot be sent.
         ErrorKind::Pathsend(err @ PathsendError::NotRegularFile { .. }) => {
@@ -181,13 +185,18 @@ mod tests {
     fn every_application_facing_error_has_a_decided_python_type() {
         Python::initialize();
         Python::attach(|py| {
-            let value_errors: [H2CornError; 8] = [
+            let value_errors: [H2CornError; 13] = [
                 WebSocketError::AcceptHeadersForbidden.into(),
                 WebSocketError::AcceptSubprotocolNotRequested.into(),
                 WebSocketError::AcceptSubprotocolEmpty.into(),
                 WebSocketError::CloseCodeInvalid.into(),
                 WebSocketError::CloseReasonTooLong.into(),
                 HttpResponseError::InvalidResponseHeaderName.into(),
+                HttpResponseError::StreamedBodyExceedsContentLength.into(),
+                HttpResponseError::StreamedBodyLengthMismatch.into(),
+                HttpResponseError::SuppressedBodyLengthOverflow.into(),
+                HttpResponseError::Http2UpgradeUnsupported.into(),
+                crate::error::ConfigError::invalid_tls_material("bad pem").into(),
                 AsgiError::WebSocketSendRequiresExactlyOnePayload.into(),
                 PathsendError::NotRegularFile {
                     path: "/dev/null".into(),
@@ -202,12 +211,13 @@ mod tests {
                 );
             }
 
-            let runtime_errors: [H2CornError; 5] = [
+            let runtime_errors: [H2CornError; 6] = [
                 WebSocketError::HandshakeTimedOut.into(),
                 WebSocketError::CompressionFailed.into(),
                 WebSocketError::AppEndedBeforeHandshake.into(),
                 HttpResponseError::StartAlreadyReceived.into(),
                 HttpResponseError::TrailersNotAdvertised.into(),
+                HttpResponseError::EarlyHintBeforeStart.into(),
             ];
             for error in runtime_errors {
                 let rendered = error.to_string();
@@ -226,7 +236,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-    fn python_errors_keep_io_types_and_pathsend_causes() {
+    fn python_errors_keep_io_types_and_pathsend_oserror() {
         Python::initialize();
         Python::attach(|py| {
             let io_error = into_pyerr(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
@@ -236,12 +246,9 @@ mod tests {
                 std::path::Path::new("/tmp/secret"),
                 io::Error::new(io::ErrorKind::NotFound, "missing"),
             ));
-            assert!(pathsend.is_instance_of::<PyRuntimeError>(py));
-            let cause = pathsend
-                .cause(py)
-                .expect("pathsend preserves its I/O cause");
-            assert!(cause.is_instance_of::<PyOSError>(py));
-            assert!(cause.to_string().contains("missing"));
+            assert!(pathsend.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>(py));
+            assert!(pathsend.is_instance_of::<PyOSError>(py));
+            assert!(pathsend.to_string().contains("missing"));
         });
     }
 }

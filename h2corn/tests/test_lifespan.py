@@ -582,4 +582,4 @@ async def test_zero_graceful_timeout_on_empty_server_completes() -> None:
     server.shutdown()
     await asyncio.wait_for(serving, timeout=2)
     assert server.addresses == ()
-    assert server.releasing is False
+    assert server.is_draining is False

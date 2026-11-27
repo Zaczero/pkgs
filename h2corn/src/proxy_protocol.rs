@@ -12,7 +12,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::config::ProxyConfig;
 use crate::error::{ConfigError, ErrorExt as _, H2CornError, ProxyError};
-use crate::h2_frame::{BufferedConnectionReader, CONNECTION_PREFACE};
+use crate::h2::frame::{BufferedConnectionReader, CONNECTION_PREFACE};
 
 const PROXY_V1_MAX_LEN: usize = 107;
 const HTTP2_PREFACE_LEAD: &[u8] = b"PRI * HTTP/2.0";

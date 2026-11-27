@@ -160,8 +160,10 @@ pub(crate) enum ConfigError {
     InvalidProxyProtocolMode { value: Box<str> },
     #[error("invalid server_header mode: {value:?}")]
     InvalidServerHeaderMode { value: Box<str> },
-    #[error("invalid cert_reqs mode: {value:?}")]
+    #[error("invalid client_cert_mode: {value:?}")]
     InvalidClientCertMode { value: Box<str> },
+    #[error("{detail}")]
+    InvalidTlsMaterial { detail: Box<str> },
     #[error("invalid response header {value:?}: expected 'name: value'")]
     InvalidResponseHeaderFormat { value: Box<str> },
     #[error("invalid response header name: {value:?}")]
@@ -215,6 +217,12 @@ impl ConfigError {
     pub(crate) fn invalid_client_cert_mode(value: &str) -> Self {
         Self::InvalidClientCertMode {
             value: value.into(),
+        }
+    }
+
+    pub(crate) fn invalid_tls_material(detail: impl fmt::Display) -> Self {
+        Self::InvalidTlsMaterial {
+            detail: detail.to_string().into_boxed_str(),
         }
     }
 
@@ -466,6 +474,14 @@ pub(crate) enum HttpResponseError {
         "http.response.early_hint must follow http.response.start; an early hint precedes the final response but not the response itself"
     )]
     EarlyHintBeforeStart,
+    #[error("streamed response body exceeds its declared content-length")]
+    StreamedBodyExceedsContentLength,
+    #[error("streamed response body does not match its declared content-length")]
+    StreamedBodyLengthMismatch,
+    #[error("suppressed response body exceeds the representable length")]
+    SuppressedBodyLengthOverflow,
+    #[error("HTTP/2 responses cannot advertise an Upgrade")]
+    Http2UpgradeUnsupported,
 }
 
 #[derive(Debug, Error)]

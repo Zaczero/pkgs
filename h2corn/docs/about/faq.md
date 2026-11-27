@@ -64,7 +64,7 @@ Yes, but the full Unix-style worker supervisor does not. On Windows,
 get the multi-worker supervisor with signals, rolling reload, and live
 scaling.
 
-## Can I use it with Django?
+## Can I use it with [Django](https://www.djangoproject.com/)?
 
 Pass your Django ASGI import target:
 
@@ -85,9 +85,11 @@ and `tls`, each offered where it can be delivered — see the
 ## What can an ASGI `send()` call raise?
 
 `TypeError` for a field of the wrong type, `ValueError` for a malformed value,
-`RuntimeError` for an invalid message sequence, and `OSError` after the stream
-has closed. The [full mapping](../asgi.md#what-send-raises) lists what falls under
-each — it differs from Uvicorn, which reports several malformed values as
+`RuntimeError` for an invalid message sequence, and
+[`SendAfterCloseError`][h2corn.SendAfterCloseError] (a subclass of `OSError`)
+after the stream has closed. The [full mapping](../asgi.md#what-send-raises)
+lists what falls under each — it differs from
+[Uvicorn](https://www.uvicorn.org/), which reports several malformed values as
 `RuntimeError`.
 
 ## Does `h2corn` support gRPC?

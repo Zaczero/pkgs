@@ -35,10 +35,11 @@ both the client and proxy.
 If the app sees the proxy address, check all three settings:
 
 - [`--proxy-headers`](../configuration.md#option-proxy_headers) enables processing.
-- [`--forwarded-allow-ips`](../configuration.md#option-forwarded_allow_ips) must
+- [`--trusted-peers`](../configuration.md#option-trusted_peers) must
   contain the proxy's source IP or Unix-socket peer.
 - [`--forwarded-fields`](../configuration.md#option-forwarded_fields) selects
-  the fields; select `forwarded` separately for the RFC 7239 dialect.
+  the fields; select `forwarded` separately for the
+  [RFC 7239](https://datatracker.ietf.org/doc/html/rfc7239) dialect.
 
 Compare the actual upstream headers and peer address with those settings.
 Do not use `*` unless every route to the listener is trusted. See
@@ -54,12 +55,12 @@ ss -ltnp 'sport = :8000'
 
 For a Unix socket or pidfile, inspect its path and parent directory. Remove a
 stale socket only after confirming no live listener owns it.
-[`--uds-permissions`](../configuration.md#option-uds_permissions) controls the
+[`--unix-permissions`](../configuration.md#option-unix_permissions) controls the
 socket's mode, not its parent directory.
 
-An embedded [`Server`][h2corn.Server] cannot combine `pid` with `user` or
-`group`; use the CLI or [`serve()`][h2corn.serve] for pidfiles with privilege
-changes.
+An embedded [`Server`][h2corn.Server] cannot combine
+[`pidfile`](../configuration.md#option-pidfile) with `user` or `group`; use
+the CLI or [`serve()`][h2corn.serve] for pidfiles with privilege changes.
 
 ## Lifespan startup or shutdown failure
 
@@ -107,9 +108,11 @@ supervisor. The development `--reload` file watcher is separate from
 
 ## `uvloop` is missing
 
-Install `h2corn[uvloop]` in the same environment as h2corn, or choose
-[`--loop asyncio`](../configuration.md#option-loop). `--loop auto` uses uvloop
-when installed and otherwise uses the standard-library loop.
+Install `h2corn[uvloop]` in the same environment as h2corn (see
+[Installation](../installation.md#optional-uvloop-extra)), or choose
+[`--loop asyncio`](../configuration.md#option-loop). `--loop auto` uses
+[uvloop](https://github.com/MagicStack/uvloop) when installed and otherwise
+uses the standard-library loop.
 Windows and some free-threaded combinations lack a usable uvloop package.
 
 ## systemd notify does not become ready

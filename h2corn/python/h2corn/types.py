@@ -1,5 +1,22 @@
+"""Public ASGI and configuration type definitions for `h2corn`."""
+
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping
 from typing import Any, Literal, NotRequired, Protocol, TypedDict
+
+#: Client certificate verification mode for direct TLS.
+ClientCertMode = Literal['none', 'optional', 'required']
+#: Forwarded header field selector for `Config.forwarded_fields`.
+ForwardedField = Literal['for', 'proto', 'host', 'port', 'prefix', 'forwarded']
+#: ASGI lifespan handling mode for `Config.lifespan`.
+LifespanMode = Literal['auto', 'on', 'off']
+#: Diagnostic and access-log encoding for `Config.log_format`.
+LogFormat = Literal['text', 'json']
+#: Python event-loop implementation selector for `Config.loop`.
+LoopImpl = Literal['auto', 'asyncio', 'uvloop']
+#: HAProxy PROXY protocol mode for `Config.proxy_protocol`.
+ProxyProtocolMode = Literal['off', 'v1', 'v2']
+#: Default `Server` response header policy for `Config.server_header`.
+ServerHeaderMode = Literal['off', 'on', 'full']
 
 HeaderPair = tuple[bytes, bytes]
 Headers = Iterable[HeaderPair]
@@ -24,7 +41,7 @@ class TLSExtension(TypedDict):
     arriving through a TLS-terminating proxy has no `tls` key at all.
 
     `client_cert_chain` holds the certificates the peer presented, in PEM,
-    leaf first — empty unless `cert_reqs` asked for one. When the chain is
+    leaf first — empty unless `client_cert_mode` asked for one. When the chain is
     nonempty, `client_cert_name` is the leaf subject as an RFC 4514 string.
     `client_cert_error` is always `None`: a certificate that fails verification
     fails the handshake and never reaches an application.
@@ -78,13 +95,13 @@ ASGIVersions = HTTPASGIVersions | LifespanASGIVersions
 
 
 class HTTPScope(TypedDict):
-    """An HTTP request scope in [`Scope`][h2corn.Scope]."""
+    """An HTTP request scope in [`Scope`][h2corn.types.Scope]."""
 
     type: Literal['http']
     asgi: HTTPASGIVersions
     http_version: Literal['1.1', '2']
     method: str
-    scheme: str
+    scheme: Literal['http', 'https']
     path: str
     raw_path: bytes
     query_string: bytes
@@ -97,12 +114,12 @@ class HTTPScope(TypedDict):
 
 
 class WebSocketScope(TypedDict):
-    """A WebSocket scope in [`Scope`][h2corn.Scope]."""
+    """A WebSocket scope in [`Scope`][h2corn.types.Scope]."""
 
     type: Literal['websocket']
     asgi: HTTPASGIVersions
     http_version: Literal['1.1', '2']
-    scheme: str
+    scheme: Literal['ws', 'wss']
     path: str
     raw_path: bytes
     query_string: bytes
@@ -116,21 +133,21 @@ class WebSocketScope(TypedDict):
 
 
 class LifespanScope(TypedDict):
-    """A lifespan scope in [`Scope`][h2corn.Scope]."""
+    """A lifespan scope in [`Scope`][h2corn.types.Scope]."""
 
     type: Literal['lifespan']
     asgi: LifespanASGIVersions
     state: State
 
 
-#: A request scope, one of [`HTTPScope`][h2corn.HTTPScope],
-#: [`WebSocketScope`][h2corn.WebSocketScope], or
-#: [`LifespanScope`][h2corn.LifespanScope].
+#: A request scope, one of [`HTTPScope`][h2corn.types.HTTPScope],
+#: [`WebSocketScope`][h2corn.types.WebSocketScope], or
+#: [`LifespanScope`][h2corn.types.LifespanScope].
 Scope = HTTPScope | WebSocketScope | LifespanScope
 
 
 class HTTPRequest(TypedDict):
-    """An HTTP request event in [`ReceiveMessage`][h2corn.ReceiveMessage]."""
+    """An HTTP request event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
 
     type: Literal['http.request']
     body: NotRequired[bytes]
@@ -138,19 +155,19 @@ class HTTPRequest(TypedDict):
 
 
 class HTTPDisconnect(TypedDict):
-    """An HTTP disconnect event in [`ReceiveMessage`][h2corn.ReceiveMessage]."""
+    """An HTTP disconnect event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
 
     type: Literal['http.disconnect']
 
 
 class WebSocketConnect(TypedDict):
-    """A WebSocket connect event in [`ReceiveMessage`][h2corn.ReceiveMessage]."""
+    """A WebSocket connect event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
 
     type: Literal['websocket.connect']
 
 
 class WebSocketReceiveBytes(TypedDict):
-    """A binary WebSocket event in [`ReceiveMessage`][h2corn.ReceiveMessage]."""
+    """A binary WebSocket event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
 
     type: Literal['websocket.receive']
     bytes: bytes
@@ -158,7 +175,7 @@ class WebSocketReceiveBytes(TypedDict):
 
 
 class WebSocketReceiveText(TypedDict):
-    """A text WebSocket event in [`ReceiveMessage`][h2corn.ReceiveMessage]."""
+    """A text WebSocket event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
 
     type: Literal['websocket.receive']
     text: str
@@ -166,7 +183,7 @@ class WebSocketReceiveText(TypedDict):
 
 
 class WebSocketDisconnect(TypedDict):
-    """A WebSocket disconnect event in [`ReceiveMessage`][h2corn.ReceiveMessage]."""
+    """A WebSocket disconnect event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
 
     type: Literal['websocket.disconnect']
     code: int
@@ -174,26 +191,26 @@ class WebSocketDisconnect(TypedDict):
 
 
 class LifespanStartup(TypedDict):
-    """A lifespan startup event in [`ReceiveMessage`][h2corn.ReceiveMessage]."""
+    """A lifespan startup event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
 
     type: Literal['lifespan.startup']
 
 
 class LifespanShutdown(TypedDict):
-    """A lifespan shutdown event in [`ReceiveMessage`][h2corn.ReceiveMessage]."""
+    """A lifespan shutdown event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
 
     type: Literal['lifespan.shutdown']
 
 
-#: An incoming ASGI message, one of [`HTTPRequest`][h2corn.HTTPRequest],
-#: [`HTTPDisconnect`][h2corn.HTTPDisconnect],
-#: [`WebSocketConnect`][h2corn.WebSocketConnect],
-#: [`WebSocketReceiveBytes`][h2corn.WebSocketReceiveBytes],
-#: [`WebSocketReceiveText`][h2corn.WebSocketReceiveText],
-#: [`WebSocketDisconnect`][h2corn.WebSocketDisconnect],
-#: [`LifespanStartup`][h2corn.LifespanStartup], or
-#: [`LifespanShutdown`][h2corn.LifespanShutdown]. [`Message`][h2corn.Message]
-#: combines these with outgoing messages.
+#: An incoming ASGI message, one of [`HTTPRequest`][h2corn.types.HTTPRequest],
+#: [`HTTPDisconnect`][h2corn.types.HTTPDisconnect],
+#: [`WebSocketConnect`][h2corn.types.WebSocketConnect],
+#: [`WebSocketReceiveBytes`][h2corn.types.WebSocketReceiveBytes],
+#: [`WebSocketReceiveText`][h2corn.types.WebSocketReceiveText],
+#: [`WebSocketDisconnect`][h2corn.types.WebSocketDisconnect],
+#: [`LifespanStartup`][h2corn.types.LifespanStartup], or
+#: [`LifespanShutdown`][h2corn.types.LifespanShutdown].
+#: [`Message`][h2corn.types.Message] combines these with outgoing messages.
 ReceiveMessage = (
     HTTPRequest
     | HTTPDisconnect
@@ -207,7 +224,7 @@ ReceiveMessage = (
 
 
 class HTTPResponseStart(TypedDict):
-    """An HTTP response-start event in [`SendMessage`][h2corn.SendMessage]."""
+    """An HTTP response-start event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['http.response.start']
     status: int
@@ -216,7 +233,7 @@ class HTTPResponseStart(TypedDict):
 
 
 class HTTPResponseBody(TypedDict):
-    """An HTTP response-body event in [`SendMessage`][h2corn.SendMessage]."""
+    """An HTTP response-body event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['http.response.body']
     body: NotRequired[bytes]
@@ -224,7 +241,7 @@ class HTTPResponseBody(TypedDict):
 
 
 class HTTPResponseTrailers(TypedDict):
-    """An HTTP response-trailers event in [`SendMessage`][h2corn.SendMessage]."""
+    """An HTTP response-trailers event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['http.response.trailers']
     headers: Headers
@@ -240,14 +257,14 @@ class SupportsFileno(Protocol):
 
 
 class HTTPResponsePathsend(TypedDict):
-    """An HTTP path-send event in [`SendMessage`][h2corn.SendMessage]."""
+    """An HTTP path-send event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['http.response.pathsend']
     path: str
 
 
 class HTTPResponseZeroCopySend(TypedDict):
-    """A response body segment in [`SendMessage`][h2corn.SendMessage], read straight from an open file.
+    """A response body segment in [`SendMessage`][h2corn.types.SendMessage], read straight from an open file.
 
     Sent after `http.response.start`, as many times as wanted, and freely
     interleaved with `http.response.body`. `offset` defaults to the
@@ -265,7 +282,7 @@ class HTTPResponseZeroCopySend(TypedDict):
 
 
 class HTTPResponseEarlyHint(TypedDict):
-    """An RFC 8297 `103 Early Hints` interim response in [`SendMessage`][h2corn.SendMessage].
+    """An RFC 8297 `103 Early Hints` interim response in [`SendMessage`][h2corn.types.SendMessage].
 
     Sent after `http.response.start` and before the first body message commits
     final headers (ignored afterwards). Each value becomes one `link` field;
@@ -278,7 +295,7 @@ class HTTPResponseEarlyHint(TypedDict):
 
 
 class WebSocketAccept(TypedDict):
-    """A WebSocket accept event in [`SendMessage`][h2corn.SendMessage]."""
+    """A WebSocket accept event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['websocket.accept']
     subprotocol: NotRequired[str | None]
@@ -286,7 +303,7 @@ class WebSocketAccept(TypedDict):
 
 
 class WebSocketSendBytes(TypedDict):
-    """A binary WebSocket event in [`SendMessage`][h2corn.SendMessage]."""
+    """A binary WebSocket event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['websocket.send']
     bytes: bytes
@@ -294,7 +311,7 @@ class WebSocketSendBytes(TypedDict):
 
 
 class WebSocketSendText(TypedDict):
-    """A text WebSocket event in [`SendMessage`][h2corn.SendMessage]."""
+    """A text WebSocket event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['websocket.send']
     text: str
@@ -302,7 +319,7 @@ class WebSocketSendText(TypedDict):
 
 
 class WebSocketClose(TypedDict):
-    """A WebSocket close event in [`SendMessage`][h2corn.SendMessage]."""
+    """A WebSocket close event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['websocket.close']
     code: NotRequired[int]
@@ -310,7 +327,7 @@ class WebSocketClose(TypedDict):
 
 
 class WebSocketHTTPResponseStart(TypedDict):
-    """A WebSocket HTTP response-start event in [`SendMessage`][h2corn.SendMessage]."""
+    """A WebSocket HTTP response-start event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['websocket.http.response.start']
     status: int
@@ -318,7 +335,7 @@ class WebSocketHTTPResponseStart(TypedDict):
 
 
 class WebSocketHTTPResponseBody(TypedDict):
-    """A WebSocket HTTP response-body event in [`SendMessage`][h2corn.SendMessage]."""
+    """A WebSocket HTTP response-body event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['websocket.http.response.body']
     body: NotRequired[bytes]
@@ -326,48 +343,49 @@ class WebSocketHTTPResponseBody(TypedDict):
 
 
 class LifespanStartupComplete(TypedDict):
-    """A lifespan startup-complete event in [`SendMessage`][h2corn.SendMessage]."""
+    """A lifespan startup-complete event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['lifespan.startup.complete']
 
 
 class LifespanStartupFailed(TypedDict):
-    """A lifespan startup-failed event in [`SendMessage`][h2corn.SendMessage]."""
+    """A lifespan startup-failed event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['lifespan.startup.failed']
     message: NotRequired[str]
 
 
 class LifespanShutdownComplete(TypedDict):
-    """A lifespan shutdown-complete event in [`SendMessage`][h2corn.SendMessage]."""
+    """A lifespan shutdown-complete event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['lifespan.shutdown.complete']
 
 
 class LifespanShutdownFailed(TypedDict):
-    """A lifespan shutdown-failed event in [`SendMessage`][h2corn.SendMessage]."""
+    """A lifespan shutdown-failed event in [`SendMessage`][h2corn.types.SendMessage]."""
 
     type: Literal['lifespan.shutdown.failed']
     message: NotRequired[str]
 
 
-#: An outgoing ASGI message, one of [`HTTPResponseStart`][h2corn.HTTPResponseStart],
-#: [`HTTPResponseBody`][h2corn.HTTPResponseBody],
-#: [`HTTPResponseTrailers`][h2corn.HTTPResponseTrailers],
-#: [`HTTPResponsePathsend`][h2corn.HTTPResponsePathsend],
-#: [`HTTPResponseZeroCopySend`][h2corn.HTTPResponseZeroCopySend],
-#: [`HTTPResponseEarlyHint`][h2corn.HTTPResponseEarlyHint],
-#: [`WebSocketAccept`][h2corn.WebSocketAccept],
-#: [`WebSocketSendBytes`][h2corn.WebSocketSendBytes],
-#: [`WebSocketSendText`][h2corn.WebSocketSendText],
-#: [`WebSocketClose`][h2corn.WebSocketClose],
-#: [`WebSocketHTTPResponseStart`][h2corn.WebSocketHTTPResponseStart],
-#: [`WebSocketHTTPResponseBody`][h2corn.WebSocketHTTPResponseBody],
-#: [`LifespanStartupComplete`][h2corn.LifespanStartupComplete],
-#: [`LifespanStartupFailed`][h2corn.LifespanStartupFailed],
-#: [`LifespanShutdownComplete`][h2corn.LifespanShutdownComplete], or
-#: [`LifespanShutdownFailed`][h2corn.LifespanShutdownFailed].
-#: [`Message`][h2corn.Message] combines these with incoming messages.
+#: An outgoing ASGI message, one of
+#: [`HTTPResponseStart`][h2corn.types.HTTPResponseStart],
+#: [`HTTPResponseBody`][h2corn.types.HTTPResponseBody],
+#: [`HTTPResponseTrailers`][h2corn.types.HTTPResponseTrailers],
+#: [`HTTPResponsePathsend`][h2corn.types.HTTPResponsePathsend],
+#: [`HTTPResponseZeroCopySend`][h2corn.types.HTTPResponseZeroCopySend],
+#: [`HTTPResponseEarlyHint`][h2corn.types.HTTPResponseEarlyHint],
+#: [`WebSocketAccept`][h2corn.types.WebSocketAccept],
+#: [`WebSocketSendBytes`][h2corn.types.WebSocketSendBytes],
+#: [`WebSocketSendText`][h2corn.types.WebSocketSendText],
+#: [`WebSocketClose`][h2corn.types.WebSocketClose],
+#: [`WebSocketHTTPResponseStart`][h2corn.types.WebSocketHTTPResponseStart],
+#: [`WebSocketHTTPResponseBody`][h2corn.types.WebSocketHTTPResponseBody],
+#: [`LifespanStartupComplete`][h2corn.types.LifespanStartupComplete],
+#: [`LifespanStartupFailed`][h2corn.types.LifespanStartupFailed],
+#: [`LifespanShutdownComplete`][h2corn.types.LifespanShutdownComplete], or
+#: [`LifespanShutdownFailed`][h2corn.types.LifespanShutdownFailed].
+#: [`Message`][h2corn.types.Message] combines these with incoming messages.
 SendMessage = (
     HTTPResponseStart
     | HTTPResponseBody
@@ -386,8 +404,9 @@ SendMessage = (
     | LifespanShutdownComplete
     | LifespanShutdownFailed
 )
-#: Any incoming or outgoing ASGI message: [`ReceiveMessage`][h2corn.ReceiveMessage]
-#: or [`SendMessage`][h2corn.SendMessage].
+#: Any incoming or outgoing ASGI message:
+#: [`ReceiveMessage`][h2corn.types.ReceiveMessage] or
+#: [`SendMessage`][h2corn.types.SendMessage].
 Message = ReceiveMessage | SendMessage
 Receive = Callable[[], Awaitable[ReceiveMessage]]
 Send = Callable[[SendMessage], Awaitable[None]]
@@ -407,3 +426,63 @@ Application = ASGIApp | FrameworkASGIApp
 #: Synchronous zero-argument constructor used with `factory=True`. Called once
 #: on each running request loop per generation; async resources belong in lifespan.
 ApplicationFactory = Callable[[], Application]
+
+__all__ = (
+    'ASGIApp',
+    'ASGIVersions',
+    'Application',
+    'ApplicationFactory',
+    'ClientCertMode',
+    'ExtensionParameters',
+    'Extensions',
+    'ForwardedField',
+    'FrameworkASGIApp',
+    'HTTPASGIVersions',
+    'HTTPDisconnect',
+    'HTTPExtensions',
+    'HTTPRequest',
+    'HTTPResponseBody',
+    'HTTPResponseEarlyHint',
+    'HTTPResponsePathsend',
+    'HTTPResponseStart',
+    'HTTPResponseTrailers',
+    'HTTPResponseZeroCopySend',
+    'HTTPScope',
+    'HeaderPair',
+    'Headers',
+    'LifespanASGIVersions',
+    'LifespanMode',
+    'LifespanScope',
+    'LifespanShutdown',
+    'LifespanShutdownComplete',
+    'LifespanShutdownFailed',
+    'LifespanStartup',
+    'LifespanStartupComplete',
+    'LifespanStartupFailed',
+    'LogFormat',
+    'LoopImpl',
+    'Message',
+    'ProxyProtocolMode',
+    'Receive',
+    'ReceiveMessage',
+    'Scope',
+    'ScopeHeaders',
+    'Send',
+    'SendMessage',
+    'ServerHeaderMode',
+    'State',
+    'SupportsFileno',
+    'TLSExtension',
+    'WebSocketAccept',
+    'WebSocketClose',
+    'WebSocketConnect',
+    'WebSocketDisconnect',
+    'WebSocketExtensions',
+    'WebSocketHTTPResponseBody',
+    'WebSocketHTTPResponseStart',
+    'WebSocketReceiveBytes',
+    'WebSocketReceiveText',
+    'WebSocketScope',
+    'WebSocketSendBytes',
+    'WebSocketSendText',
+)

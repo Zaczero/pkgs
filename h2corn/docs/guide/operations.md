@@ -51,15 +51,23 @@ h2corn hello:app --loop auto      # default
 
 | Value     | Behavior                                                              |
 | --------- | -------------------------------------------------------------------- |
-| `auto`    | Use `uvloop` if it is installed, otherwise the stdlib [`asyncio`](https://docs.python.org/3/library/asyncio.html) loop.  |
+| `auto`    | Use [`uvloop`](https://github.com/MagicStack/uvloop) if it is installed, otherwise the stdlib [`asyncio`](https://docs.python.org/3/library/asyncio.html) loop.  |
 | `asyncio` | Always the standard-library [`asyncio`](https://docs.python.org/3/library/asyncio.html) loop.                            |
-| `uvloop`  | Always `uvloop`; errors at startup if it is not installed.           |
+| `uvloop`  | Always [`uvloop`](https://github.com/MagicStack/uvloop); errors at startup if it is not installed.           |
 
 `uvloop` is an optional dependency — install it with the extra:
 
-```bash
-uv add "h2corn[uvloop]"
-```
+=== "uv"
+
+    ```bash
+    uv add "h2corn[uvloop]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "h2corn[uvloop]"
+    ```
 
 Unlike a pure-Python server, h2corn runs its accept loop, framing, and
 socket I/O in Rust; the Python loop schedules the application's callbacks.
@@ -125,7 +133,7 @@ kill -SIGTTIN $(cat /var/run/h2corn.pid)
 kill -SIGTTOU $(cat /var/run/h2corn.pid)
 ```
 
-Use [`--pid`](../configuration.md#option-pid) `/var/run/h2corn.pid` so deployment tooling can find the
+Use [`--pidfile`](../configuration.md#option-pidfile) `/var/run/h2corn.pid` so deployment tooling can find the
 supervisor reliably.
 
 #### What `SIGHUP` reloads
@@ -208,8 +216,10 @@ firing at the same instant on every worker.
 
 The server separately limits connection count, concurrent ASGI tasks, HTTP/2
 streams, request bodies and headers, request-body idle time, handshakes,
-keep-alive, response stalls, and WebSocket messages. Defaults, units, zero
-semantics, and failure behavior are in the [HTTP and resource limit options](../configuration.md#http-and-resource-limits).
+keep-alive, response stalls, and WebSocket messages. Defaults, units, `None`
+(`none` on the CLI) disable semantics, and failure behavior are in the
+[HTTP and resource limit options](../configuration.md#http-and-resource-limits)
+and [`Config`][h2corn.Config].
 Slow clients consume connection and stream capacity until the relevant timeout;
 [`limit_connections`](../configuration.md#option-limit_connections) and [`limit_concurrency`](../configuration.md#option-limit_concurrency) bound a worker's admission, and a
 proxy request/body timeout must cover the application path it protects.
@@ -223,7 +233,8 @@ seconds, the worker is replaced. This protects against a worker getting
 wedged in a busy loop or a blocking syscall that never returns to the
 event loop.
 
-Set `--timeout-worker-healthcheck 0` to disable.
+Set `--timeout-worker-healthcheck none` (or `timeout_worker_healthcheck=None`
+in Python) to disable.
 
 ### Crash backoff
 
@@ -378,7 +389,7 @@ sudo h2corn hello:app \
 The supervisor binds the listeners as root, then resolves
 [`--user`](../configuration.md#option-user)/[`--group`](../configuration.md#option-group) and switches identity in the workers before the
 ASGI app is imported. Unix sockets created by the supervisor inherit
-the same ownership, with permissions controlled by [`--uds-permissions`](../configuration.md#option-uds_permissions).
+the same ownership, with permissions controlled by [`--unix-permissions`](../configuration.md#option-unix_permissions).
 
 Everything that needs root is acquired before that switch. The private key may
 stay `root:root` mode `0600`; the supervisor reads it once at startup and every
@@ -445,8 +456,8 @@ per-request records.
 
 #### Application logging
 
-The CLI and programmatic `serve()` use the same log configuration. Embedded
-`Server` instances retain their own formats, including diagnostics. Choose the
+The CLI and programmatic [`serve()`][h2corn.serve] use the same log configuration. Embedded
+[`Server`][h2corn.Server] instances retain their own formats, including diagnostics. Choose the
 same format for instances sharing stderr when a collector expects a uniform stream.
 
 h2corn does not replace Python logging handlers, warning handlers, or exception
@@ -466,7 +477,7 @@ Use ASGI middleware for metrics, tracing, correlation IDs, and health routes:
 | Request correlation IDs    | [`asgi-correlation-id`](https://github.com/snok/asgi-correlation-id), which threads an ID through your application's own logging |
 | Liveness / readiness       | A plain ASGI route — e.g. FastAPI `@app.get('/healthz')` — exposed to the orchestrator              |
 
-For FastAPI, install `prometheus-fastapi-instrumentator` and instrument the
+For [FastAPI](https://fastapi.tiangolo.com/), install `prometheus-fastapi-instrumentator` and instrument the
 application:
 
 ```python title="app.py"

@@ -19,7 +19,7 @@ use crate::config::{
 };
 use crate::error::{ErrorKind, H2CornError, Http1Error};
 use crate::h1::{ConnectionPersistence, RequestBodyKind, RequestRoute, UpgradeRequest};
-use crate::h2_frame;
+use crate::h2::frame;
 use crate::http::body::RequestBodyState;
 use crate::http::policy::RequestPolicies;
 use crate::http::types::RequestAuthority;
@@ -45,7 +45,7 @@ fn test_server_config() -> &'static ServerConfig {
             max_concurrent_streams: NonZeroU32::new(8).expect("non-zero"),
             max_header_list_size: None,
             max_header_block_size: None,
-            max_inbound_frame_size: NonZeroU32::new(h2_frame::DEFAULT_MAX_FRAME_SIZE as u32)
+            max_inbound_frame_size: NonZeroU32::new(frame::DEFAULT_MAX_FRAME_SIZE as u32)
                 .expect("default HTTP/2 frame size is non-zero"),
             initial_stream_window_size: NonZeroU32::new(1 << 20).expect("non-zero"),
             initial_connection_window_size: NonZeroU32::new(2 << 20).expect("non-zero"),

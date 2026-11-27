@@ -148,8 +148,9 @@ def _toml_value(value: object) -> _TomlLiteralValue:
         return os.fspath(value)
     if isinstance(value, RequestPolicy):
         return {
-            config_field.name: _toml_value(getattr(value, config_field.name))
+            config_field.name: _toml_value(field_value)
             for config_field in fields(value)
+            if (field_value := getattr(value, config_field.name)) is not None
         }
     if isinstance(value, bool | str | int | float):
         return value
@@ -218,6 +219,8 @@ def _print_config(config: Config) -> None:
     for option in config_options():
         value: object = getattr(config, option.name)
         if value is None:
+            if option.default is not None:
+                lines.append(f'{option.name} = "none"')
             continue
         lines.append(f'{option.name} = {_toml_literal(_toml_value(value))}')
     sys.stdout.write('\n'.join(lines) + '\n')
@@ -392,7 +395,13 @@ def parse_cli(
         config_path = Path(raw)
     try:
         base = Config.from_toml(config_path) if config_path is not None else Config()
-    except (ValueError, TypeError, OSError) as exc:
+    except (
+        ValueError,
+        TypeError,
+        OSError,
+        NotImplementedError,
+        ModuleNotFoundError,
+    ) as exc:
         parser = build_parser(Config(), config_path)
         if config_path is None:
             parser.error(str(exc))
@@ -416,7 +425,13 @@ def parse_cli(
                     )
                 values['bind'] = bind
             base = Config(**values)
-    except (ValueError, TypeError, OSError) as exc:
+    except (
+        ValueError,
+        TypeError,
+        OSError,
+        NotImplementedError,
+        ModuleNotFoundError,
+    ) as exc:
         parser = build_parser(base, config_path)
         parser.error(str(exc))
     parser = build_parser(base, config_path)
@@ -429,7 +444,13 @@ def parse_cli(
     _apply_tcp_bind_sugar(parser, args, base, values)
     try:
         config = Config(**values)
-    except (ValueError, TypeError, OSError) as exc:
+    except (
+        ValueError,
+        TypeError,
+        OSError,
+        NotImplementedError,
+        ModuleNotFoundError,
+    ) as exc:
         parser.error(str(exc))
     if args.reload and (args.check_config or args.print_config):
         parser.error(
@@ -489,7 +510,13 @@ def run_cli(
         try:
             # Same native path as serving: PEM bytes → prepare_tls → server_config.
             prepare_tls(config, load_tls_material(config))
-        except (OSError, TypeError, ValueError) as error:
+        except (
+            OSError,
+            TypeError,
+            ValueError,
+            NotImplementedError,
+            ModuleNotFoundError,
+        ) as error:
             _fail(str(error))
         return
     if cli_settings.reload:

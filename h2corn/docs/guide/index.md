@@ -32,5 +32,7 @@ description: Deploy an ASGI application, manage workers and shutdown, use WebSoc
   errors from `send()`.
 - [gRPC and Connect](grpc.md) — host generated RPC applications and configure
   native gRPC admission.
-- [Python API](../api/index.md) — `Config`, `Server`, `serve`, and typed ASGI
-  messages.
+- [Python API](../api/index.md) — [`Config`][h2corn.Config],
+  [`RequestPolicy`][h2corn.RequestPolicy], [`Server`][h2corn.Server],
+  [`serve()`][h2corn.serve], [`SendAfterCloseError`][h2corn.SendAfterCloseError],
+  and typed ASGI messages in `h2corn.types`.

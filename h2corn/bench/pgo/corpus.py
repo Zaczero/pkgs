@@ -399,7 +399,7 @@ def collect(root: Path, leaves: tuple[Leaf, ...] = LEAVES) -> Path:
             'access_log': leaf.log != 'off',
             'log_format': 'json' if leaf.log == 'off' else leaf.log,
             'grpc': leaf.kind.startswith('grpc-'),
-            'forwarded_allow_ips': ['127.0.0.1', 'unix'],
+            'trusted_peers': ['127.0.0.1', 'unix'],
             'proxy_headers': leaf.forwarded,
             'proxy_protocol': leaf.proxy or 'off',
         }
@@ -421,7 +421,9 @@ def collect(root: Path, leaves: tuple[Leaf, ...] = LEAVES) -> Path:
             context.minimum_version = context.maximum_version = version
             context.set_alpn_protocols(['h2' if leaf.protocol == 'h2' else 'http/1.1'])
             if leaf.mtls:
-                config.update(ca_certs=str(files / 'ca.pem'), cert_reqs='required')
+                config.update(
+                    ca_certs=str(files / 'ca.pem'), client_cert_mode='required'
+                )
                 context.load_cert_chain(files / 'client.pem', files / 'client-key.pem')
         counts = {}
         handshakes = {'full': 0, 'resumed': 0}

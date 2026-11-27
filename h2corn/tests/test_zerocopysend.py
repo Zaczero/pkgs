@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from h2corn import Config
+from h2corn import Config, SendAfterCloseError
 
 from tests._support import (
     h2_request,
@@ -670,7 +670,7 @@ async def test_send_after_terminal_file_segment_raises(tmp_path: Path) -> None:
             assert await _http1(server_port(server)) == (200, b'file segment')
 
     assert len(errors) == 1
-    assert type(errors[0]).__name__ == 'SendAfterCloseError'
+    assert isinstance(errors[0], SendAfterCloseError)
 
 
 async def test_before_response_start_is_an_application_error(tmp_path: Path) -> None:

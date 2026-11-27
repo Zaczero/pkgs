@@ -120,11 +120,19 @@ impl<'py> PyConfig<'py> {
     }
 
     fn nonzero_u64(&self, name: &str) -> PyResult<Option<NonZeroU64>> {
-        Ok(self.get::<Option<u64>>(name)?.and_then(NonZeroU64::new))
+        self.get::<Option<u64>>(name)?.map_or(Ok(None), |value| {
+            NonZeroU64::new(value)
+                .map(Some)
+                .ok_or_else(|| PyValueError::new_err(format!("{name} must be > 0 or None")))
+        })
     }
 
     fn nonzero_usize(&self, name: &str) -> PyResult<Option<NonZeroUsize>> {
-        Ok(self.get::<Option<usize>>(name)?.and_then(NonZeroUsize::new))
+        self.get::<Option<usize>>(name)?.map_or(Ok(None), |value| {
+            NonZeroUsize::new(value)
+                .map(Some)
+                .ok_or_else(|| PyValueError::new_err(format!("{name} must be > 0 or None")))
+        })
     }
 
     fn boxed_str(&self, name: &str) -> PyResult<Box<str>> {
@@ -136,7 +144,9 @@ impl<'py> PyConfig<'py> {
     }
 
     fn optional_duration(&self, name: &'static str) -> PyResult<Option<Duration>> {
-        optional_duration(name, self.get::<f64>(name)?)
+        self.get::<Option<f64>>(name)?
+            .map(|seconds| positive_duration_from_seconds(name, seconds))
+            .transpose()
     }
 
     /// The `Server` value this configuration sends, resolved once here so the
@@ -161,8 +171,8 @@ impl<'py> PyConfig<'py> {
         }
     }
 
-    fn cert_reqs(&self) -> PyResult<ClientCertMode> {
-        match self.attr("cert_reqs")?.extract::<&str>()? {
+    fn client_cert_mode(&self) -> PyResult<ClientCertMode> {
+        match self.attr("client_cert_mode")?.extract::<&str>()? {
             "none" => Ok(ClientCertMode::None),
             "optional" => Ok(ClientCertMode::Optional),
             "required" => Ok(ClientCertMode::Required),
@@ -172,7 +182,7 @@ impl<'py> PyConfig<'py> {
 
     fn trusted_peers(&self) -> PyResult<Box<[TrustedPeer]>> {
         let peers = self
-            .attr("forwarded_allow_ips")?
+            .attr("trusted_peers")?
             .try_iter()?
             .map(|item| {
                 let item = item?;
@@ -225,10 +235,13 @@ impl<'py> PyConfig<'py> {
 
     fn http2(&self) -> PyResult<Http2Config> {
         Ok(Http2Config {
-            max_concurrent_streams: self.get("max_concurrent_streams")?,
-            max_header_list_size: self
-                .get::<Option<u32>>("h2_max_header_list_size")?
-                .and_then(|value| NonZeroUsize::new(value as usize)),
+            max_concurrent_streams: self.get("h2_max_concurrent_streams")?,
+            max_header_list_size: match self.get::<Option<u32>>("h2_max_header_list_size")? {
+                None => None,
+                Some(value) => Some(NonZeroUsize::new(value as usize).ok_or_else(|| {
+                    PyValueError::new_err("h2_max_header_list_size must be > 0 or None")
+                })?),
+            },
             max_header_block_size: self.nonzero_usize("h2_max_header_block_size")?,
             max_inbound_frame_size: NonZeroU32::new(self.get("h2_max_inbound_frame_size")?)
                 .expect("configured inbound frame size is non-zero"),
@@ -253,18 +266,24 @@ impl<'py> PyConfig<'py> {
         for item in self.attr("request_policies")?.try_iter()? {
             let item = item?;
             let path = item.getattr("path")?.extract::<String>()?;
-            let max_request_body_size =
-                NonZeroU64::new(item.getattr("max_request_body_size")?.extract::<u64>()?);
-            let timeout_request_body_idle = optional_duration(
-                "timeout_request_body_idle",
-                item.getattr("timeout_request_body_idle")?
-                    .extract::<f64>()?,
-            )?;
-            let h2_timeout_response_stall = optional_duration(
-                "h2_timeout_response_stall",
-                item.getattr("h2_timeout_response_stall")?
-                    .extract::<f64>()?,
-            )?;
+            let max_request_body_size = item
+                .getattr("max_request_body_size")?
+                .extract::<Option<u64>>()?
+                .map_or(default.max_request_body_size, NonZeroU64::new);
+            let timeout_request_body_idle = match item
+                .getattr("timeout_request_body_idle")?
+                .extract::<Option<f64>>()?
+            {
+                None => default.timeout_request_body_idle,
+                Some(seconds) => policy_optional_duration("timeout_request_body_idle", seconds)?,
+            };
+            let h2_timeout_response_stall = match item
+                .getattr("h2_timeout_response_stall")?
+                .extract::<Option<f64>>()?
+            {
+                None => default.h2_timeout_response_stall,
+                Some(seconds) => policy_optional_duration("h2_timeout_response_stall", seconds)?,
+            };
             rules.push((path, ResolvedRequestPolicy {
                 max_request_body_size,
                 timeout_request_body_idle,
@@ -279,7 +298,7 @@ impl<'py> PyConfig<'py> {
             None => None,
             Some(interval) => Some(crate::config::WebSocketKeepAlive {
                 interval,
-                timeout: self.optional_duration("websocket_ping_timeout")?,
+                timeout: self.optional_duration("timeout_websocket_ping")?,
             }),
         };
         Ok(WebSocketConfig {
@@ -335,10 +354,12 @@ impl<'py> PyConfig<'py> {
     /// `Config.__post_init__` owns every "these settings go together" rule,
     /// so nothing is re-checked here: this turns bytes into an acceptor.
     fn tls(&self, material: &TlsMaterial, http1: bool) -> PyResult<TlsConfig> {
-        let cert_reqs = self.cert_reqs()?;
+        let client_cert_mode = self.client_cert_mode()?;
         self.0
             .py()
-            .detach(|| build_tls_config(material, cert_reqs, http1).map_err(H2CornError::from))
+            .detach(|| {
+                build_tls_config(material, client_cert_mode, http1).map_err(H2CornError::from)
+            })
             .map_err(into_pyerr)
     }
 
@@ -388,7 +409,14 @@ fn duration_from_seconds(name: &'static str, seconds: f64) -> PyResult<Duration>
     Ok(duration)
 }
 
-fn optional_duration(name: &'static str, seconds: f64) -> PyResult<Option<Duration>> {
+fn positive_duration_from_seconds(name: &'static str, seconds: f64) -> PyResult<Duration> {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(into_pyerr(ConfigError::invalid_duration(name)));
+    }
+    duration_from_seconds(name, seconds)
+}
+
+fn policy_optional_duration(name: &'static str, seconds: f64) -> PyResult<Option<Duration>> {
     if seconds == 0.0 {
         return Ok(None);
     }
@@ -483,6 +511,11 @@ fn init_tokio_runtime(worker_threads: usize) -> Result<(), ConfigError> {
 ///
 /// Returns:
 ///     _PreparedTls: The prepared acceptor, to be handed to every worker.
+///
+/// Raises:
+///     ValueError: If `config` contains an invalid native setting or
+///         `tls_material` contains invalid PEM certificates, private key, or
+///         CA bundle data.
 pub(crate) fn prepare_tls(
     config: &Bound<'_, PyAny>,
     tls_material: Option<TlsMaterial>,
@@ -507,6 +540,9 @@ pub(crate) fn prepare_tls(
 ///
 /// Returns:
 ///     None: The banner has been emitted.
+///
+/// Raises:
+///     ValueError: If `config` contains an invalid native setting.
 pub(crate) fn emit_banner(config: &Bound<'_, PyAny>, tls: &PreparedTls) -> PyResult<()> {
     let py = config.py();
     let config = PyConfig(config).server_config(None)?;
@@ -1065,6 +1101,15 @@ async fn run_serve_task(task: ServeTask) {
 ///
 /// Returns:
 ///     Awaitable[None]: Completes when the worker has stopped serving.
+///
+/// Raises:
+///     ValueError: If `fds` or `config` contains an invalid value,
+///         `runtime_threads` differs from an earlier call in the same process,
+///         or `loop_threads > 1` is requested on a custom event loop.
+///     OSError: If duplicating or adopting a listener or quiesce descriptor
+///         fails.
+///     RuntimeError: If no asyncio event loop is running, loop-thread startup
+///         fails, or the server task panics.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "PyO3 requires PyRef by value for class arguments"
@@ -1436,12 +1481,14 @@ mod tests {
         });
     }
 
-    fn set_core_options(config: &Bound<'_, PyAny>) {
+    fn set_core_options(config: &Bound<'_, PyAny>, py: Python<'_>) {
         config.setattr("bind", ("127.0.0.9:48123",)).unwrap();
         config.setattr("grpc", true).unwrap();
         config.setattr("max_requests", 41).unwrap();
         config.setattr("max_requests_jitter", 7).unwrap();
-        config.setattr("timeout_worker_healthcheck", 0.0).unwrap();
+        config
+            .setattr("timeout_worker_healthcheck", py.None())
+            .unwrap();
         config.setattr("access_log", false).unwrap();
         config.setattr("log_format", "json").unwrap();
         config.setattr("root_path", "/api").unwrap();
@@ -1456,7 +1503,7 @@ mod tests {
         config.setattr("limit_request_line", 4_097).unwrap();
         config.setattr("limit_request_fields", 17).unwrap();
         config.setattr("limit_request_field_size", 211).unwrap();
-        config.setattr("max_concurrent_streams", 321).unwrap();
+        config.setattr("h2_max_concurrent_streams", 321).unwrap();
         config.setattr("h2_max_header_list_size", 65_432).unwrap();
         config.setattr("h2_max_header_block_size", 76_543).unwrap();
         config
@@ -1492,10 +1539,10 @@ mod tests {
             .setattr("websocket_per_message_deflate", false)
             .unwrap();
         config.setattr("websocket_ping_interval", 9.5).unwrap();
-        config.setattr("websocket_ping_timeout", 11.5).unwrap();
+        config.setattr("timeout_websocket_ping", 11.5).unwrap();
         config.setattr("proxy_headers", true).unwrap();
         config
-            .setattr("forwarded_allow_ips", ("127.0.0.1", "10.0.0.0/8", "unix"))
+            .setattr("trusted_peers", ("127.0.0.1", "10.0.0.0/8", "unix"))
             .unwrap();
         config
             .setattr(
@@ -1507,7 +1554,7 @@ mod tests {
         config.setattr("certfile", py.None()).unwrap();
         config.setattr("keyfile", py.None()).unwrap();
         config.setattr("ca_certs", py.None()).unwrap();
-        config.setattr("cert_reqs", "none").unwrap();
+        config.setattr("client_cert_mode", "none").unwrap();
         config.setattr("server_header", "on").unwrap();
         config.setattr("date_header", false).unwrap();
         config
@@ -1671,7 +1718,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let config = config_stub(py);
-            set_core_options(&config);
+            set_core_options(&config, py);
             set_http_options(&config);
             set_timeout_and_limit_options(&config);
             set_websocket_and_proxy_options(&config, py);

@@ -16,12 +16,12 @@ Advertised under `scope["extensions"]`:
 
 | Extension | Scope | Offered when |
 | --------- | ----- | ------------ |
-| [`http.response.pathsend`](api/scopes.md#h2corn.HTTPExtensions.http.response.pathsend) | HTTP | Always |
-| [`http.response.zerocopysend`](api/scopes.md#h2corn.HTTPExtensions.http.response.zerocopysend) | HTTP | Unix only |
-| [`http.response.trailers`](api/scopes.md#h2corn.HTTPExtensions.http.response.trailers) | HTTP | The client sent `TE: trailers` |
-| [`http.response.early_hint`](api/scopes.md#h2corn.HTTPExtensions.http.response.early_hint) | HTTP | The request is HTTP/2 |
-| [`websocket.http.response`](api/scopes.md#h2corn.WebSocketExtensions.websocket.http.response) | WebSocket | Always |
-| [`tls`](api/scopes.md#h2corn.HTTPExtensions.tls) | HTTP and WebSocket | `h2corn` terminated the TLS itself |
+| [`http.response.pathsend`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.pathsend) | HTTP | Always |
+| [`http.response.zerocopysend`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.zerocopysend) | HTTP | Unix only |
+| [`http.response.trailers`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.trailers) | HTTP | The client sent `TE: trailers` |
+| [`http.response.early_hint`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.early_hint) | HTTP | The request is HTTP/2 |
+| [`websocket.http.response`](api/scopes.md#h2corn.types.WebSocketExtensions.websocket.http.response) | WebSocket | Always |
+| [`tls`](api/scopes.md#h2corn.types.HTTPExtensions.tls) | HTTP and WebSocket | `h2corn` terminated the TLS itself |
 
 The `tls` entry carries the negotiated connection parameters, including any client certificate —
 see [Direct TLS](guide/tls.md#reading-the-connection-from-an-application).
@@ -87,7 +87,7 @@ being raised from that `send()` call.
 | `TypeError` | A field of the wrong Python type. |
 | `ValueError` | A malformed value: an unsupported message type, a missing required field, an invalid response header or trailer field, a non-final or non-three-digit status, an invalid WebSocket close value, an empty accepted subprotocol, or a `websocket.send` setting neither or both payload fields. |
 | `RuntimeError` | An invalid message sequence — a body before `http.response.start`, `http.response.pathsend` mixed with a body, or trailers at the wrong point. The response driver may detect it after the message was queued, so it is not necessarily catchable around that message's `send()`. |
-| `OSError` | `send()` called after the stream has closed, even if the message is malformed. |
+| [`SendAfterCloseError`][h2corn.SendAfterCloseError] (`OSError`) | `send()` called after the stream has closed, even if the message is malformed. |
 
 An exception raised by the application itself propagates unchanged.
 

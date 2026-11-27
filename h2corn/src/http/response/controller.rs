@@ -1,7 +1,5 @@
 use std::mem;
 
-use pyo3::exceptions::PyValueError;
-
 #[cfg(test)]
 use crate::bridge;
 use crate::error::{self, ErrorExt as _};
@@ -64,14 +62,10 @@ struct StreamLengthCheck {
 impl StreamLengthCheck {
     fn record(&mut self, len: usize, final_chunk: bool) -> Result<(), error::H2CornError> {
         let Some(sent) = self.sent.checked_add(len) else {
-            return Err(error::H2CornError::from(PyValueError::new_err(
-                "streamed response body exceeds its declared content-length",
-            )));
+            return error::HttpResponseError::StreamedBodyExceedsContentLength.err();
         };
         if sent > self.expected || (final_chunk && sent != self.expected) {
-            return Err(error::H2CornError::from(PyValueError::new_err(
-                "streamed response body does not match its declared content-length",
-            )));
+            return error::HttpResponseError::StreamedBodyLengthMismatch.err();
         }
         self.sent = sent;
         Ok(())
@@ -358,9 +352,7 @@ impl ResponseController {
         let Some(len) = previous_len.checked_add(chunk_len) else {
             actions.push(actions::ResponseAction::AbortIncomplete);
             self.state = ResponseState::Aborted;
-            return Err(error::H2CornError::from(PyValueError::new_err(
-                "suppressed response body exceeds the representable length",
-            )));
+            return error::HttpResponseError::SuppressedBodyLengthOverflow.err();
         };
         self.state = if final_chunk {
             // The response goes out complete here rather than opening a

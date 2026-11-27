@@ -25,6 +25,7 @@
 
 <p align="center">
   <a href="https://h2corn.monicz.dev/">Documentation</a> ·
+  <a href="https://h2corn.monicz.dev/installation/">Installation</a> ·
   <a href="https://h2corn.monicz.dev/quickstart/">Quickstart</a> ·
   <a href="https://h2corn.monicz.dev/guide/grpc/">gRPC and Connect</a> ·
   <a href="https://h2corn.monicz.dev/configuration/">Configuration</a> ·
@@ -42,10 +43,16 @@
 ## Install
 
 h2corn supports CPython 3.11 and newer. See
-[Python compatibility and wheels](https://h2corn.monicz.dev/about/compatibility/) for
-supported standard and free-threaded builds.
+[Installation](https://h2corn.monicz.dev/installation/) and
+[Python compatibility and wheels](https://h2corn.monicz.dev/about/compatibility/)
+for supported standard and free-threaded builds and optional extras such as
+`h2corn[uvloop]`.
 
 ```bash
+# uv
+uv add h2corn
+
+# pip
 pip install h2corn
 ```
 
@@ -54,7 +61,8 @@ pip install h2corn
 ## Quickstart
 
 Run an existing ASGI application with `h2corn module:app`, or try this
-[FastAPI](https://fastapi.tiangolo.com/) application (`pip install fastapi`):
+[FastAPI](https://fastapi.tiangolo.com/) application (`uv add fastapi` or
+`pip install fastapi`):
 
 ```python
 # hello.py
@@ -95,9 +103,11 @@ Moving an existing deployment? See the
 
 ## Benchmarks
 
-**9.9–35× the throughput** of the compared Uvicorn, Hypercorn, and Gunicorn
-configurations in the one-worker HTTP/1.1 GET benchmark. All serve the same
-Starlette application using standard asyncio.
+**9.9–35× the throughput** of the compared [Uvicorn](https://www.uvicorn.org/),
+[Hypercorn](https://hypercorn.readthedocs.io/), and
+[Gunicorn](https://gunicorn.org/) configurations in the one-worker HTTP/1.1 GET
+benchmark. All serve the same [Starlette](https://www.starlette.io/) application
+using standard asyncio.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_1_worker-loopback-narrow-dark.svg">

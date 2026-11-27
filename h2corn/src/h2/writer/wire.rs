@@ -10,12 +10,12 @@ use smallvec::SmallVec;
 use tokio::io::{AsyncWrite, BufWriter};
 use zerocopy::IntoBytes as _;
 
-use crate::h2::writer::WindowTarget;
-use crate::h2::writer::stream_state::{BodyItem, PendingBody};
-use crate::h2_frame::{
+use crate::h2::frame::{
     self, FRAME_HEADER_LEN, FrameFlags, FrameHeader, FramePayloadLen, FrameType, StreamId,
     WindowIncrement, WireFrameHeader,
 };
+use crate::h2::writer::WindowTarget;
+use crate::h2::writer::stream_state::{BodyItem, PendingBody};
 use crate::sendfile::WriteTarget;
 
 pub(super) const FRAME_QUANTUM: usize = 64;
@@ -426,7 +426,7 @@ impl HeaderCursor {
         if first && self.end_stream {
             flags |= FrameFlags::END_STREAM;
         }
-        let header = h2_frame::encode_frame_header(
+        let header = frame::encode_frame_header(
             FrameHeader {
                 frame_type: if first {
                     FrameType::HEADERS

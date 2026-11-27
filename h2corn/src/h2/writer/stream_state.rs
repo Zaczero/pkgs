@@ -5,9 +5,9 @@ use tokio::time::Instant;
 
 use crate::bridge::PayloadBytes;
 use crate::error::{ErrorExt as _, H2CornError, H2Error};
+use crate::h2::frame::StreamId;
 use crate::h2::writer::WebSocketData;
 use crate::h2::{StreamMap, new_stream_map};
-use crate::h2_frame::StreamId;
 use crate::http::pathsend::FileStreamer;
 use crate::http::response::ResponseBytePermit;
 use crate::http::types::ResponseTrailers;
@@ -585,7 +585,7 @@ pub(super) fn writer_stream(
 #[cfg(test)]
 mod tests {
     use super::{ReadyStreamQueue, StreamWriteState, StreamWriteStates};
-    use crate::h2_frame::StreamId;
+    use crate::h2::frame::StreamId;
 
     #[test]
     fn ready_queue_owns_schedule_membership_transitions() {

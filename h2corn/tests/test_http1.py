@@ -233,15 +233,14 @@ async def test_request_target_and_host_grammar(
     assert seen == ([] if expected_scope is None else [expected_scope])
 
 
-@pytest.mark.parametrize('timeout_handshake', [5.0, 0.0])
-async def test_http1_zero_handshake_timeout_means_no_limit(
-    timeout_handshake: float,
+@pytest.mark.parametrize('timeout_handshake', [5.0, None])
+async def test_http1_none_handshake_timeout_means_no_limit(
+    timeout_handshake: float | None,
 ) -> None:
-    """`0` disables a timeout, as every other timeout option spells it.
+    """`None` disables a timeout, as every other optional timeout option spells it.
 
     The native side used to pass the value to `timeout()` unconditionally, so
-    zero expired on the first poll and rejected every connection — the exact
-    opposite of what the option documents.
+    disabling it must bypass the deadline rather than rejecting connections.
     """
 
     async def app(scope, receive, send):

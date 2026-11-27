@@ -571,7 +571,88 @@ where
             }
             return Err(H2CornError::from(H2Error::FrameHeaderClosed).into());
         };
-        let header: &WireFrameHeader = zerocopy::transmute_ref!(header_bytes);
+        let header_bytes = *header_bytes;
+        let (frame_header, payload_len, kind) =
+            match self.classify_buffered_header(header_bytes, max_frame_size)? {
+                BufferedHeader::Ignored(header) => return Ok(Some(FrameRead::Ignored(header))),
+                BufferedHeader::Handled(header, payload_len, kind) => (header, payload_len, kind),
+            };
+
+        let total_len = FRAME_HEADER_LEN
+            .checked_add(payload_len)
+            .expect("admitted frame length fits usize");
+        if !self.read_at_least(total_len).await? {
+            return Err(H2CornError::from(H2Error::FramePayloadClosed).into());
+        }
+
+        // `frame_header` decoded above is still the one this header carries:
+        // reading more payload only appends, and both paths that consume the
+        // header return before reaching here.
+        self.buffer.advance(FRAME_HEADER_LEN);
+        let payload = self.buffer.split_to(payload_len).freeze();
+
+        Ok(Some(FrameRead::Handled(
+            RawFrame {
+                header: frame_header,
+                payload,
+            },
+            kind,
+        )))
+    }
+
+    /// Synchronously decode one complete frame already present in the read buffer.
+    ///
+    /// Returns `Ok(None)` without performing I/O when the buffer does not yet
+    /// hold a complete frame (or still has discarded payload bytes pending).
+    pub(crate) fn try_read_buffered_frame(
+        &mut self,
+        max_frame_size: usize,
+    ) -> Result<Option<FrameRead>, FrameReadError> {
+        if self.discard_payload_len != 0 {
+            let consumed = self.buffer.len().min(self.discard_payload_len);
+            self.buffer.advance(consumed);
+            self.discard_payload_len = self
+                .discard_payload_len
+                .checked_sub(consumed)
+                .expect("discard consumes buffered payload only");
+            if self.discard_payload_len != 0 {
+                return Ok(None);
+            }
+        }
+        let Some(header_bytes) = self.buffer.as_ref().first_chunk::<FRAME_HEADER_LEN>() else {
+            return Ok(None);
+        };
+        let header_bytes = *header_bytes;
+        let (frame_header, payload_len, kind) =
+            match self.classify_buffered_header(header_bytes, max_frame_size)? {
+                BufferedHeader::Ignored(header) => return Ok(Some(FrameRead::Ignored(header))),
+                BufferedHeader::Handled(header, payload_len, kind) => (header, payload_len, kind),
+            };
+
+        let total_len = FRAME_HEADER_LEN
+            .checked_add(payload_len)
+            .expect("admitted frame length fits usize");
+        if self.buffer.len() < total_len {
+            return Ok(None);
+        }
+
+        self.buffer.advance(FRAME_HEADER_LEN);
+        let payload = self.buffer.split_to(payload_len).freeze();
+        Ok(Some(FrameRead::Handled(
+            RawFrame {
+                header: frame_header,
+                payload,
+            },
+            kind,
+        )))
+    }
+
+    fn classify_buffered_header(
+        &mut self,
+        header_bytes: [u8; FRAME_HEADER_LEN],
+        max_frame_size: usize,
+    ) -> Result<BufferedHeader, FrameReadError> {
+        let header: WireFrameHeader = zerocopy::transmute!(header_bytes);
         let payload_len = decode_u24(header.length);
         let stream_id = StreamId::new(header.stream_id.get() & STREAM_ID_MASK);
         if payload_len > max_frame_size {
@@ -597,6 +678,11 @@ where
             });
         }
 
+        let frame_header = FrameHeader {
+            frame_type,
+            flags,
+            stream_id,
+        };
         let Some(kind) = HandledFrameKind::classify(frame_type) else {
             // RFC 9113 permits extension frames that this connection does
             // not implement. Their payload is inert here, so consume it
@@ -605,37 +691,10 @@ where
             // would immediately drop.
             self.buffer.advance(FRAME_HEADER_LEN);
             self.discard_payload_len = payload_len;
-            return Ok(Some(FrameRead::Ignored(FrameHeader {
-                frame_type,
-                flags,
-                stream_id,
-            })));
+            return Ok(BufferedHeader::Ignored(frame_header));
         };
 
-        let total_len = FRAME_HEADER_LEN
-            .checked_add(payload_len)
-            .expect("admitted frame length fits usize");
-        if !self.read_at_least(total_len).await? {
-            return Err(H2CornError::from(H2Error::FramePayloadClosed).into());
-        }
-
-        // `stream_id` decoded above is still the one this header carries:
-        // reading more payload only appends, and both paths that consume the
-        // header return before reaching here.
-        self.buffer.advance(FRAME_HEADER_LEN);
-        let payload = self.buffer.split_to(payload_len).freeze();
-
-        Ok(Some(FrameRead::Handled(
-            RawFrame {
-                header: FrameHeader {
-                    frame_type,
-                    flags,
-                    stream_id,
-                },
-                payload,
-            },
-            kind,
-        )))
+        Ok(BufferedHeader::Handled(frame_header, payload_len, kind))
     }
 
     async fn discard_rejected_payload(&mut self) -> Result<(), H2CornError> {
@@ -656,6 +715,11 @@ where
         }
         Ok(())
     }
+}
+
+enum BufferedHeader {
+    Handled(FrameHeader, usize, HandledFrameKind),
+    Ignored(FrameHeader),
 }
 
 /// A fixed-length frame rejected from its nine-byte header.

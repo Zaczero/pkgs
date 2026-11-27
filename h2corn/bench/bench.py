@@ -114,7 +114,7 @@ SERVERS: dict[str, list[str]] = {
         'off',
         '--date-header',
         '--no-proxy-headers',
-        '--max-concurrent-streams',
+        '--h2-max-concurrent-streams',
         '256',
         '--h2-max-header-list-size',
         '1048576',
@@ -320,7 +320,7 @@ def server_profiles(scenario: Scenario) -> dict[str, dict[str, object]]:
     """
     workers = scenario.workers
     h2corn_http2 = [
-        aligned_setting('max_concurrent_streams', 256, 256),
+        aligned_setting('h2_max_concurrent_streams', 256, 256),
         aligned_setting('h2_max_header_list_size', 1_048_576, 1_048_576),
         aligned_setting('h2_max_inbound_frame_size', 65_536, 65_536),
     ]

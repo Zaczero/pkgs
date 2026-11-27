@@ -16,4 +16,11 @@ def config() -> StubConfig:
         module='h2corn._lib',
         stub_path=ROOT / 'python' / 'h2corn' / '_lib.pyi',
         src_root=ROOT / 'src',
+        typecheck_targets=(ROOT / 'python' / 'h2corn',),
+        uninspectable_allowlist={
+            'SendAfterCloseError': (
+                'PyO3 create_exception! subclass of OSError has no inspectable '
+                '__text_signature__'
+            ),
+        },
     )

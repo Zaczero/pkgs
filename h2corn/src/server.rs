@@ -62,7 +62,7 @@ use crate::error::{
     ErrorExt as _, ErrorKind, FailureDomain, H2CornError, H2Error, ProxyError,
     unexpected_join_error,
 };
-use crate::h2_frame::{self, BufferedConnectionReader, ErrorCode};
+use crate::h2::frame::{self, BufferedConnectionReader, ErrorCode};
 use crate::proxy_protocol::{
     ConnectionInfo, ConnectionPeer, ConnectionStart, DetectedProtocol, ProxyInfo,
     ProxyProtocolMode, ServerAddr, ServerEndpoint, TrustedPeer, read_h2_preface,
@@ -977,7 +977,7 @@ async fn write_invalid_h2_preface_goaway<W>(writer: &mut W) -> Result<(), H2Corn
 where
     W: AsyncWrite + Unpin,
 {
-    let frame = h2_frame::encode_goaway_frame(None, ErrorCode::PROTOCOL_ERROR);
+    let frame = frame::encode_goaway_frame(None, ErrorCode::PROTOCOL_ERROR);
     writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())

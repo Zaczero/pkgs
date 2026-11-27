@@ -246,7 +246,7 @@ async def test_application_failure_aborts_terminal_body_waiting_for_peer_credit(
             raise RuntimeError('failure after terminal admission')
 
     async with running_server(
-        app, Config(port=0, lifespan='off', h2_timeout_response_stall=0)
+        app, Config(port=0, lifespan='off', h2_timeout_response_stall=None)
     ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server), initial_window_size=0

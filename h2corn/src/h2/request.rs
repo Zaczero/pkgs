@@ -4,7 +4,7 @@ use bytes::{Bytes, BytesMut};
 use http::Method;
 
 use crate::error::{ErrorExt as _, H2CornError, H2Error};
-use crate::h2_frame::{self, ErrorCode, RawFrame, StreamId};
+use crate::h2::frame::{self, ErrorCode, RawFrame, StreamId};
 use crate::hpack::{DecodeBlockError, Decoder, DecoderError, HpackField};
 use crate::http::header::{
     header_is_single_token, parse_content_length_header, request_authority_is_valid,
@@ -562,8 +562,8 @@ pub(super) fn parse_header_block_fragment(
     let header = frame.header;
     let payload = frame.payload;
     let mut block = payload.as_ref();
-    let padded = header.flags.contains(h2_frame::FrameFlags::PADDED);
-    let priority = header.flags.contains(h2_frame::FrameFlags::PRIORITY);
+    let padded = header.flags.contains(frame::FrameFlags::PADDED);
+    let priority = header.flags.contains(frame::FrameFlags::PRIORITY);
 
     let pad_len = if padded {
         let Some((&pad_len, rest)) = block.split_first() else {
@@ -593,8 +593,8 @@ pub(super) fn parse_header_block_fragment(
 
     Ok(HeaderBlockFragment {
         block,
-        end_headers: header.flags.contains(h2_frame::FrameFlags::END_HEADERS),
-        end_stream: header.flags.contains(h2_frame::FrameFlags::END_STREAM),
+        end_headers: header.flags.contains(frame::FrameFlags::END_HEADERS),
+        end_stream: header.flags.contains(frame::FrameFlags::END_STREAM),
     })
 }
 
@@ -690,7 +690,7 @@ mod tests {
 
     use super::{HeaderLimits, RequestHeadError, decode_request_head, decode_trailer_block};
     use crate::error::H2Error;
-    use crate::h2_frame::ErrorCode;
+    use crate::h2::frame::ErrorCode;
     use crate::hpack::{DecodeBlockError, Decoder, DecoderError, Encoder, HpackField};
     use crate::http::header_meta::ProxyHeaderSlots;
     use crate::http::types::{KnownRequestHeaderName, RequestHeaderNameRef, status_code};
@@ -716,7 +716,7 @@ mod tests {
         #[case] payload: &'static [u8],
         #[case] expected: &[u8],
     ) {
-        use crate::h2_frame::{FrameFlags, FrameHeader, FrameType, RawFrame, StreamId};
+        use crate::h2::frame::{FrameFlags, FrameHeader, FrameType, RawFrame, StreamId};
         let fragment = super::parse_header_block_fragment(RawFrame {
             header: FrameHeader {
                 frame_type: FrameType::HEADERS,
@@ -743,7 +743,7 @@ mod tests {
         #[case] expected: H2Error,
     ) {
         use crate::error::ErrorKind;
-        use crate::h2_frame::{FrameFlags, FrameHeader, FrameType, RawFrame, StreamId};
+        use crate::h2::frame::{FrameFlags, FrameHeader, FrameType, RawFrame, StreamId};
         let result = super::parse_header_block_fragment(RawFrame {
             header: FrameHeader {
                 frame_type: FrameType::HEADERS,

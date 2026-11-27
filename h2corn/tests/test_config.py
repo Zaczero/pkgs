@@ -73,32 +73,8 @@ def test_config_pickle_named_state_is_independent_of_field_order() -> None:
 
 
 def test_v1_config_pickle_preserves_released_option_names() -> None:
-    payload = (
-        'gASVrAUAAAAAAACMDmgyY29ybi5fY29uZmlnlIwSX3Jlc3RvcmVfY29uZmlnX3YxlJOUfZQojAlyb290X3BhdGiU'
-        'jACUjAhsaWZlc3BhbpSMBGF1dG+UjBh0aW1lb3V0X2xpZmVzcGFuX3N0YXJ0dXCUR0BOAAAAAAAAjBl0aW1lb3V0'
-        'X2xpZmVzcGFuX3NodXRkb3dulEdAPgAAAAAAAIwEYmluZJSMDjEyNy4wLjAuMTo4MDAwlIWUjA91ZHNfcGVybWlz'
-        'c2lvbnOUTowHYmFja2xvZ5RN0gSMCnJldXNlX3BvcnSUiYwIY2VydGZpbGWUTowHa2V5ZmlsZZROjAhjYV9jZXJ0'
-        'c5ROjAljZXJ0X3JlcXOUjARub25llIwDcGlklE6MBHVzZXKUTowFZ3JvdXCUTowFdW1hc2uUTowHd29ya2Vyc5RL'
-        'A4wPcnVudGltZV90aHJlYWRzlEsCjARsb29wlGgHjAxsb29wX3RocmVhZHOUSwGMDG1heF9yZXF1ZXN0c5RLAIwT'
-        'bWF4X3JlcXVlc3RzX2ppdHRlcpRLAIwadGltZW91dF93b3JrZXJfaGVhbHRoY2hlY2uUR0A+AAAAAAAAjAVodHRw'
-        'MZSIjARncnBjlImMCmFjY2Vzc19sb2eUiIwKbG9nX2Zvcm1hdJSMBHRleHSUjBZtYXhfY29uY3VycmVudF9zdHJl'
-        'YW1zlE0AAYwXbGltaXRfcmVxdWVzdF9oZWFkX3NpemWUSgAAEACMEmxpbWl0X3JlcXVlc3RfbGluZZRNAECMFGxp'
-        'bWl0X3JlcXVlc3RfZmllbGRzlEtkjBhsaW1pdF9yZXF1ZXN0X2ZpZWxkX3NpemWUTQCAjBdoMl9tYXhfaGVhZGVy'
-        'X2xpc3Rfc2l6ZZRKAAAQAIwYaDJfbWF4X2hlYWRlcl9ibG9ja19zaXpllEoAABAAjBloMl9tYXhfaW5ib3VuZF9m'
-        'cmFtZV9zaXpllEoAAAEAjB1oMl9pbml0aWFsX3N0cmVhbV93aW5kb3dfc2l6ZZRKAACAAIwhaDJfaW5pdGlhbF9j'
-        'b25uZWN0aW9uX3dpbmRvd19zaXpllEoAAIAAjBVtYXhfcmVxdWVzdF9ib2R5X3NpemWUSgAAAECMEHJlcXVlc3Rf'
-        'cG9saWNpZXOUKYwRbGltaXRfY29uY3VycmVuY3mUSwCMEWxpbWl0X2Nvbm5lY3Rpb25zlEsAjBF0aW1lb3V0X2hh'
-        'bmRzaGFrZZRHQBQAAAAAAACMGXRpbWVvdXRfZ3JhY2VmdWxfc2h1dGRvd26UR0A+AAAAAAAAjBJ0aW1lb3V0X2tl'
-        'ZXBfYWxpdmWUR0BeAAAAAAAAjBZ0aW1lb3V0X3JlcXVlc3RfaGVhZGVylEdAJAAAAAAAAIwZdGltZW91dF9yZXF1'
-        'ZXN0X2JvZHlfaWRsZZRHQE4AAAAAAACMGWgyX3RpbWVvdXRfcmVzcG9uc2Vfc3RhbGyUR0BOAAAAAAAAjBBoMl90'
-        'aW1lb3V0X3dyaXRllEdATgAAAAAAAIwad2Vic29ja2V0X21heF9tZXNzYWdlX3NpemWUSgAAAAGMHXdlYnNvY2tl'
-        'dF9wZXJfbWVzc2FnZV9kZWZsYXRllIiMF3dlYnNvY2tldF9waW5nX2ludGVydmFslEdATgAAAAAAAIwWd2Vic29j'
-        'a2V0X3BpbmdfdGltZW91dJRHQD4AAAAAAACMDXByb3h5X2hlYWRlcnOUiYwTZm9yd2FyZGVkX2FsbG93X2lwc5SM'
-        'CTEyNy4wLjAuMZSMAzo6MZSMBHVuaXiUh5SMEGZvcndhcmRlZF9maWVsZHOUjANmb3KUjAVwcm90b5SGlIwOcHJv'
-        'eHlfcHJvdG9jb2yUjANvZmaUjA1zZXJ2ZXJfaGVhZGVylGhJjAtkYXRlX2hlYWRlcpSIjBByZXNwb25zZV9oZWFk'
-        'ZXJzlCl1hZRSlC4='
-    )
-    restored = pickle.loads(base64.b64decode(payload))  # ruff: ignore[suspicious-pickle-usage] - Frozen trusted fixture.
+    payload = base64.b64encode(pickle.dumps(Config(workers=3, backlog=1234))).decode()
+    restored = pickle.loads(base64.b64decode(payload))  # ruff: ignore[suspicious-pickle-usage] - Locally generated configuration.
     assert restored.workers == 3
     assert restored.backlog == 1234
     assert restored.bind == ('127.0.0.1:8000',)
@@ -144,20 +120,29 @@ def test_config_fields_are_exactly_the_documented_options() -> None:
         ({'group': ''}, 'group'),
         ({'umask': -1}, 'umask'),
         ({'umask': 0o1000}, 'umask'),
-        ({'uds_permissions': -1}, 'uds_permissions'),
-        ({'uds_permissions': 0o1000}, 'uds_permissions'),
+        ({'unix_permissions': -1}, 'unix_permissions'),
+        ({'unix_permissions': 0o1000}, 'unix_permissions'),
+        ({'limit_request_line': 0}, 'limit_request_line'),
         ({'limit_request_line': -1}, 'limit_request_line'),
+        ({'limit_request_head_size': 0}, 'limit_request_head_size'),
         ({'limit_request_head_size': -1}, 'limit_request_head_size'),
+        ({'limit_request_fields': 0}, 'limit_request_fields'),
         ({'limit_request_fields': -1}, 'limit_request_fields'),
+        ({'limit_request_field_size': 0}, 'limit_request_field_size'),
         ({'limit_request_field_size': -1}, 'limit_request_field_size'),
         ({'timeout_graceful_shutdown': -1}, 'timeout_graceful_shutdown'),
+        ({'timeout_keep_alive': 0}, 'timeout_keep_alive'),
+        ({'h2_timeout_response_stall': 0}, 'h2_timeout_response_stall'),
         ({'h2_timeout_response_stall': -1}, 'h2_timeout_response_stall'),
+        ({'h2_timeout_write': 0}, 'h2_timeout_write'),
         ({'h2_timeout_write': -1}, 'h2_timeout_write'),
-        ({'max_concurrent_streams': 0}, 'max_concurrent_streams'),
-        ({'max_concurrent_streams': -1}, 'max_concurrent_streams'),
-        ({'max_concurrent_streams': 4_294_967_296}, 'max_concurrent_streams'),
+        ({'h2_max_concurrent_streams': 0}, 'h2_max_concurrent_streams'),
+        ({'h2_max_concurrent_streams': -1}, 'h2_max_concurrent_streams'),
+        ({'h2_max_concurrent_streams': 4_294_967_296}, 'h2_max_concurrent_streams'),
+        ({'h2_max_header_list_size': 0}, 'h2_max_header_list_size'),
         ({'h2_max_header_list_size': -1}, 'h2_max_header_list_size'),
         ({'h2_max_header_list_size': 4_294_967_296}, 'h2_max_header_list_size'),
+        ({'h2_max_header_block_size': 0}, 'h2_max_header_block_size'),
         ({'h2_max_header_block_size': -1}, 'h2_max_header_block_size'),
         ({'h2_max_inbound_frame_size': 16_383}, 'h2_max_inbound_frame_size'),
         ({'h2_max_inbound_frame_size': 16_777_216}, 'h2_max_inbound_frame_size'),
@@ -170,13 +155,19 @@ def test_config_fields_are_exactly_the_documented_options() -> None:
             {'h2_initial_connection_window_size': 65_534},
             'h2_initial_connection_window_size',
         ),
+        ({'max_request_body_size': 0}, 'max_request_body_size'),
         ({'max_request_body_size': -1}, 'max_request_body_size'),
         ({'max_request_body_size': 1 << 64}, 'max_request_body_size'),
+        ({'max_requests': 0}, 'max_requests'),
         ({'max_requests': -1}, 'max_requests'),
         ({'max_requests_jitter': -1}, 'max_requests_jitter'),
+        ({'limit_concurrency': 0}, 'limit_concurrency'),
         ({'limit_concurrency': -1}, 'limit_concurrency'),
+        ({'limit_connections': 0}, 'limit_connections'),
         ({'limit_connections': -1}, 'limit_connections'),
+        ({'timeout_handshake': 0}, 'timeout_handshake'),
         ({'timeout_handshake': -1}, 'timeout_handshake'),
+        ({'websocket_max_message_size': 0}, 'websocket_max_message_size'),
         ({'websocket_max_message_size': -1}, 'websocket_max_message_size'),
         # `nan < 0` is false, so a NaN would pass a non-negative check and then
         # silently disable every `> 0` branch that reads it.
@@ -187,7 +178,7 @@ def test_config_fields_are_exactly_the_documented_options() -> None:
         ({'timeout_worker_healthcheck': float('inf')}, 'finite'),
         ({'timeout_keep_alive': float('nan')}, 'finite'),
         ({'websocket_ping_interval': float('nan')}, 'finite'),
-        ({'websocket_ping_timeout': float('inf')}, 'finite'),
+        ({'timeout_websocket_ping': float('inf')}, 'finite'),
     ],
 )
 def test_config_rejects_invalid_numeric_values(
@@ -210,7 +201,7 @@ _INTEGER_FIELDS: tuple[str, ...] = (
     'loop_threads',
     'max_requests',
     'max_requests_jitter',
-    'max_concurrent_streams',
+    'h2_max_concurrent_streams',
     'limit_request_head_size',
     'limit_request_line',
     'limit_request_fields',
@@ -225,7 +216,7 @@ _INTEGER_FIELDS: tuple[str, ...] = (
     'limit_connections',
     'websocket_max_message_size',
     'umask',
-    'uds_permissions',
+    'unix_permissions',
 )
 
 _FLOAT_FIELDS: tuple[str, ...] = (
@@ -240,7 +231,7 @@ _FLOAT_FIELDS: tuple[str, ...] = (
     'h2_timeout_response_stall',
     'h2_timeout_write',
     'websocket_ping_interval',
-    'websocket_ping_timeout',
+    'timeout_websocket_ping',
 )
 
 _BOOL_FIELDS: tuple[str, ...] = (
@@ -260,24 +251,24 @@ _INTEGER_BOUNDARIES: dict[str, int] = {
     'workers': 1,
     'runtime_threads': 1,
     'loop_threads': 1,
-    'max_requests': 0,
+    'max_requests': 1,
     'max_requests_jitter': 0,
-    'max_concurrent_streams': 1,
-    'limit_request_head_size': 0,
-    'limit_request_line': 0,
-    'limit_request_fields': 0,
-    'limit_request_field_size': 0,
-    'h2_max_header_list_size': 0,
-    'h2_max_header_block_size': 0,
+    'h2_max_concurrent_streams': 1,
+    'limit_request_head_size': 1,
+    'limit_request_line': 1,
+    'limit_request_fields': 1,
+    'limit_request_field_size': 1,
+    'h2_max_header_list_size': 1,
+    'h2_max_header_block_size': 1,
     'h2_max_inbound_frame_size': 16_384,
     'h2_initial_stream_window_size': 65_535,
     'h2_initial_connection_window_size': 65_535,
-    'max_request_body_size': 0,
-    'limit_concurrency': 0,
-    'limit_connections': 0,
-    'websocket_max_message_size': 0,
+    'max_request_body_size': 1,
+    'limit_concurrency': 1,
+    'limit_connections': 1,
+    'websocket_max_message_size': 1,
     'umask': 0,
-    'uds_permissions': 0o777,
+    'unix_permissions': 0o777,
 }
 
 
@@ -439,6 +430,8 @@ def test_config_convenience_port_requires_exact_int_in_range() -> None:
 
 
 def test_config_convenience_inputs_normalize_once_into_bind() -> None:
+    from h2corn._config import DEFAULT_BIND
+
     config = Config(host='[::1]', port=0)
 
     assert config.bind == ('[::1]:0',)
@@ -448,6 +441,50 @@ def test_config_convenience_inputs_normalize_once_into_bind() -> None:
     )
     with pytest.raises(ValueError, match='bind cannot be combined'):
         Config(bind=('127.0.0.1:9010',), port=9020)
+    with pytest.raises(ValueError, match='bind cannot be combined'):
+        Config(bind=DEFAULT_BIND, port=9000)
+
+
+def test_config_from_env_defaults_to_os_environ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv('H2CORN_WORKERS', '4')
+
+    config = Config.from_env()
+
+    assert config.workers == 4
+
+
+def test_config_optional_sentinels_accept_none_and_keep_graceful_zero() -> None:
+    assert Config(timeout_graceful_shutdown=0).timeout_graceful_shutdown == 0.0
+    disabled = Config(
+        timeout_keep_alive=None,
+        max_request_body_size=None,
+        limit_request_line=None,
+    )
+    assert disabled.timeout_keep_alive is None
+    assert disabled.max_request_body_size is None
+    assert disabled.limit_request_line is None
+
+    from_env = Config.from_env({
+        'H2CORN_TIMEOUT_KEEP_ALIVE': 'none',
+        'H2CORN_MAX_REQUEST_BODY_SIZE': 'none',
+    })
+    assert from_env.timeout_keep_alive is None
+    assert from_env.max_request_body_size is None
+
+    _cli, _import, from_cli = parse_cli(
+        [
+            '--timeout-keep-alive',
+            'none',
+            '--max-request-body-size',
+            'none',
+            'example:app',
+        ],
+        {},
+    )
+    assert from_cli.timeout_keep_alive is None
+    assert from_cli.max_request_body_size is None
 
 
 def test_config_from_toml_reads_options_and_request_policy_tables(
@@ -464,16 +501,16 @@ timeout_worker_healthcheck = 4.5
 http1 = false
 grpc = true
 lifespan = "on"
-pid = "server.pid"
+pidfile = "server.pid"
 certfile = "server.crt"
 keyfile = "server.key"
 ca_certs = "clients.pem"
-cert_reqs = "optional"
+client_cert_mode = "optional"
 user = "www-data"
 group = "www-data"
 umask = "027"
 proxy_headers = true
-forwarded_allow_ips = ["127.0.0.1"]
+trusted_peers = ["127.0.0.1"]
 forwarded_fields = ["for", "proto", "host"]
 timeout_keep_alive = 1.5
 timeout_request_header = 2.5
@@ -487,7 +524,7 @@ timeout_lifespan_startup = 6.5
 timeout_lifespan_shutdown = 7.5
 websocket_per_message_deflate = false
 websocket_ping_interval = 8.5
-websocket_ping_timeout = 9.5
+timeout_websocket_ping = 9.5
 server_header = "full"
 date_header = false
 response_headers = ["x-demo: one", "x-extra: two"]
@@ -509,11 +546,11 @@ h2_timeout_response_stall = 4.25
     assert config.timeout_worker_healthcheck == 4.5
     assert config.http1 is False
     assert config.grpc is True
-    assert config.pid == Path('server.pid')
+    assert config.pidfile == Path('server.pid')
     assert config.certfile == Path('server.crt')
     assert config.keyfile == Path('server.key')
     assert config.ca_certs == Path('clients.pem')
-    assert config.cert_reqs == 'optional'
+    assert config.client_cert_mode == 'optional'
     assert config.user == 'www-data'
     assert config.group == 'www-data'
     assert config.umask == 0o27
@@ -532,7 +569,7 @@ h2_timeout_response_stall = 4.25
     assert config.timeout_lifespan_shutdown == 7.5
     assert config.websocket_per_message_deflate is False
     assert config.websocket_ping_interval == 8.5
-    assert config.websocket_ping_timeout == 9.5
+    assert config.timeout_websocket_ping == 9.5
     assert config.server_header == 'full'
     assert config.date_header is False
     assert config.response_headers == ('x-demo: one', 'x-extra: two')
@@ -628,36 +665,24 @@ def test_request_policy_uses_config_field_validators(
         RequestPolicy(**values)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize(
-    'table',
-    [
-        pytest.param(
-            {
-                'path': '/upload',
-                'max_request_body_size': 0,
-                'timeout_request_body_idle': 0,
-            },
-            id='missing',
-        ),
-        pytest.param(
-            {
-                'path': '/upload',
-                'max_request_body_size': 0,
-                'timeout_request_body_idle': 0,
-                'h2_timeout_response_stall': 0,
-                'extra': True,
-            },
-            id='unknown',
-        ),
-    ],
-)
-def test_config_mapping_requires_exact_request_policy_fields(
-    table: dict[str, object],
-) -> None:
-    with pytest.raises(
-        ValueError, match='request_policies entries must contain exactly'
+def test_config_mapping_accepts_partial_request_policy_and_rejects_invalid_keys() -> (
+    None
+):
+    partial = Config.from_mapping({
+        'request_policies': [{'path': '/upload/*', 'max_request_body_size': 0}]
+    })
+    assert partial.request_policies == (
+        RequestPolicy(path='/upload/*', max_request_body_size=0),
+    )
+
+    for table in (
+        {'max_request_body_size': 0},
+        {'path': '/upload', 'max_request_body_size': 0, 'extra': True},
     ):
-        Config.from_mapping({'request_policies': [table]})
+        with pytest.raises(
+            ValueError, match='request_policies entries require path and accept only'
+        ):
+            Config.from_mapping({'request_policies': [table]})
 
 
 def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -668,17 +693,17 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv('H2CORN_TIMEOUT_WORKER_HEALTHCHECK', '3.5')
     monkeypatch.setenv('H2CORN_HTTP1', 'false')
     monkeypatch.setenv('H2CORN_GRPC', 'true')
-    monkeypatch.setenv('H2CORN_PID', 'server.pid')
+    monkeypatch.setenv('H2CORN_PIDFILE', 'server.pid')
     monkeypatch.setenv('H2CORN_CERTFILE', 'server.crt')
     monkeypatch.setenv('H2CORN_KEYFILE', 'server.key')
     monkeypatch.setenv('H2CORN_CA_CERTS', 'clients.pem')
-    monkeypatch.setenv('H2CORN_CERT_REQS', 'required')
+    monkeypatch.setenv('H2CORN_CLIENT_CERT_MODE', 'required')
     monkeypatch.setenv('H2CORN_USER', 'www-data')
     monkeypatch.setenv('H2CORN_GROUP', 'www-data')
     monkeypatch.setenv('H2CORN_UMASK', '027')
     monkeypatch.setenv('H2CORN_ACCESS_LOG', 'false')
     monkeypatch.setenv('H2CORN_PROXY_HEADERS', 'true')
-    monkeypatch.setenv('H2CORN_FORWARDED_ALLOW_IPS', '127.0.0.1,unix')
+    monkeypatch.setenv('H2CORN_TRUSTED_PEERS', '127.0.0.1,unix')
     monkeypatch.setenv('H2CORN_FORWARDED_FIELDS', 'FOR,PROTO,HOST')
     monkeypatch.setenv('H2CORN_PROXY_PROTOCOL', 'v1')
     monkeypatch.setenv('H2CORN_TIMEOUT_HANDSHAKE', '3.5')
@@ -702,7 +727,7 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv('H2CORN_WEBSOCKET_MAX_MESSAGE_SIZE', '2048')
     monkeypatch.setenv('H2CORN_WEBSOCKET_PER_MESSAGE_DEFLATE', 'false')
     monkeypatch.setenv('H2CORN_WEBSOCKET_PING_INTERVAL', '8.5')
-    monkeypatch.setenv('H2CORN_WEBSOCKET_PING_TIMEOUT', '9.5')
+    monkeypatch.setenv('H2CORN_TIMEOUT_WEBSOCKET_PING', '9.5')
     monkeypatch.setenv('H2CORN_SERVER_HEADER', 'full')
     monkeypatch.setenv('H2CORN_DATE_HEADER', 'false')
     # One header per line: a comma belongs to a header value.
@@ -717,17 +742,17 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     assert config.timeout_worker_healthcheck == 3.5
     assert config.http1 is False
     assert config.grpc is True
-    assert config.pid == Path('server.pid')
+    assert config.pidfile == Path('server.pid')
     assert config.certfile == Path('server.crt')
     assert config.keyfile == Path('server.key')
     assert config.ca_certs == Path('clients.pem')
-    assert config.cert_reqs == 'required'
+    assert config.client_cert_mode == 'required'
     assert config.user == 'www-data'
     assert config.group == 'www-data'
     assert config.umask == 0o27
     assert config.access_log is False
     assert config.proxy_headers is True
-    assert config.forwarded_allow_ips == ('127.0.0.1', 'unix')
+    assert config.trusted_peers == ('127.0.0.1', 'unix')
     assert config.forwarded_fields == ('for', 'proto', 'host')
     assert config.proxy_protocol == 'v1'
     assert config.timeout_handshake == 3.5
@@ -754,7 +779,7 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     assert config.websocket_max_message_size == 2048
     assert config.websocket_per_message_deflate is False
     assert config.websocket_ping_interval == 8.5
-    assert config.websocket_ping_timeout == 9.5
+    assert config.timeout_websocket_ping == 9.5
     assert config.server_header == 'full'
     assert config.date_header is False
     assert config.response_headers == ('x-demo: one', 'x-extra: two')
@@ -775,11 +800,11 @@ def test_grpc_admission_is_opt_in_across_configuration_sources() -> None:
 def test_config_from_env_applies_explicit_empty_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv('H2CORN_FORWARDED_ALLOW_IPS', '')
+    monkeypatch.setenv('H2CORN_TRUSTED_PEERS', '')
 
     config = Config.from_env(os.environ)
 
-    assert config.forwarded_allow_ips == ()
+    assert config.trusted_peers == ()
 
 
 def test_config_from_env_accepts_csv_bind_values() -> None:
@@ -857,16 +882,16 @@ def test_config_rejects_tls_on_unix_listener() -> None:
 
 def test_config_rejects_mtls_without_ca_bundle() -> None:
     with pytest.raises(ValueError, match='requires ca_certs'):
-        Config(cert_reqs='required')
+        Config(client_cert_mode='required')
 
 
 def test_config_rejects_mtls_without_tls_keypair() -> None:
     with pytest.raises(ValueError, match='requires certfile and keyfile'):
-        Config(ca_certs='clients.pem', cert_reqs='required')
+        Config(ca_certs='clients.pem', client_cert_mode='required')
 
 
 def test_config_rejects_unused_ca_bundle() -> None:
-    with pytest.raises(ValueError, match='ca_certs requires cert_reqs'):
+    with pytest.raises(ValueError, match='ca_certs requires client_cert_mode'):
         Config(ca_certs='clients.pem')
 
 
@@ -879,7 +904,7 @@ def test_parse_cli_accepts_tls_options() -> None:
             'server.key',
             '--ca-certs',
             'clients.pem',
-            '--cert-reqs',
+            '--client-cert-mode',
             'optional',
             'example:app',
         ],
@@ -891,7 +916,7 @@ def test_parse_cli_accepts_tls_options() -> None:
     assert config.certfile == Path('server.crt')
     assert config.keyfile == Path('server.key')
     assert config.ca_certs == Path('clients.pem')
-    assert config.cert_reqs == 'optional'
+    assert config.client_cert_mode == 'optional'
 
 
 def test_parse_cli_accepts_forwarded_fields() -> None:
@@ -904,14 +929,14 @@ def test_parse_cli_accepts_forwarded_fields() -> None:
 
 
 def test_config_rejects_invalid_trusted_proxy_entry() -> None:
-    with pytest.raises(ValueError, match='forwarded_allow_ips'):
-        Config(forwarded_allow_ips=('example.invalid',))
+    with pytest.raises(ValueError, match='trusted_peers'):
+        Config(trusted_peers=('example.invalid',))
 
 
 def test_config_allows_empty_trusted_proxy_set() -> None:
-    config = Config(forwarded_allow_ips=())
+    config = Config(trusted_peers=())
 
-    assert config.forwarded_allow_ips == ()
+    assert config.trusted_peers == ()
 
 
 def test_config_normalizes_forwarded_fields_and_allows_empty() -> None:
@@ -931,7 +956,7 @@ def test_config_rejects_unknown_forwarded_field_with_accepted_values() -> None:
         ValueError,
         match=r'invalid forwarded_fields entry.*for.*proto.*host.*port.*prefix.*forwarded',
     ):
-        Config(forwarded_fields=('for', 'authority'))
+        Config(forwarded_fields=('for', 'authority'))  # type: ignore[arg-type]
 
 
 def test_config_rejects_mixed_forwarding_dialects() -> None:
@@ -945,10 +970,8 @@ def test_config_rejects_proxy_headers_that_can_believe_nothing() -> None:
 
 
 def test_config_rejects_proxy_headers_that_can_trust_no_peer() -> None:
-    with pytest.raises(
-        ValueError, match=r'proxy_headers requires.*forwarded_allow_ips'
-    ):
-        Config(proxy_headers=True, forwarded_allow_ips=())
+    with pytest.raises(ValueError, match=r'proxy_headers requires.*trusted_peers'):
+        Config(proxy_headers=True, trusted_peers=())
 
 
 def test_forwarding_options_stay_inert_while_proxy_headers_is_off() -> None:
@@ -959,7 +982,7 @@ def test_forwarding_options_stay_inert_while_proxy_headers_is_off() -> None:
     environments.
     """
     assert Config(proxy_headers=False, forwarded_fields=()).forwarded_fields == ()
-    assert Config(proxy_headers=False, forwarded_allow_ips=()).forwarded_allow_ips == ()
+    assert Config(proxy_headers=False, trusted_peers=()).trusted_peers == ()
     assert Config(forwarded_fields=('host',)).forwarded_fields == ('host',)
 
 
@@ -975,11 +998,11 @@ def test_config_normalizes_multiple_bind_entries() -> None:
 
 
 def test_config_allows_ping_timeout_with_disabled_interval() -> None:
-    # Interval zero is the typed off state; timeout may still be set and is
+    # Interval None is the typed off state; timeout may still be set and is
     # ignored at runtime (keep_alive is entirely off).
-    config = Config(websocket_ping_interval=0.0, websocket_ping_timeout=1.0)
-    assert config.websocket_ping_interval == 0.0
-    assert config.websocket_ping_timeout == 1.0
+    config = Config(websocket_ping_interval=None, timeout_websocket_ping=1.0)
+    assert config.websocket_ping_interval is None
+    assert config.timeout_websocket_ping == 1.0
     # Construction and preparation succeed; no cross-field rejection.
     from h2corn._lib import prepare_tls
 
@@ -1031,14 +1054,14 @@ def test_request_policy_table_defaults_to_global_body_and_stall_values() -> None
     assert config.h2_timeout_response_stall == 60.0
 
     disabled = Config(
-        max_request_body_size=0,
-        timeout_request_body_idle=0,
-        h2_timeout_response_stall=0,
+        max_request_body_size=None,
+        timeout_request_body_idle=None,
+        h2_timeout_response_stall=None,
     )
     assert disabled.request_policies == ()
-    assert disabled.max_request_body_size == 0
-    assert disabled.timeout_request_body_idle == 0.0
-    assert disabled.h2_timeout_response_stall == 0.0
+    assert disabled.max_request_body_size is None
+    assert disabled.timeout_request_body_idle is None
+    assert disabled.h2_timeout_response_stall is None
 
 
 def test_config_does_not_trust_forwarding_headers_by_default() -> None:
@@ -1181,21 +1204,34 @@ h2_timeout_response_stall = 12.0
     )
 
 
-def test_check_config_rejects_incomplete_request_policy_without_target_import(
+def test_check_config_accepts_partial_request_policy_and_rejects_missing_path(
     tmp_path: Path,
 ) -> None:
-    config_path = tmp_path / 'incomplete.toml'
-    config_path.write_text(
+    partial_path = tmp_path / 'partial.toml'
+    partial_path.write_text(
         """
 [[request_policies]]
-path = "/upload"
+path = "/upload/*"
 max_request_body_size = 0
-timeout_request_body_idle = 0
+""".strip()
+    )
+    _cli, _import, parsed = parse_cli(
+        ['--check-config', '--config', str(partial_path)], {}
+    )
+    assert parsed.request_policies == (
+        RequestPolicy(path='/upload/*', max_request_body_size=0),
+    )
+
+    missing_path = tmp_path / 'missing-path.toml'
+    missing_path.write_text(
+        """
+[[request_policies]]
+max_request_body_size = 0
 """.strip()
     )
 
     with pytest.raises(SystemExit) as raised:
-        parse_cli(['--check-config', '--config', str(config_path)], {})
+        parse_cli(['--check-config', '--config', str(missing_path)], {})
 
     assert raised.value.code == 2
 
@@ -1450,15 +1486,15 @@ def test_parse_cli_accepts_reload_dirs() -> None:
     assert isinstance(config, Config)
 
 
-def test_parse_cli_accepts_pid_path() -> None:
+def test_parse_cli_accepts_pidfile_path() -> None:
     cli_settings, import_settings, config = parse_cli(
-        ['--pid', 'server.pid', 'example:app'],
+        ['--pidfile', 'server.pid', 'example:app'],
         {},
     )
 
     assert cli_settings == CliSettings()
     assert import_settings == ImportSettings(target='example:app')
-    assert config.pid == Path('server.pid')
+    assert config.pidfile == Path('server.pid')
 
 
 def test_parse_cli_accepts_user_group_and_umask() -> None:

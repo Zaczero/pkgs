@@ -267,7 +267,7 @@ async def test_refused_new_stream_insertion_then_successful_indexed_request() ->
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False, max_concurrent_streams=1)
+    config = Config(port=0, access_log=False, h2_max_concurrent_streams=1)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -568,7 +568,7 @@ async def test_header_timeout_on_tracked_trailers_ends_the_connection() -> None:
         port=0,
         access_log=False,
         timeout_request_header=0.05,
-        max_concurrent_streams=1,
+        h2_max_concurrent_streams=1,
     )
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(

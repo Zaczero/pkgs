@@ -9,11 +9,11 @@ use tokio::io::{AsyncWrite, AsyncWriteExt as _, BufWriter};
 use super::{StreamWriteStates, WriterState};
 use crate::bridge::PayloadBytes;
 use crate::error::H2CornError;
+use crate::h2::frame::{self, FrameFlags, FramePayloadLen, StreamId};
 use crate::h2::writer::header_encode::HeaderEncodeState;
 use crate::h2::writer::stream_state::{ReadyStreamQueue, writer_stream};
 use crate::h2::writer::wire::BYTE_QUANTUM;
 use crate::h2::writer::{ResponseClose, ResponseCloseBatch, WebSocketData};
-use crate::h2_frame::{self, FrameFlags, FramePayloadLen, StreamId};
 use crate::http::pathsend::FileStreamer;
 use crate::sendfile::WriteTarget;
 use crate::websocket::FrameOpcode;
@@ -114,7 +114,7 @@ fn data_frames(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], u8, u32)> {
             let (payload, rest) = rest.split_at_checked(len).expect("complete HTTP/2 payload");
             bytes = rest;
             if kind == 0 {
-                let stream_id = u32::from_be_bytes([s0, s1, s2, s3]) & h2_frame::STREAM_ID_MASK;
+                let stream_id = u32::from_be_bytes([s0, s1, s2, s3]) & frame::STREAM_ID_MASK;
                 return Some((payload, flags, stream_id));
             }
         }

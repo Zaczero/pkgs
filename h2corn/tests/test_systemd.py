@@ -197,7 +197,9 @@ def test_a_retiring_worker_does_not_hold_readiness_back(
     from h2corn import _supervisor
 
     supervisor = _fleet(Config(workers=1), [True, False])
-    supervisor.workers[1].retirement = _supervisor._WorkerRetirement('stop', None)
+    supervisor.workers[1].retirement = _supervisor._WorkerRetirement(
+        _supervisor._RetirementPhase.REQUEST_CLEANUP, None
+    )
     supervisor.note_fleet_ready()
 
     assert supervisor.notified_ready

@@ -9,10 +9,10 @@ pub(super) use connection::tests::GatedWriter;
 use smallvec::SmallVec;
 
 use crate::bridge::PayloadBytes;
+use crate::h2::frame::{ErrorCode, StreamId, WindowIncrement};
 pub(super) use crate::h2::writer::connection::{
     H2WriterHandle, WindowOverflow, WriterState, init_writer,
 };
-use crate::h2_frame::{ErrorCode, StreamId, WindowIncrement};
 use crate::http::response::{FileSegment, ResponseBytePermit};
 use crate::http::types::{EarlyHintLinks, HttpStatusCode, ResponseHeaders, ResponseTrailers};
 use crate::inline_fifo::InlineFifo;
@@ -21,7 +21,7 @@ use crate::websocket::EncodedFrameHeader;
 const WRITER_CHANNEL_CAPACITY: usize = 64;
 const ENCODED_HEADER_BLOCK_CAPACITY: usize = 1024;
 const FRAME_BUFFER_CAPACITY: usize = 64;
-const H2_WRITER_BUFFER_CAPACITY: usize = 8 * 1024;
+const H2_WRITER_BUFFER_CAPACITY: usize = 32 * 1024;
 const H2_OUTBOUND_DATA_FRAME_SIZE_TARGET: usize = 64 * 1024;
 /// Per-connection payload retention limit for HTTP response bodies. One
 /// oversized ASGI body may occupy the full budget; all later sends wait until
@@ -152,10 +152,10 @@ impl WriterCommand {
             | Self::SendData { stream_id, .. }
             | Self::SendWebSocketData { stream_id, .. }
             | Self::SendFile { stream_id, .. }
-            | Self::SendReset { stream_id, .. }
             | Self::ResetStream { stream_id, .. }
             | Self::FlushStream(stream_id) => Some(*stream_id),
-            Self::SendSettingsAck
+            Self::SendReset { .. }
+            | Self::SendSettingsAck
             | Self::StopRequest(_)
             | Self::SendWindowUpdate { .. }
             | Self::PingAck(_)

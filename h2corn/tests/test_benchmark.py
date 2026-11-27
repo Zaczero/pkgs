@@ -340,7 +340,7 @@ async def test_benchmark_upload_endpoint_checks_each_body_length(
 
 @pytest.mark.asyncio
 async def test_raw_benchmark_upload_endpoint_rejects_a_truncated_body():
-    from h2corn import HTTPRequest, Scope, SendMessage
+    from h2corn.types import HTTPRequest, Scope, SendMessage
 
     from bench.raw_app import app
 
