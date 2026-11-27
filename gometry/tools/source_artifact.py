@@ -1022,7 +1022,7 @@ def required_source_records(
         ('proj-sys', '0.27.0', None, ('bundled_proj', 'tiff'), 'vendor/proj-sys'),
         (
             'libsqlite3-sys',
-            '0.38.2',
+            '0.39.1',
             REGISTRY_SOURCE,
             (
                 'bundled',
