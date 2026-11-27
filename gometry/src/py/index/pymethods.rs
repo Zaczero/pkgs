@@ -408,7 +408,8 @@ impl PySpatialIndex {
 
     /// Compact HTML summary card for Jupyter notebooks.
     pub(crate) fn _repr_html_(&self) -> String {
-        let mut rows: Vec<(&str, String)> = vec![("Live geometries", self.rows.live_handles.len().to_string())];
+        let mut rows: Vec<(&str, String)> =
+            vec![("Live geometries", self.rows.live_handles.len().to_string())];
         if let Some(frame) = &self.metadata {
             if let Some(crs) = frame.crs_str() {
                 rows.push(("CRS", crs.to_owned()));
@@ -432,7 +433,11 @@ impl PySpatialIndex {
                 ),
             ));
         }
-        crate::render::render_summary_card_html("gometry-spatial-index-html", &self.__repr__(), &rows)
+        crate::render::render_summary_card_html(
+            "gometry-spatial-index-html",
+            &self.__repr__(),
+            &rows,
+        )
     }
 
     /// `sys.getsizeof` support: Python's allocation base plus the retained Rust-side

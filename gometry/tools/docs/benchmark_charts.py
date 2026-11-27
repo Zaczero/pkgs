@@ -79,10 +79,22 @@ def _compact_seconds(seconds: float) -> str:
         return f'{seconds:.2f} s'
     if seconds >= 1e-3:
         ms = seconds * 1e3
-        return f'{ms:.0f} ms' if ms >= 100 else f'{ms:.1f} ms' if ms >= 10 else f'{ms:.2f} ms'
+        return (
+            f'{ms:.0f} ms'
+            if ms >= 100
+            else f'{ms:.1f} ms'
+            if ms >= 10
+            else f'{ms:.2f} ms'
+        )
     if seconds >= 1e-6:
         us = seconds * 1e6
-        return f'{us:.0f} µs' if us >= 100 else f'{us:.1f} µs' if us >= 10 else f'{us:.2f} µs'
+        return (
+            f'{us:.0f} µs'
+            if us >= 100
+            else f'{us:.1f} µs'
+            if us >= 10
+            else f'{us:.2f} µs'
+        )
     ns = seconds * 1e9
     return f'{ns:.0f} ns'
 
@@ -192,7 +204,9 @@ def _render_curve(
 
     # Y-axis formatting: log scale with clean powers of 10, or unified-unit linear from 0.
     if use_log_y:
-        ax.set_ylabel('Call time (log scale)', color=palette['muted'], fontsize=9.5, labelpad=6)
+        ax.set_ylabel(
+            'Call time (log scale)', color=palette['muted'], fontsize=9.5, labelpad=6
+        )
         ax.yaxis.set_minor_locator(NullLocator())
         ax.yaxis.set_major_formatter(
             FuncFormatter(lambda value, _pos: _compact_tick_seconds(value))
@@ -203,9 +217,13 @@ def _render_curve(
         ax.set_ylim(10 ** (log_y_lo - pad), 10 ** (log_y_hi + pad))
     else:
         scale, y_unit = _linear_unit(y_max)
-        ax.set_ylabel(f'Call time ({y_unit})', color=palette['muted'], fontsize=9.5, labelpad=6)
+        ax.set_ylabel(
+            f'Call time ({y_unit})', color=palette['muted'], fontsize=9.5, labelpad=6
+        )
         ax.yaxis.set_major_formatter(
-            FuncFormatter(lambda value, _pos: '0' if value == 0 else f'{value * scale:g}')
+            FuncFormatter(
+                lambda value, _pos: '0' if value == 0 else f'{value * scale:g}'
+            )
         )
         ax.set_ylim(0, y_max * 1.18)
 

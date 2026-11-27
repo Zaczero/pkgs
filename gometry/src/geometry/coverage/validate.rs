@@ -54,7 +54,10 @@ pub(crate) struct CoverageRowIndex {
 }
 
 impl CoverageRowIndex {
-    pub(crate) fn build(bounds_iter: impl Iterator<Item = (usize, Bounds)>, cap_hint: usize) -> Self {
+    pub(crate) fn build(
+        bounds_iter: impl Iterator<Item = (usize, Bounds)>,
+        cap_hint: usize,
+    ) -> Self {
         let mut entries = Vec::with_capacity(cap_hint);
         for (row, bounds) in bounds_iter {
             entries.push(StrLeafEntry { bounds, row });
@@ -176,7 +179,9 @@ impl CoverageRowIndex {
             .expect("admitted STR child range");
         for child in children {
             if child.bounds.intersects(query)
-                && self.visit_node(child_level, *child, query, visit)?.is_break()
+                && self
+                    .visit_node(child_level, *child, query, visit)?
+                    .is_break()
             {
                 return Ok(std::ops::ControlFlow::Break(()));
             }

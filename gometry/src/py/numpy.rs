@@ -5,7 +5,8 @@
 //! shape rather than each spelling out rust-numpy mechanics.
 
 use numpy::ndarray::{Array2, ArrayView1};
-use numpy::npyffi::{_PyArray_GET_ITEM_DATA, flags::NPY_ARRAY_WRITEABLE};
+use numpy::npyffi::_PyArray_GET_ITEM_DATA;
+use numpy::npyffi::flags::NPY_ARRAY_WRITEABLE;
 use numpy::{Element, IntoPyArray as _, PyArray1, PyUntypedArrayMethods as _};
 use pyo3::PyClass;
 use pyo3::exceptions::PyValueError;
