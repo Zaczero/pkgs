@@ -36,8 +36,9 @@ Each workload uses six to twelve paired measurements after warm-up, alternating
 which library runs first. Outputs are checked for equivalent rows, types,
 coordinates, and topology before timing. Where gometry performs stricter work
 than a comparator—such as exact arithmetic predicates and overlay, occupied-support
-semantics, automatic coverage validation in `coverage_union_all`, or geographic
-domain admission—those guarantees stay enabled during timing rather than being
+semantics, automatic coverage validation in `coverage_union_all`, geographic
+domain admission, or retaining full feature properties and IDs in
+`from_geojson`—those guarantees stay enabled during timing rather than being
 bypassed for benchmark parity.
 
 A separate MVT profile compares tile-local encoding and decoding with the
