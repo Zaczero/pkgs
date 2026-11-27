@@ -1,5 +1,5 @@
 ---
-description: A geospatial engine for Python, written in Rust. Self-contained wheels with bundled PROJ for geometry, geodesy, CRS, and H3/S2 grids — no system C libraries to install.
+description: A geospatial engine for Python, written in Rust. Self-contained wheels for geometry, geodesy, coordinate systems, grids, and spatial indexing — no system libraries to install.
 hide:
   - navigation
   - toc
@@ -14,11 +14,9 @@ hide:
 # Geospatial computing for Python
 
 Geometry, geodesy, coordinate systems, grids, and spatial indexing, built in
-Rust. Self-contained wheels with bundled [PROJ](https://proj.org/) — no system
-C libraries to install.
+Rust. Self-contained wheels — no system libraries to install.
 
-[Install & get started :material-arrow-right:](installation.md){ .md-button .md-button--primary }
-[Quickstart](quickstart.md){ .md-button }
+[Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
 
 </div>
@@ -68,7 +66,7 @@ for name, coordinates in landmarks.items():
 
     The CRS decides every metric, and the result is **native** for that CRS. No guessing whether
     [`area`][gometry.Geometry.area] is degrees² or m², or whether [`buffer(100)`][gometry.Geometry.buffer] means meters.
-    Geographic coordinates also retain their CRS-native angular units and periodic seam.
+    Geographic coordinates handle angular units and the antimeridian automatically.
 
     [:octicons-arrow-right-24: Measurement & the CRS](guide/crs.md)
 
@@ -85,8 +83,8 @@ for name, coordinates in landmarks.items():
 
     ---
 
-    [H3](https://h3geo.org/), [S2](https://s2geometry.io/), geohash, and tile covers with explicit `cell_rule`, spatial indexing,
-    and [ellipsoidal geodesics](https://geographiclib.sourceforge.io/) — all on one geometry type.
+    [H3](https://h3geo.org/), [S2](https://s2geometry.io/), geohash, and tile covers with configurable coverage rules, spatial indexing,
+    and ellipsoidal geodesics — all on one geometry type.
 
     [:octicons-arrow-right-24: Discrete grids](guide/grids.md)
 
@@ -99,18 +97,18 @@ for name, coordinates in landmarks.items():
 <span id="the-crs-is-the-single-knob"></span>
 <span id="batched-without-hidden-loops"></span>
 
-### Declare, transform, refine
+### Explicit CRS and exact queries
 
 [`with_crs`][gometry.Geometry.with_crs] labels coordinates;
 [`to_crs`][gometry.Geometry.to_crs] transforms them.
 [Index candidates](guide/indexing.md#candidates-vs-query) and grid cells narrow
 a search; exact predicates on the source geometry decide membership.
 
-### One spelling per operation
+### Predictable, Pythonic API
 
-Facts are properties, unary operations are methods, and binary relationships
-are free functions. Find familiar operations in the
-[migration cheatsheet](migrating/cheatsheet.md).
+Properties read geometry facts, methods run unary transforms, and free functions
+evaluate binary relations across scalars and arrays alike. Find familiar
+operations in the [migration cheatsheet](migrating/cheatsheet.md).
 
 </div>
 

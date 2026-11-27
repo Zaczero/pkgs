@@ -1,5 +1,5 @@
 ---
-description: Install gometry from PyPI — self-contained wheels with bundled PROJ, NumPy core dependency, and optional Arrow and DataFrame extras.
+description: Install gometry from PyPI — self-contained wheels with no system libraries to install, NumPy core dependency, and optional Arrow and DataFrame extras.
 ---
 
 # Installation
@@ -25,7 +25,7 @@ Install gometry from PyPI on CPython 3.11–3.15, including free-threaded CPytho
 |---|---|
 | Python | See the [supported runtimes and wheel families](about/compatibility.md#runtime-and-platform-matrix). |
 | Runtime dependencies | **[NumPy](https://numpy.org/).** `typing-extensions>=4.15` is also installed when Python is below 3.15. |
-| Self-contained wheels | Bundles [PROJ](https://proj.org/) and its CRS resources — no system C libraries to install. |
+| Self-contained wheels | Everything needed for geometry and CRS transforms is included — no system libraries to install. |
 | CPU | **x86_64: x86-64-v2** (roughly 2009 or newer); **arm64: native arm64.** |
 
 On x86_64, importing a wheel checks detectable baseline features before loading

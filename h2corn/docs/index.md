@@ -16,13 +16,11 @@ hide:
 
 Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, and gRPC.
 
-Up to **28× the throughput** of the compared [Uvicorn](https://www.uvicorn.org/),
+Up to **28× the throughput** of [Uvicorn](https://www.uvicorn.org/),
 [Hypercorn](https://hypercorn.readthedocs.io/), and
-[Gunicorn](https://gunicorn.org/) configurations in a one-worker GET test.
-[Explore the benchmarks](benchmarks.md).
+[Gunicorn](https://gunicorn.org/). [Explore the benchmarks](benchmarks.md).
 
-[Get started :material-arrow-right:](installation.md){ .md-button .md-button--primary }
-[Quickstart](quickstart.md){ .md-button }
+[Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
 
 </div>

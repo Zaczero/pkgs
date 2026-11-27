@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  Up to 28× the throughput of the compared Uvicorn, Hypercorn, and Gunicorn
-  configurations in a one-worker GET test. <a href="https://h2corn.monicz.dev/benchmarks/">Explore the benchmarks</a>.
+  Up to 28× the throughput of Uvicorn, Hypercorn, and Gunicorn.
+  <a href="https://h2corn.monicz.dev/benchmarks/">Explore the benchmarks</a>.
 </p>
 
 <p align="center">

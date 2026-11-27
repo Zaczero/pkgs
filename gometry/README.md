@@ -26,10 +26,9 @@
 
 ---
 
-- **One package for a specialist stack** — self-contained wheels with bundled
-  [PROJ](https://proj.org/) for geometry, CRS transforms,
-  [H3](https://h3geo.org/)/[S2](https://s2geometry.io/), geohash/tile keys,
-  and spatial indexing — no system C libraries to install
+- **One package for a specialist stack** — self-contained wheels for geometry,
+  CRS transforms, [H3](https://h3geo.org/)/[S2](https://s2geometry.io/),
+  geohash/tile keys, and spatial indexing — no system libraries to install
 - **The CRS decides the measure** — ellipsoidal chart-edge measures and
   point-to-point geodesics on a geographic CRS, native linear units on a
   projected one, raw coordinate units without one. See the
