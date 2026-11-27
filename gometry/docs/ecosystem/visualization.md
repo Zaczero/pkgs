@@ -24,20 +24,103 @@ and large inputs are bounded so previews stay responsive:
 | [`SpatialIndex`][gometry.SpatialIndex] | Index size, CRS, and spatial extent card |
 | [`ListArray`][gometry.ListArray] | Row count, total elements, and sample row lengths |
 
+Representative notebook outputs rendered directly from gometry's `_repr_html_`:
+
+=== "GeometryArray"
+
+    ```python
+    import gometry as gm
+
+    arr = gm.GeometryArray([
+        gm.box(0, 0, 2, 2, crs=4326),
+        gm.Point(1, 1, crs=4326).buffer(10_000),
+        gm.LineString([(0, 0), (1, 2), (2, 0)], crs=4326),
+        gm.Polygon([(0, 0), (2, 0), (1, 2)], crs=4326),
+    ], crs=4326)
+    arr
+    ```
+
+    ```python exec="on" html="true"
+    import gometry as gm
+
+    arr = gm.GeometryArray([
+        gm.box(0, 0, 2, 2, crs=4326),
+        gm.Point(1, 1, crs=4326).buffer(10_000),
+        gm.LineString([(0, 0), (1, 2), (2, 0)], crs=4326),
+        gm.Polygon([(0, 0), (2, 0), (1, 2)], crs=4326),
+    ], crs=4326)
+    print(arr._repr_html_svg())
+    ```
+
+=== "Features"
+
+    ```python
+    import gometry as gm
+
+    features = gm.from_geojson('''
+    {"type":"FeatureCollection","features":[
+      {"type":"Feature","id":"eiffel","properties":{"name":"Eiffel Tower","kind":"landmark"},
+       "geometry":{"type":"Point","coordinates":[2.2945,48.8584]}},
+      {"type":"Feature","id":"champ","properties":{"name":"Champ-de-Mars","kind":"park"},
+       "geometry":{"type":"Polygon","coordinates":[[[2.290,48.855],[2.296,48.855],[2.296,48.858],[2.290,48.858],[2.290,48.855]]]}}
+    ]}
+    ''', crs=4326)
+    features
+    ```
+
+    ```python exec="on" html="true"
+    import gometry as gm
+
+    features = gm.from_geojson('''
+    {"type":"FeatureCollection","features":[
+      {"type":"Feature","id":"eiffel","properties":{"name":"Eiffel Tower","kind":"landmark"},
+       "geometry":{"type":"Point","coordinates":[2.2945,48.8584]}},
+      {"type":"Feature","id":"champ","properties":{"name":"Champ-de-Mars","kind":"park"},
+       "geometry":{"type":"Polygon","coordinates":[[[2.290,48.855],[2.296,48.855],[2.296,48.858],[2.290,48.858],[2.290,48.855]]]}}
+    ]}
+    ''', crs=4326)
+    print(features._repr_html_())
+    ```
+
+=== "CellArray"
+
+    ```python
+    import gometry as gm
+
+    station = gm.Point(2.2945, 48.8584, crs=4326)
+    cells = gm.h3_cover(station.buffer(500), resolution=10)
+    cells
+    ```
+
+    ```python exec="on" html="true"
+    import gometry as gm
+
+    station = gm.Point(2.2945, 48.8584, crs=4326)
+    cells = gm.h3_cover(station.buffer(500), resolution=10)
+    print(cells._repr_html_())
+    ```
+
+=== "CRS & SpatialIndex"
+
+    ```python
+    import gometry as gm
+
+    crs = gm.CRS(4326)
+    idx = gm.SpatialIndex(gm.points([2.29, 2.31, 2.35], [48.85, 48.86, 48.87], crs=crs))
+    crs, idx
+    ```
+
+    ```python exec="on" html="true"
+    import gometry as gm
+
+    crs = gm.CRS(4326)
+    idx = gm.SpatialIndex(gm.points([2.29, 2.31, 2.35], [48.85, 48.86, 48.87], crs=crs))
+    print(crs._repr_html_())
+    print(idx._repr_html_())
+    ```
+
 To force the lightweight SVG grid for a `GeometryArray` even when lonboard is
-installed, call [`_repr_html_svg()`][gometry.GeometryArray]:
-
-```python exec="on" html="true"
-import gometry as gm
-
-arr = gm.GeometryArray([
-    gm.box(0, 0, 2, 2, crs=4326),
-    gm.Point(1, 1, crs=4326).buffer(10_000),
-    gm.LineString([(0, 0), (1, 2), (2, 0)], crs=4326),
-    gm.Polygon([(0, 0), (2, 0), (1, 2)], crs=4326),
-], crs=4326)
-print(arr._repr_html_svg())
-```
+installed, call `_repr_html_svg()`.
 
 ## Interactive maps with `gm.explore()`
 
@@ -61,13 +144,16 @@ scalar [`Cell`][gometry.Cell], or [`CellArray`][gometry.CellArray] and hands it
 to lonboard through the Arrow PyCapsule interface. Inputs need a CRS and finite
 bounds; cells and cell arrays convert to their WGS 84 polygons automatically.
 
-```python exec="on" source="block" result="text"
+```python title="partial: requires gometry[viz]"
 import gometry as gm
 
 station = gm.Point(2.2945, 48.8584, crs=4326)
 cells = gm.h3_cover(station.buffer(500), resolution=10)
-print("cell preview HTML bytes:", len(cells._repr_html_()))
-print("explore available:", callable(gm.explore))
+
+gm.explore(
+    cells,
+    polygon_kwargs={"get_fill_color": [15, 118, 110, 120]},
+)
 ```
 
 By default, `explore()` renders points, lines, and polygons distinctly with
