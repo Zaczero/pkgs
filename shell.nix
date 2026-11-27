@@ -75,6 +75,9 @@ let
       if [ -f tools/check.py ]; then
         uv run --no-sync python tools/check.py --prepare
       fi
+      if [ -f ../tools/docs/check_nav.py ]; then
+        uv run --no-sync python ../tools/docs/check_nav.py
+      fi
       uv run --no-sync properdocs build --strict --clean "$@"
       if [ -f tools/docs/check.py ]; then
         uv run --no-sync python tools/docs/check.py

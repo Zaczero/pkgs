@@ -33,7 +33,15 @@ IGNORED_PATHS = re.compile(
     r'|^tools/benchmark\.py$'
     r'|^[^/]+/tools/(?:benchmark_report\.py|wasm\.ts|check\.py)$'
     r'|^[^/]+/tests/(?:test_public_docs\.py|tooling/)'
-    r'|^(?:ruff\.toml|rustfmt\.toml|shell\.nix|package\.json|bun\.lock|tsconfig\.json)$'
+    r'|^(?:ruff\.toml|rustfmt\.toml|shell\.nix|package\.json|bun\.lock|tsconfig\.json|pyrightconfig\.json)$'
+)
+TOOLING_PATHS = re.compile(
+    r'^(?:\.github/|tools/|package\.json$|bun\.lock$|tsconfig\.json$|pyrightconfig\.json$|ruff\.toml$|shell\.nix$)'
+    r'|^(?:[^/]+/)?(?:docs|overrides)/'
+    r'|^(?:[^/]+/)?tools/docs/'
+    r'|^[^/]+/properdocs\.yml$'
+    r'|^[^/]+/tests/(?:test_public_docs\.py|tooling/)'
+    r'|\.ts$'
 )
 
 
@@ -243,9 +251,11 @@ def main() -> None:
             or path.startswith(('.cargo/', '.github/workflows/'))
             for path in paths
         )
+        tooling = any(TOOLING_PATHS.search(path) for path in paths)
         with Path(output).open('a') as stream:
             stream.write(f'lint-python={json.dumps(python)}\n')
             stream.write(f'lint-rust={json.dumps(rust)}\n')
+            stream.write(f'check-tooling={json.dumps(tooling)}\n')
 
 
 if __name__ == '__main__':

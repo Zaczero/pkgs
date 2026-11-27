@@ -17,6 +17,7 @@ const loadedHints = new Set<string>();
 type ReadyRuntime = {
     pyodide: PyodideInterface;
     runExample: PyProxy;
+    runPrelude: PyProxy;
 };
 
 let runtimePromise: Promise<ReadyRuntime> | undefined;
@@ -75,8 +76,25 @@ async def _run_example(source, namespace):
 
 _run_example
 `) as PyProxy;
+            const runPrelude = pyodide.runPython(`
+import ast
+import inspect
+
+async def _run_prelude(source, namespace):
+    executable = compile(
+        source,
+        "<prelude>",
+        "exec",
+        flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT,
+    )
+    pending = eval(executable, namespace)
+    if inspect.isawaitable(pending):
+        await pending
+
+_run_prelude
+`) as PyProxy;
             respond({ type: "ready" });
-            return { pyodide, runExample };
+            return { pyodide, runExample, runPrelude };
         })().catch((error) => {
             runtimePromise = undefined;
             throw error;
@@ -95,31 +113,39 @@ self.onmessage = async ({ data }: MessageEvent<PythonRequest>) => {
         return;
     }
 
-    const { code } = data;
+    const { code, prelude } = data;
+    const fullSource = prelude ? `${prelude}\n${code}` : code;
     let globals: PyProxy | undefined;
     let result: unknown;
     try {
-        const { pyodide, runExample } = await ensureRuntime(true);
+        const { pyodide, runExample, runPrelude } = await ensureRuntime(true);
         pyodide.setStdout({ batched: () => {} });
         pyodide.setStderr({ batched: () => {} });
         const pendingHints = IMPORT_HINTS.filter(
-            ([name, pattern]) => !loadedHints.has(name) && pattern.test(code),
+            ([name, pattern]) => !loadedHints.has(name) && pattern.test(fullSource),
         ).map(([name]) => name);
         if (pendingHints.length) {
             respond({ type: "status", text: "Loading optional packages…" });
             await pyodide.loadPackage(pendingHints, { messageCallback: () => {} });
             for (const name of pendingHints) loadedHints.add(name);
         }
-        await pyodide.loadPackagesFromImports(code, { messageCallback: () => {} });
+        await pyodide.loadPackagesFromImports(fullSource, {
+            messageCallback: () => {},
+        });
         const namespace = pyodide.toPy({ __name__: "__main__" });
         globals = namespace;
+        respond({ type: "status", text: "Running…" });
+        if (prelude) {
+            await (
+                runPrelude as unknown as (s: string, g: PyProxy) => Promise<void>
+            )(prelude, namespace);
+        }
         pyodide.setStdout({
             batched: (text) => respond({ type: "output", text }),
         });
         pyodide.setStderr({
             batched: (text) => respond({ type: "output", text }),
         });
-        respond({ type: "status", text: "Running…" });
         result = await (runExample as unknown as (s: string, g: PyProxy) => Promise<unknown>)(
             code,
             namespace,

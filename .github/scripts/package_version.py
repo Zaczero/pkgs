@@ -55,7 +55,8 @@ def list_packages(kind: Literal['release', 'test'] = 'release') -> list[str]:
     """List monorepo packages by capability set.
 
     kind='release' (default): dynamic-version packages eligible for release tags.
-    kind='test': release packages in CI scheduling order.
+    kind='test': all testable Python packages (including static-version tooling)
+    in CI scheduling order.
     """
     if kind == 'release':
         packages = []
@@ -66,12 +67,14 @@ def list_packages(kind: Literal['release', 'test'] = 'release') -> list[str]:
         return packages
 
     if kind == 'test':
+        packages = []
+        for pyproject in sorted(Path('.').glob('*/pyproject.toml')):
+            project = load_toml(pyproject).get('project', {})
+            if 'version' in project.get('dynamic', []) or 'version' in project:
+                packages.append(pyproject.parent.name)
         # GitHub schedules matrix entries in declaration order when capacity is
         # constrained. Start the critical-path native builds before short jobs.
-        return sorted(
-            list_packages('release'),
-            key=ci_package_sort_key,
-        )
+        return sorted(packages, key=ci_package_sort_key)
 
     assert_never(kind)
 

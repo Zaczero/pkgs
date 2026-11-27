@@ -1,3 +1,4 @@
+# pyright: reportMissingImports=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportArgumentType=false
 """Everyday utility workloads, measured by pyperf.
 
 Run from a package's dev environment:
@@ -519,7 +520,10 @@ def main() -> None:
         package = distribution(args.package)
         digest = hashlib.sha256()
         module = importlib.import_module(args.package.replace('-', '_'))
-        package_path = Path(module.__file__).parent
+        module_file = module.__file__
+        if module_file is None:
+            raise RuntimeError(f'imported module has no __file__: {args.package}')
+        package_path = Path(module_file).parent
         for file in sorted(package_path.rglob('*')):
             if file.suffix in {'.py', '.so', '.pyd'}:
                 digest.update(file.relative_to(package_path).as_posix().encode())

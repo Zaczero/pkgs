@@ -80,7 +80,7 @@ cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
 # These crates' `///` comments are the SOURCE for Python numpydoc docstrings
-# (gen_stub_docs.py): Parameters/Returns tables need bare `name : type`, but
+# (pyo3stubs): Parameters/Returns tables need bare `name : type`, but
 # doc_markdown wants every kwarg/type backticked and `clippy --fix` would break
 # the docs. properdocs --strict is the real doc gate, so this lint is off here.
 doc_markdown = "allow"

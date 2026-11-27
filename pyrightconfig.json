@@ -1,0 +1,21 @@
+{
+  "include": [
+    "tools",
+    ".github/scripts"
+  ],
+  "extraPaths": [
+    ".github/scripts",
+    "tools",
+    "tools/docs"
+  ],
+  "pythonVersion": "3.11",
+  "pythonPlatform": "All",
+  "executionEnvironments": [
+    {
+      "root": "tools/docs",
+      "extraPaths": ["tools/docs"],
+      "reportMissingImports": "none",
+      "reportMissingModuleSource": "none"
+    }
+  ]
+}

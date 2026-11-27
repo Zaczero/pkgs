@@ -202,7 +202,9 @@ def release(
     *,
     build_id: str | None = None,
 ) -> None:
-    selected_build = build_id or os.environ.get('PGO_BUILD') or configured_builds(config)[0]
+    selected_build = (
+        build_id or os.environ.get('PGO_BUILD') or configured_builds(config)[0]
+    )
     if selected_build not in configured_builds(config):
         raise ValueError(
             f'{package.name}: PGO build {selected_build!r} is not configured'
@@ -357,6 +359,8 @@ def release(
     if destination.exists():
         raise RuntimeError(f'ordinary and PGO wheels collide: {destination}')
     shutil.copyfile(wheels['use'], destination)
+    if profile is None:
+        raise RuntimeError('profile generation phase did not produce a profile')
     (work / 'release.json').write_text(
         json.dumps(
             {

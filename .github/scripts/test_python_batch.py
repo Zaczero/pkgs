@@ -10,6 +10,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+PYRIGHT_VERSION = '1.1.414'
+
 
 def runtime_environment(runtime: dict[str, Any]) -> dict[str, str]:
     environment = (
@@ -52,7 +54,14 @@ def main() -> int:
                 env=environment,
                 text=True,
             ).strip()
-            command = ['uv', 'tool', 'run', 'pyright', '--pythonpath', python]
+            command = [
+                'uv',
+                'tool',
+                'run',
+                f'pyright=={PYRIGHT_VERSION}',
+                '--pythonpath',
+                python,
+            ]
         return subprocess.run(
             command,
             cwd=package if args.check == 'types' else None,

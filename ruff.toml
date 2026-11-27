@@ -1,8 +1,8 @@
 target-version = "py311"
 preview = true
 
-# Vendored and generated sources keep their producer's style and lint policy.
-extend-exclude = ["vendor", "h2corn/examples/grpc/gen"]
+# Vendored, generated, built-site, and virtualenv trees keep their producer's style and lint policy.
+extend-exclude = ["vendor", "h2corn/examples/grpc/gen", "**/site", ".venv*", "**/.venv*"]
 force-exclude = true
 
 [lint]
@@ -68,6 +68,16 @@ select = [
   "first-word-uncapitalized",
   "overload-with-docstring",
   "empty-docstring",
+  "non-capitalized-section-name",
+  "missing-new-line-after-section-name",
+  "missing-dashed-underline-after-section",
+  "missing-section-underline-after-name",
+  "mismatched-section-underline-length",
+  "no-blank-line-after-section",
+  "no-blank-line-before-section",
+  "blank-lines-between-header-and-content",
+  "empty-docstring-section",
+  "missing-section-name-colon",
   "DTZ",  # flake8-datetimez
   "E4",  # pycodestyle
   "E7",

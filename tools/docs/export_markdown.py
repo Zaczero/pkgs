@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from properdocs.structure.pages import Page
 
 _PAGE_SOURCES: dict[str, Path] = {}
+_GENERATED_URLS: set[str] = set()
+_PACKAGE_ROOT: Path | None = None
 _NAV: Any = None
 
 
@@ -55,7 +57,9 @@ def _format_entry(page: Page, site_url: str) -> str:
     title = unescape(str(page.title))
     description = unescape(str(page.meta.get('description', ''))).strip()
     url = urljoin(site_url, destination)
-    return f'- [{title}]({url}): {description}' if description else f'- [{title}]({url})'
+    return (
+        f'- [{title}]({url}): {description}' if description else f'- [{title}]({url})'
+    )
 
 
 def _collect_section_pages(items: list[Any], out: list[Page]) -> None:
@@ -72,8 +76,11 @@ def on_env(
     config: ProperDocsConfig,
     files: Files,
 ) -> Environment:
+    global _PACKAGE_ROOT
     _PAGE_SOURCES.clear()
+    _GENERATED_URLS.clear()
     docs_dir = Path(config.docs_dir).resolve()
+    _PACKAGE_ROOT = docs_dir.parent
     for file in files.documentation_pages():
         page = file.page
         if page is None or not page.content:
@@ -81,6 +88,8 @@ def on_env(
         source = docs_dir / file.src_path
         if source.is_file():
             _PAGE_SOURCES[page.canonical_url] = source
+        else:
+            _GENERATED_URLS.add(page.canonical_url)
 
     index = [
         f'# {config.site_name}',
@@ -127,17 +136,96 @@ def on_env(
     return env
 
 
-def _git_lastmod(path: Path) -> str | None:
-    result = subprocess.run(
-        ['git', 'log', '-1', '--format=%cI', '--', str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
+def _git_repo_root(start: Path) -> Path | None:
+    for candidate in (start, *start.parents):
+        if (candidate / '.git').exists():
+            return candidate
+    return None
+
+
+def _batch_git_lastmods(
+    package_root: Path,
+    page_sources: dict[str, Path],
+    *,
+    need_generated: bool,
+) -> tuple[dict[Path, str], str | None]:
+    """Fetch per-file and generated-source commit timestamps in one ``git log`` call."""
+    repo_root = _git_repo_root(package_root)
+    if repo_root is None:
+        return {}, None
+
+    needed: dict[str, Path] = {}
+    for source in page_sources.values():
+        try:
+            rel = source.resolve().relative_to(repo_root).as_posix()
+        except ValueError:
+            continue
+        needed[rel] = source
+
+    try:
+        pkg_rel = package_root.resolve().relative_to(repo_root).as_posix()
+    except ValueError:
+        return {}, None
+
+    generated_prefixes = tuple(
+        f'{pkg_rel}/{sub}/'
+        for sub in ('python', 'src', 'scripts', 'tools/docs')
+        if (package_root / sub).exists()
     )
-    if result.returncode != 0:
-        return None
-    stamp = result.stdout.strip()
-    return stamp or None
+    want_generated = need_generated and bool(generated_prefixes)
+    if not needed and not want_generated:
+        return {}, None
+
+    stamps: dict[Path, str] = {}
+    generated_stamp: str | None = None
+    process = subprocess.Popen(
+        [
+            'git',
+            '-C',
+            str(repo_root),
+            '-c',
+            'core.quotepath=false',
+            'log',
+            '--no-renames',
+            '--format=%x1e%cI',
+            '--name-only',
+            '--',
+            pkg_rel,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    assert process.stdout is not None
+    current_stamp: str | None = None
+    try:
+        for raw_line in process.stdout:
+            line = raw_line.rstrip('\r\n')
+            if not line:
+                continue
+            if line.startswith('\x1e'):
+                current_stamp = line[1:].strip() or None
+                continue
+            if current_stamp is None:
+                continue
+            if (source := needed.get(line)) is not None and source not in stamps:
+                stamps[source] = current_stamp
+            if (
+                want_generated
+                and generated_stamp is None
+                and line.startswith(generated_prefixes)
+            ):
+                generated_stamp = current_stamp
+            if len(stamps) == len(needed) and (
+                not want_generated or generated_stamp is not None
+            ):
+                break
+    finally:
+        process.stdout.close()
+        process.terminate()
+        process.wait()
+
+    return stamps, generated_stamp
 
 
 def on_post_build(*, config: ProperDocsConfig) -> None:
@@ -148,17 +236,36 @@ def on_post_build(*, config: ProperDocsConfig) -> None:
     ET.register_namespace('', ns)
     tree = ET.parse(sitemap)  # ruff: ignore[suspicious-xml-element-tree-usage] — locally generated sitemap.xml
     root = tree.getroot()
+
+    package_root = _PACKAGE_ROOT or Path(config.docs_dir).resolve().parent
+    stamps, generated_stamp = _batch_git_lastmods(
+        package_root,
+        _PAGE_SOURCES,
+        need_generated=bool(_GENERATED_URLS),
+    )
+
     for url_el in root.findall(f'{{{ns}}}url'):
         loc_el = url_el.find(f'{{{ns}}}loc')
         lastmod_el = url_el.find(f'{{{ns}}}lastmod')
-        if loc_el is None or lastmod_el is None:
+        if loc_el is None:
             continue
-        source = _PAGE_SOURCES.get((loc_el.text or '').strip())
-        stamp = _git_lastmod(source) if source is not None else None
-        if stamp is not None:
-            lastmod_el.text = stamp
+        loc = (loc_el.text or '').strip()
+        source = _PAGE_SOURCES.get(loc)
+        if source is not None:
+            stamp = stamps.get(source)
+        elif loc in _GENERATED_URLS:
+            stamp = generated_stamp
         else:
+            stamp = None
+
+        if stamp is not None:
+            if lastmod_el is None:
+                lastmod_el = ET.SubElement(url_el, f'{{{ns}}}lastmod')
+            lastmod_el.text = stamp
+        elif lastmod_el is not None:
             url_el.remove(lastmod_el)
+
+    ET.indent(tree, space='    ')
     xml_bytes = ET.tostring(root, encoding='utf-8', xml_declaration=True) + b'\n'
     sitemap.write_bytes(xml_bytes)
     sitemap_gz = sitemap.with_suffix('.xml.gz')

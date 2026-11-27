@@ -40,6 +40,7 @@ jobs:
       rust-toolchain: ${{ steps.matrix.outputs.rust-toolchain }}
       lint-python: ${{ steps.detect.outputs.lint-python }}
       lint-rust: ${{ steps.detect.outputs.lint-rust }}
+      check-tooling: ${{ steps.detect.outputs.check-tooling }}
 
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -117,8 +118,11 @@ jobs:
             selection="$(jq -R -s -c '
               split("\n") | map(select(length > 0) | {package: .})
             ' <<< "$changed")"
-            echo "lint-python=true" >> "$GITHUB_OUTPUT"
-            echo "lint-rust=$lint_rust" >> "$GITHUB_OUTPUT"
+            {
+              echo "lint-python=true"
+              echo "lint-rust=$lint_rust"
+              echo "check-tooling=true"
+            } >> "$GITHUB_OUTPUT"
           fi
           echo "selection=$selection" >> "$GITHUB_OUTPUT"
 
@@ -161,6 +165,50 @@ jobs:
       - uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
 
       - run: ruff format --check .
+
+  check-tooling:
+    name: Tooling / workflows / docs
+    needs: detect
+    if: needs.detect.outputs.check-tooling == 'true'
+
+    runs-on: ubuntu-26.04
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        with:
+          tool: actionlint,zizmor
+
+      - name: Lint GitHub Actions workflows
+        run: |
+          actionlint
+          zizmor .github/workflows .github/actions
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          no-cache: true
+
+      - name: Type-check shared browser TypeScript
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          enable-cache: false
+
+      - name: Type-check shared Python tooling
+        run: uv tool run pyright==1.1.414
+
+      - name: Validate docs frontmatter and navigation
+        run: |
+          uv run --no-project --with pyyaml python3 tools/docs/check_frontmatter.py gometry/docs
+          uv run --no-project --with pyyaml python3 tools/docs/check_frontmatter.py h2corn/docs
+          uv run --no-project --with pyyaml python3 tools/docs/check_nav.py --config gometry/properdocs.yml --docs-dir gometry/docs
+          uv run --no-project --with pyyaml python3 tools/docs/check_nav.py --config h2corn/properdocs.yml --docs-dir h2corn/docs
 
   codeql:
     name: CodeQL (${{ matrix.language }})
@@ -370,12 +418,13 @@ jobs:
 
   release:
     name: Publish
-    needs: [detect, test, lint-python, codeql, check-workspace, check-rust, test-kani]
+    needs: [detect, test, lint-python, check-tooling, codeql, check-workspace, check-rust, test-kani]
     if: >-
       !cancelled()
       && startsWith(github.ref, 'refs/tags/')
       && needs.test.result == 'success'
       && needs.lint-python.result == 'success'
+      && needs.check-tooling.result == 'success'
       && needs.codeql.result == 'success'
       && (
         (needs.detect.outputs.lint-rust == 'true'

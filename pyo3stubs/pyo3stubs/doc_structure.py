@@ -19,9 +19,12 @@ own exception classes and operation families, and does not travel.
 from __future__ import annotations
 
 import ast
+import builtins
+import importlib
 import inspect
 import re
 from dataclasses import dataclass
+from functools import cache
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -38,7 +41,7 @@ from pyo3stubs.context import CheckContext
 from pyo3stubs.report import Findings, unused_allowlist_errors
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Collection, Iterator, Mapping, Sequence
 
     from pyo3stubs.config import StubConfig
     from pyo3stubs.rust_scan import ConstructorDocSource
@@ -50,6 +53,9 @@ _DEFAULT_MARKER = re.compile(
     re.IGNORECASE,
 )
 _ENTRY_NAMES = re.compile(r'[*\w]+(?:\s*,\s*[*\w]+)*')
+_RAISES_NAMES = re.compile(
+    r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\s*,\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)*'
+)
 _SECTION_ALIASES = {'Args': 'Parameters', 'Arguments': 'Parameters'}
 _PARAMETER_SECTIONS = frozenset({
     'Parameters',
@@ -343,10 +349,11 @@ def _default_clause(
     return None
 
 
-def _entry_names(text: str) -> tuple[str, ...]:
+def _entry_names(text: str, *, allow_dotted: bool = False) -> tuple[str, ...]:
     names = tuple(part.strip().strip('`').strip() for part in text.split(','))
     normalized = ', '.join(names)
-    if _ENTRY_NAMES.fullmatch(normalized) is None:
+    pattern = _RAISES_NAMES if allow_dotted else _ENTRY_NAMES
+    if pattern.fullmatch(normalized) is None:
         return ()
     return tuple(name.lstrip('*') for name in names if name)
 
@@ -421,7 +428,11 @@ def _split_google_return_header(line: str) -> tuple[str, str]:
     return line[:separator].strip(), line[separator + 1 :].strip()
 
 
-def _google_entry_header(line: str) -> tuple[str, str, str] | None:
+def _google_entry_header(
+    line: str,
+    *,
+    allow_dotted: bool = False,
+) -> tuple[str, str, str] | None:
     """Parse a Google name, balanced optional type wrapper, and description."""
     separator = _top_level_separator(line, ':')
     if separator is None:
@@ -440,7 +451,7 @@ def _google_entry_header(line: str) -> tuple[str, str, str] | None:
         if close != len(left) - 1:
             return None
         type_text = left[wrapper + 1 : close].strip()
-    if not _entry_names(names):
+    if not _entry_names(names, allow_dotted=allow_dotted):
         return None
     return names, type_text, description
 
@@ -468,8 +479,9 @@ def _is_entry_header(
     if style == 'google' and section.name in _TYPED_VALUE_SECTIONS:
         type_text, _description = _split_google_return_header(line.strip())
         return bool(type_text)
+    allow_dotted = section.name == 'Raises'
     if style == 'google':
-        return _google_entry_header(line.strip()) is not None
+        return _google_entry_header(line.strip(), allow_dotted=allow_dotted) is not None
     if section.name in _NAMED_TYPE_SECTIONS:
         names, separator, type_text = line.partition(':')
         if separator:
@@ -489,10 +501,11 @@ def _parse_entry(
     names: tuple[str, ...] = ()
     type_text = ''
     default_text = None
+    allow_dotted = section.name == 'Raises'
     if style == 'google' and section.name in _TYPED_VALUE_SECTIONS:
         type_text, inline_description = _split_google_return_header(line.strip())
     elif style == 'google':
-        parsed = _google_entry_header(line.strip())
+        parsed = _google_entry_header(line.strip(), allow_dotted=allow_dotted)
         if parsed is None:
             return DocEntry((), '', '', None, line_number)
         left, google_type, inline_description = parsed
@@ -500,7 +513,9 @@ def _parse_entry(
             names = _entry_names(left)
             type_text = google_type
         else:
-            names = _entry_names(left) if not google_type else ()
+            names = (
+                _entry_names(left, allow_dotted=allow_dotted) if not google_type else ()
+            )
     elif section.name in _NAMED_TYPE_SECTIONS:
         left, _, type_text = line.partition(':')
         names = _entry_names(left)
@@ -514,7 +529,11 @@ def _parse_entry(
             type_text = line.strip()
     else:
         left, separator, right = line.partition(':')
-        names = _entry_names(left) if separator else _entry_names(line)
+        names = (
+            _entry_names(left, allow_dotted=allow_dotted)
+            if separator
+            else _entry_names(line, allow_dotted=allow_dotted)
+        )
         inline_description = right.strip() if separator else ''
 
     if section.name in _NAMED_TYPE_SECTIONS:
@@ -1548,7 +1567,111 @@ def iter_doc_subjects(
                 yield subject
 
 
-def check_doc_subject(subject: DocSubject) -> list[str]:
+@cache
+def _builtin_exception_names() -> frozenset[str]:
+    """Names of all built-in exception classes in Python."""
+    return frozenset(
+        name
+        for name, obj in vars(builtins).items()
+        if isinstance(obj, type) and issubclass(obj, BaseException)
+    )
+
+
+def _is_dotted_exception(name: str) -> bool:
+    """Return True if a dotted ``module.Exception`` resolves to a BaseException subclass."""
+    module_name, separator, attr_name = name.rpartition('.')
+    if not separator or not module_name or not attr_name:
+        return False
+    try:
+        module = importlib.import_module(module_name)
+    except Exception:
+        return False
+    candidate = getattr(module, attr_name, None)
+    return isinstance(candidate, type) and issubclass(candidate, BaseException)
+
+
+def _known_exception_names(ctx: CheckContext) -> frozenset[str]:
+    """Built-in and package-exported exception names valid in ``Raises`` sections."""
+    known = set(_builtin_exception_names())
+    modules: list[ModuleType] = [ctx.runtime_module]
+    package_name = ctx.cfg.module.rpartition('.')[0]
+    if package_name:
+        try:
+            modules.append(importlib.import_module(package_name))
+        except Exception:
+            pass
+    if ctx.cfg.surface is not None:
+        modules.extend(
+            owner
+            for _, owner in ctx.cfg.surface.targets
+            if isinstance(owner, ModuleType)
+        )
+    for module in modules:
+        mod_short = module.__name__.split('.', 1)[0]
+        for name, obj in vars(module).items():
+            if isinstance(obj, type) and issubclass(obj, BaseException):
+                known.add(name)
+                known.add(f'{mod_short}.{name}')
+    for name, node in ctx.stub_classes.items():
+        if any(
+            _type_terminal_name(base) in known
+            or (_type_terminal_name(base) or '').endswith((
+                'Error',
+                'Exception',
+                'Warning',
+            ))
+            for base in node.bases
+        ):
+            known.add(name)
+            if package_name:
+                known.add(f'{package_name.split(".", 1)[0]}.{name}')
+    return frozenset(known)
+
+
+def raises_contract_errors(
+    doc: str | ParsedDoc,
+    qualname: str,
+    *,
+    known_exceptions: Collection[str] | None = None,
+) -> list[str]:
+    """Validate that ``Raises`` entries resolve to real exception classes and have prose."""
+    parsed = parse_doc(doc) if isinstance(doc, str) else doc
+    entries = raises_entries(parsed)
+    if not entries:
+        return []
+    known = (
+        _builtin_exception_names()
+        if known_exceptions is None
+        else frozenset(known_exceptions)
+    )
+    errors: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not entry.names:
+            errors.append(f'{qualname}: Raises entry has no valid exception name')
+            continue
+        for exc_name in entry.names:
+            if exc_name in seen:
+                errors.append(f'{qualname}: duplicate Raises entry {exc_name!r}')
+                continue
+            seen.add(exc_name)
+            if exc_name not in known and not (
+                '.' in exc_name and _is_dotted_exception(exc_name)
+            ):
+                errors.append(
+                    f'{qualname}: Raises names unknown or non-exception type {exc_name!r}'
+                )
+        if not entry.description.strip():
+            label = ', '.join(entry.names)
+            errors.append(f'{qualname}: Raises entry {label!r} has no description')
+    return errors
+
+
+def check_doc_subject(
+    subject: DocSubject,
+    *,
+    known_exceptions: Collection[str] | None = None,
+) -> list[str]:
     """Check one carrier's selected signature against the shared parsed prose."""
     parsed = parse_doc(subject.prose)
     errors: list[str] = []
@@ -1566,12 +1689,20 @@ def check_doc_subject(subject: DocSubject) -> list[str]:
         errors.append(
             f'{subject.qualname}: no Returns section — document what it gives back'
         )
+    errors.extend(
+        raises_contract_errors(
+            parsed,
+            subject.qualname,
+            known_exceptions=known_exceptions,
+        )
+    )
     return errors
 
 
 def collect_errors(cfg: StubConfig) -> Findings:
     """Public subjects whose prose does not describe their binding contract."""
     ctx = CheckContext(cfg)
+    known_exceptions = _known_exception_names(ctx)
     errors: list[str] = []
     examined = 0
     exempt: set[str] = set()
@@ -1606,7 +1737,7 @@ def collect_errors(cfg: StubConfig) -> Findings:
         examined += 1
         errors.extend(
             f'{subject.source.path}:{subject.source.line}: {error}'
-            for error in check_doc_subject(subject)
+            for error in check_doc_subject(subject, known_exceptions=known_exceptions)
         )
     errors += unused_allowlist_errors(
         'doc structure', cfg.doc_structure_allowlist, exempt

@@ -185,8 +185,14 @@ def build_wheel(
 
 def installed_wheel(wheel: Path, module_name: str) -> dict:
     module = importlib.import_module(module_name)
+    module_file = module.__file__
+    if module_file is None:
+        raise RuntimeError(f'imported module has no __file__: {module_name}')
     package_name = module_name.split('.', maxsplit=1)[0]
-    package = Path(importlib.import_module(package_name).__file__).parent
+    package_file = importlib.import_module(package_name).__file__
+    if package_file is None:
+        raise RuntimeError(f'imported package has no __file__: {package_name}')
+    package = Path(package_file).parent
     with zipfile.ZipFile(wheel) as archive:
         members = {
             name: hashlib.sha256(archive.read(name)).hexdigest()
@@ -202,7 +208,7 @@ def installed_wheel(wheel: Path, module_name: str) -> dict:
             raise RuntimeError(f'installed wheel member differs: {path}')
     return {
         'wheel': file_identity(wheel),
-        'native': file_identity(Path(module.__file__)),
+        'native': file_identity(Path(module_file)),
         'members': members,
         'python': sys.version,
     }

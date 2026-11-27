@@ -76,6 +76,13 @@ declare const PYTHON_WORKER_URL: string;
             tag: tags.standard(tags.variableName),
             color: "var(--md-code-hl-name-color)",
         },
+        { tag: tags.className, color: "var(--md-code-hl-function-color)" },
+        {
+            tag: tags.definition(tags.variableName),
+            color: "var(--md-code-hl-variable-color)",
+        },
+        { tag: tags.propertyName, color: "var(--md-code-hl-name-color)" },
+        { tag: tags.punctuation, color: "var(--md-code-hl-punctuation-color)" },
     ]);
 
     function mountExample(example: Element, headings: Element[]) {
@@ -94,6 +101,7 @@ declare const PYTHON_WORKER_URL: string;
         const originalCode = (
             example.getAttribute("data-python-code") ?? source.textContent
         ).trimEnd();
+        const prelude = example.getAttribute("data-python-prelude") || undefined;
         const controls = document.createElement("div");
         controls.className = "python-example-controls";
         const run = document.createElement("button");
@@ -317,6 +325,7 @@ declare const PYTHON_WORKER_URL: string;
                 ensureWorker().postMessage({
                     type: "run",
                     code,
+                    ...(prelude ? { prelude } : {}),
                 } satisfies PythonRequest);
             } catch (error) {
                 stopExecution(

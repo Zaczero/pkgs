@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -23,7 +24,7 @@ def _error_context(path: Path, lines: Sequence[str], mark: object) -> str:
 
 
 def collect_errors(docs: Path) -> list[str]:
-    """Return malformed YAML frontmatter errors below *docs*."""
+    """Return malformed or incomplete YAML frontmatter errors below *docs*."""
     if not docs.is_dir():
         return [f'{docs}: documentation directory does not exist']
 
@@ -35,7 +36,12 @@ def collect_errors(docs: Path) -> list[str]:
             errors.append(f'{path}: cannot decode Markdown as UTF-8: {error}')
             continue
 
+        is_not_found = path.name == '404.md'
         if not lines or lines[0].strip() != '---':
+            if not is_not_found:
+                errors.append(
+                    f'{path}:1: missing YAML frontmatter with non-empty description'
+                )
             continue
 
         try:
@@ -62,29 +68,43 @@ def collect_errors(docs: Path) -> list[str]:
         if not isinstance(metadata, Mapping):
             kind = 'empty' if metadata is None else type(metadata).__name__
             errors.append(f'{path}:1: YAML frontmatter must be a mapping, got {kind}')
+            continue
+
+        if not is_not_found:
+            description = metadata.get('description')
+            if not isinstance(description, str) or not description.strip():
+                errors.append(
+                    f'{path}:1: YAML frontmatter must declare a non-empty description'
+                )
 
     return errors
 
 
+def _run_package_pre_build_hook(package_root: Path, config: ProperDocsConfig) -> None:
+    """Invoke an optional package-local pre-build hook when present."""
+    hook_path = package_root / 'tools' / 'docs' / 'pre_build.py'
+    if not hook_path.is_file():
+        return
+    spec = importlib.util.spec_from_file_location('_docs_pre_build_hook', hook_path)
+    if spec is None or spec.loader is None:
+        return
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    hook = getattr(module, 'on_pre_build', None)
+    if callable(hook):
+        hook(config=config)
+
+
 def on_pre_build(*, config: ProperDocsConfig) -> None:
-    """Reject frontmatter and stale Gometry imports before ProperDocs reads pages."""
+    """Validate frontmatter and run any package-local pre-build hook."""
     from properdocs.exceptions import PluginError
 
     docs = Path(config.docs_dir).resolve()
-    package_root = docs.parent
-    if (package_root / 'tools' / 'wheel_smoke.py').is_file():
-        tools = package_root / 'tools'
-        if str(tools) not in sys.path:
-            sys.path.insert(0, str(tools))
-        from _gatelib import prepend_tools_import_paths, require_runtime
-
-        prepend_tools_import_paths()
-        require_runtime(package_root)
+    _run_package_pre_build_hook(docs.parent, config)
     errors = collect_errors(docs)
     if errors:
         raise PluginError(
-            'Malformed YAML frontmatter:\n'
-            + '\n'.join(f'  {error}' for error in errors)
+            'Invalid YAML frontmatter:\n' + '\n'.join(f'  {error}' for error in errors)
         )
 
 
@@ -97,7 +117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     docs = Path(args[0]) if args else Path.cwd() / 'docs'
     errors = collect_errors(docs)
     if errors:
-        print(f'docs: {len(errors)} malformed frontmatter block(s)', file=sys.stderr)
+        print(f'docs: {len(errors)} frontmatter issue(s)', file=sys.stderr)
         for error in errors:
             print(f'  {error}', file=sys.stderr)
         return 1

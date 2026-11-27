@@ -277,7 +277,7 @@ subject to the following restrictions:
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 """
-FILE_TAGS = {'0BSD': '0BSD', 'MIT': 'MIT', 'Apache-2.0': 'APACHE'}
+FILE_TAGS = {'0BSD': '0BSD', 'MIT': 'MIT', 'Apache-2.0': 'APACHE', 'Zlib': 'ZLIB'}
 
 
 def _pyproject(package: str) -> dict:
@@ -670,8 +670,11 @@ def _native_notice_texts(package: str) -> list[tuple[dict, str]]:
 
 
 def _native_section(package: str) -> str:
+    entries = _native_notice_texts(package)
+    if not entries:
+        return ''
     rendered = ['\n## Additional Components\n']
-    for component, text in _native_notice_texts(package):
+    for component, text in entries:
         name, version, license = (
             component['name'],
             component['version'],

@@ -22,6 +22,7 @@ from pyo3stubs.doc_structure import (
     duplicate_section_errors,
     parameter_entries,
     parse_doc,
+    raises_contract_errors,
     raises_entries,
     resolve_parameter_rows,
     return_entries,
@@ -1223,3 +1224,54 @@ def test_stub_only_inherited_override_flags_stub_default_mismatch() -> None:
     assert check_doc_subject(subject) == [
         'Child.inherited.flag: documented default True != runtime False'
     ]
+
+
+def test_raises_contract_accepts_builtins_package_exceptions_and_dotted_stdlib() -> (
+    None
+):
+    numpy_doc = """\
+    Parse input.
+
+    Raises
+    ------
+    ValueError
+        If the input is empty.
+    ParseError
+        If the grammar rejects the input.
+    json.JSONDecodeError
+        If embedded JSON is malformed.
+    """
+    google_doc = """\
+    Parse input.
+
+    Raises:
+        ValueError: If the input is empty.
+        ParseError: If the grammar rejects the input.
+        json.JSONDecodeError: If embedded JSON is malformed.
+    """
+    known = frozenset({'ValueError', 'ParseError'})
+    assert raises_contract_errors(numpy_doc, 'parse', known_exceptions=known) == []
+    assert raises_contract_errors(google_doc, 'parse', known_exceptions=known) == []
+
+
+def test_raises_contract_rejects_unknown_non_exception_duplicate_and_empty() -> None:
+    bad_doc = """\
+    Parse input.
+
+    Raises
+    ------
+    ValuError
+        Typo of ValueError.
+    int
+        Not an exception class.
+    ValueError
+        First mention.
+    ValueError
+        Duplicate mention.
+    TypeError
+    """
+    errors = raises_contract_errors(bad_doc, 'parse')
+    assert any("unknown or non-exception type 'ValuError'" in e for e in errors)
+    assert any("unknown or non-exception type 'int'" in e for e in errors)
+    assert any("duplicate Raises entry 'ValueError'" in e for e in errors)
+    assert any("Raises entry 'TypeError' has no description" in e for e in errors)

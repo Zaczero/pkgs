@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import doctest
+import html as html_lib
 import json
 import re
 import shlex
 import subprocess
+import textwrap
 from pathlib import Path
 
 from bs4 import BeautifulSoup
@@ -25,6 +27,7 @@ def on_page_markdown(markdown, *, page, config, **_kwargs):
     if not config.extra.get('browser_python'):
         return markdown
     first = True
+    sessions: dict[str, list[str]] = {}
 
     def wrap(match):
         nonlocal first
@@ -33,22 +36,35 @@ def on_page_markdown(markdown, *, page, config, **_kwargs):
             for option in shlex.split(match['options'])
             if '=' in option
         )
+        session = options.get('session')
+        body = textwrap.dedent(match['body']).strip()
         if options.get('interactive') == 'off':
+            if (
+                options.get('exec') == 'on'
+                and options.get('html') != 'true'
+                and session
+                and body
+            ):
+                sessions.setdefault(session, []).append(body)
             return re.sub(
                 r"""[ \t]+interactive=(?:"off"|'off'|off)(?=[ \t\n])""",
                 '',
                 match[0],
                 count=1,
             )
-        if (
-            options.get('exec') != 'on'
-            or options.get('html') == 'true'
-            or 'session' in options
-        ):
+        if options.get('exec') != 'on' or options.get('html') == 'true':
             return match[0]
         attributes = 'data-python-example'
         if not page.url and first:
             attributes += ' data-python-intro'
+        if session:
+            prior = sessions.setdefault(session, [])
+            if prior:
+                prelude = '\n\n'.join(prior).replace('\r\n', '\n')
+                encoded = html_lib.escape(prelude, quote=True).replace('\n', '&#10;')
+                attributes += f' data-python-prelude="{encoded}"'
+            if body:
+                prior.append(body)
         first = False
         indent = match['indent']
         return (
