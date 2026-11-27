@@ -1,5 +1,5 @@
 ---
-description: A geospatial engine for Python, written in Rust. Geometry, geodesy, CRS, and H3/S2 grids with no GEOS, GDAL, or system PROJ to install.
+description: A geospatial engine for Python, written in Rust. Self-contained wheels with bundled PROJ for geometry, geodesy, CRS, and H3/S2 grids — no system C libraries to install.
 hide:
   - navigation
   - toc
@@ -14,16 +14,26 @@ hide:
 # Geospatial computing for Python
 
 Geometry, geodesy, coordinate systems, grids, and spatial indexing, built in
-Rust. No GEOS, GDAL, or system PROJ to install.
+Rust. Self-contained wheels with bundled [PROJ](https://proj.org/) — no system
+C libraries to install.
 
-[Get started :material-arrow-right:](quickstart.md){ .md-button .md-button--primary }
+[Install & get started :material-arrow-right:](installation.md){ .md-button .md-button--primary }
+[Quickstart](quickstart.md){ .md-button }
 [User guide](guide/index.md){ .md-button }
 
 </div>
 
-```bash
-uv add gometry
-```
+=== "uv"
+
+    ```bash
+    uv add gometry
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install gometry
+    ```
 
 <div class="homepage-example" markdown>
 
@@ -66,7 +76,7 @@ for name, coordinates in landmarks.items():
 
     ---
 
-    Batched Rust kernels, [GeoArrow](https://geoarrow.org/)-compatible interchange, and
+    Batched Rust kernels, [NumPy](https://numpy.org/)-native outputs, [GeoArrow](https://geoarrow.org/)-compatible interchange, and
     [vectorized array methods](guide/arrays.md). Scalar calls stay a single, ordinary method call.
 
     [:octicons-arrow-right-24: Benchmarks](benchmarks.md)
@@ -75,7 +85,7 @@ for name, coordinates in landmarks.items():
 
     ---
 
-    H3, S2, geohash, and tile covers with explicit `cell_rule`, spatial indexing,
+    [H3](https://h3geo.org/), [S2](https://s2geometry.io/), geohash, and tile covers with explicit `cell_rule`, spatial indexing,
     and [ellipsoidal geodesics](https://geographiclib.sourceforge.io/) — all on one geometry type.
 
     [:octicons-arrow-right-24: Discrete grids](guide/grids.md)
@@ -107,20 +117,20 @@ are free functions. Find familiar operations in the
 ## Start with what you need
 
 <nav class="docs-map" aria-label="Documentation starting points">
+  <a href="installation/">
+    <strong>Installation</strong>
+    <span>Install gometry and optional extras.</span>
+    <small>Self-contained wheels, requirements, and dataframe/Arrow extras</small>
+  </a>
   <a href="quickstart/">
     <strong>Quickstart tutorial</strong>
     <span>Build your first spatial query.</span>
-    <small>Installation, geometry, indexing, and exact refinement</small>
+    <small>Geometry, buffers, indexing, and H3 grid covers</small>
   </a>
   <a href="guide/">
     <strong>User guide</strong>
     <span>Solve a geometry task.</span>
     <small>Focused guides for everyday operations</small>
-  </a>
-  <a href="mental-model/">
-    <strong>Mental model</strong>
-    <span>Understand CRS, units, and refinement.</span>
-    <small>The concepts that govern results</small>
   </a>
   <a href="api/">
     <strong>API reference</strong>

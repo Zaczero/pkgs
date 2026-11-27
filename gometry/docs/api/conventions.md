@@ -44,8 +44,8 @@ into one graph.
 
 ### Ragged results {#4-return-groups-when-each-input-row-can-produce-a-different-number-of-results}
 
-[`Groups`][gometry.Groups] preserves the association between source rows and
-ragged results. A missing row is `None`; a present row with no results is an
+[`ListArray`][gometry.ListArray] preserves the association between source rows
+and ragged results. A missing row is `None`; a present row with no results is an
 empty group.
 
 ### Output options {#5-select-an-operations-representation-or-added-output-with-a-typed-keyword}
@@ -111,16 +111,19 @@ For CRS values, `==` compares stored definitions;
 
 ## NumPy-native bulk outputs
 
-Dense numeric results are read-only NumPy arrays, geometry results are
-[`GeometryArray`][gometry.GeometryArray], and ragged results are
-[`Groups`][gometry.Groups]. Text and diagnostics use lists where no dense
+Dense numeric results are read-only [NumPy](https://numpy.org/) arrays, geometry
+results are [`GeometryArray`][gometry.GeometryArray], and ragged results are
+[`ListArray`][gometry.ListArray]. Text and diagnostics use lists where no dense
 shape fits. See [Arrays & performance](../guide/arrays.md).
 
 ## Errors {#errors-as-api}
 
 Geometry errors derive from [`GeometryError`][gometry.GeometryError], itself
 a `ValueError`. More specific exceptions let you distinguish malformed input,
-CRS conflicts, transformation failures, and invalid geometry.
+CRS conflicts, transformation failures, invalid geometry, wrong geometry kinds
+([`GeometryTypeError`][gometry.GeometryTypeError]), unrepresentable binary64
+output ([`RepresentabilityError`][gometry.RepresentabilityError]), and budget
+refusals ([`ResourceLimitError`][gometry.ResourceLimitError]).
 Ordinary Python protocol errors retain their built-in types.
 See [Errors & exceptions](../guide/errors.md).
 

@@ -56,6 +56,7 @@ ERRORS = (
     'CRSMismatchError',
     'TransformError',
     'ParseError',
+    'RepresentabilityError',
     'ResourceLimitError',
 )
 
@@ -194,7 +195,7 @@ PAGES: tuple[Page, ...] = (
     Page(
         'io',
         'I/O & interop',
-        'Parse external representations, export coordinates, and build GeoJSON feature records.',
+        'Parse external representations and exchange Arrow or text/binary geometry data.',
         (
             section(
                 'from_arrow',
@@ -203,8 +204,6 @@ PAGES: tuple[Page, ...] = (
                 'from_polyline',
                 'from_wkb',
                 'from_wkt',
-                'to_feature',
-                'to_feature_collection',
             ),
         ),
         (('Text & binary formats', '../ecosystem/text-formats.md'),),
@@ -232,9 +231,9 @@ PAGES: tuple[Page, ...] = (
     ),
     Page(
         'coordinates',
-        'Coordinates, parts & groups',
-        'Coordinate views, multipart views, and grouped results.',
-        (section('Coordinates', 'GeometryParts', 'Groups'),),
+        'Coordinates, parts & list arrays',
+        'Coordinate views, multipart views, and ragged list-array results.',
+        (section('Coordinates', 'GeometryParts', 'ListArray'),),
         (('Arrays & performance', '../guide/arrays.md'),),
     ),
     Page(
@@ -313,7 +312,7 @@ PAGES: tuple[Page, ...] = (
         'Mapbox Vector Tiles',
         'Prepare, encode and decode vector tiles, reuse indexed sources, and generate addressed tiles.',
         (
-            section('TileFrame', 'MVTLayer', 'MVTSource', title='Types'),
+            section('TileBounds', 'MVTLayer', 'MVTSource', title='Types'),
             section(
                 'mvt_prepare',
                 'to_mvt',

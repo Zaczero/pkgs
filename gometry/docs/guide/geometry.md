@@ -48,7 +48,7 @@ print("crs:", paris.crs, "coordinate_axes:", paris.coordinate_axes)
 
 ## LineStrings
 
-Pass any sequence of `(x, y)` pairs or an `(N, 2)` NumPy array to
+Pass any sequence of `(x, y)` pairs or an `(N, 2)` [NumPy](https://numpy.org/) array to
 [`gm.LineString`][gometry.LineString]; coordinates are copied once into native
 storage without per-point Python objects.
 
@@ -108,7 +108,7 @@ print(figure(gm.Polygon(
     [`InvalidGeometryError`][gometry.InvalidGeometryError].
     It does **not** run full OGC validity, so a self-intersecting "bowtie" is
     built as an *invalid* geometry rather than rejected. Detect it with
-    [`geom.validate()`][gometry.Geometry.validate] and fix it with [`repair`][gometry.Geometry.repair] — see
+    [`geom.validate()`][gometry.Geometry.validate] and fix it with [`make_valid`][gometry.Geometry.make_valid] — see
     [Validation](validation.md).
 
 ### Boxes
@@ -223,7 +223,7 @@ print("holes:", len(poly.interiors))
 `geom.coords` is a flat, indexable `Coordinates` view over **every** vertex
 (each ring, each part, flattened depth-first). Index it for tuples, iterate it,
 or pull whole axes as columns and hand
-them straight to NumPy, pandas, or polars without a Python loop:
+them straight to NumPy, [pandas](https://pandas.pydata.org/), or [Polars](https://pola.rs/) without a Python loop:
 
 ```python exec="on" source="block" result="text"
 import numpy as np
@@ -519,15 +519,15 @@ stored measure for a `Point` or a measure sequence for a `GeometryArray[Point]`;
 an array receiver accepts one measure per line row.
 
 An array receiver returns
-row-aligned points for one location per row or [`Groups`][gometry.Groups] when
+row-aligned points for one location per row or [`ListArray`][gometry.ListArray] when
 each row has its own sample count or explicit station sequence.
 
 Construct
 numeric groups from a flat NumPy payload and CSR offsets, for example
-`gm.Groups(np.array([0, 5, 10, 2, 8]), [0, 3, 5])`, and pass them as `at`;
+`gm.ListArray(np.array([0, 5, 10, 2, 8]), [0, 3, 5])`, and pass them as `at`;
 each route uses its corresponding stations, under either distance or M basis.
 
-Plain numeric `at` sequences remain flat, including `[]`; use `Groups` to request
+Plain numeric `at` sequences remain flat, including `[]`; use `ListArray` to request
 grouped output even for zero routes.
 An empty station row produces an empty group, a missing station row or route
 produces a missing group, and an empty route produces one empty point per
@@ -632,7 +632,7 @@ line = gm.LineString([(0, 0), (2, 1), (4, 0)])
 print("segments:", line.segments().to_wkt())
 print("endpoints:", line.map_coordinate_sequences(lambda c: c[[0, -1]]).to_wkt())
 routes = gm.GeometryArray([line, line])
-stations = gm.Groups(np.array([0, 1, 0.25, 0.75]), [0, 2, 4])
+stations = gm.ListArray(np.array([0, 1, 0.25, 0.75]), [0, 2, 4])
 samples = routes.line_interpolate(stations, normalized=True)
 print("sample counts:", samples.counts.tolist())
 

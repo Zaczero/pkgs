@@ -24,8 +24,12 @@ Common scopes:
 - **Correctness review** — CRS declarations, frame and unit choices, geodesic
   versus planar metrics, and antimeridian and validity handling, before the
   results reach production.
-- **Migration** from Shapely, pyproj, h3-py, s2sphere, or rtree, with an
-  equivalence plan for the operations already in the pipeline.
+- **Migration** from [Shapely](https://shapely.readthedocs.io/),
+  [pyproj](https://pyproj4.github.io/pyproj/),
+  [h3-py](https://uber.github.io/h3-py/),
+  [s2sphere](https://s2sphere.readthedocs.io/), or
+  [rtree](https://rtree.readthedocs.io/), with an equivalence plan for the
+  operations already in the pipeline.
 - **Performance audit** — profiling a real workload, moving scalar loops onto
   array kernels, and tuning cover rules and index plans.
 - **Prioritized fixes and features** on a defined timeline.

@@ -14,8 +14,8 @@ package bundle its geometry and CRS engines together.
 | --- | --- |
 | Native geometry core | Construction, predicates, overlay, measurement, CRS handling, geodesy, grids, indexing, validation, repair, and geometry I/O. |
 | Python interface | Python protocols, type annotations, and optional adapters. |
-| CRS authority | The bundled PROJ backend supplies CRS definitions, datum pipelines, grid-aware transforms, and standards parsing. Gometry owns frame checks, X/Y ordering, Z/M policy, and Python errors around that boundary. |
-| Interchange adapters | Arrow/GeoArrow, WKB, dataframe, GeoParquet, and map adapters translate at explicit boundaries and state when they copy or lose metadata. |
+| CRS authority | The bundled [PROJ](https://proj.org/) backend supplies CRS definitions, datum pipelines, grid-aware transforms, and standards parsing. Gometry owns frame checks, X/Y ordering, Z/M policy, and Python errors around that boundary. |
+| Interchange adapters | Arrow/[GeoArrow](https://geoarrow.org/), WKB, dataframe, [GeoParquet](https://geoparquet.org/), and map adapters translate at explicit boundaries and state when they copy or lose metadata. |
 
 ## Bundled CRS transformations {#crs-authority-boundary}
 

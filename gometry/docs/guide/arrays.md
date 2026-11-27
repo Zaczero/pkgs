@@ -19,7 +19,7 @@ their inputs:
 | `gm.contains(poly, pt)` | scalar pair | `bool` |
 | `gm.contains(poly, pts)` | scalar × array | `bool_` ndarray |
 | [`idx.query(scalar)`][gometry.SpatialIndex.query] | one geometry | `int64` ndarray |
-| `idx.query(arr)` | `GeometryArray` | [`Groups`][gometry.Groups] of `numpy.typing.NDArray[numpy.int64]` |
+| `idx.query(arr)` | `GeometryArray` | [`ListArray`][gometry.ListArray] of `numpy.typing.NDArray[numpy.int64]` |
 | `geom.coords` | geometry or array | flattened [`Coordinates`][gometry.Coordinates] view; `np.asarray(view, dtype=np.float64)` exports a matrix and `view.row_index` gives source rows |
 
 ## GeometryArray
@@ -164,7 +164,7 @@ print("round-trip len:", len(back), "| x column:", repr(np.asarray(back.coords.x
 
 ```
 
-Like scalar geometries, a geographic array previews itself with lonboard when the
+Like scalar geometries, a geographic array previews itself with [lonboard](https://developmentseed.org/lonboard/) when the
 optional visualization extra is installed. `_repr_html_svg` renders the capped SVG grid
 used without it, bounded so a large array never renders thousands of elements:
 
@@ -206,7 +206,7 @@ Result types follow the operation:
 | Masks | `bool_` ndarray | [`contains`][gometry.contains], [`intersects`][gometry.intersects], [`within`][gometry.within], … |
 | Bounds | `(n, 4)` `float64` ndarray | [`bounds`][gometry.Geometry.bounds] rows (`nan` for empty) |
 | Id pairs | `(left, right)` pair of `int64` ndarrays | [`join`][gometry.join], [`self_join`][gometry.SpatialIndex.self_join] |
-| Ragged matches | [`Groups`][gometry.Groups] (CSR) | array-form [`index.query`][gometry.SpatialIndex.query] |
+| Ragged matches | [`ListArray`][gometry.ListArray] (CSR) | array-form [`index.query`][gometry.SpatialIndex.query] |
 | Geometries | [`GeometryArray`][gometry.GeometryArray] | [`buffer`][gometry.Geometry.buffer], [`to_crs`][gometry.Geometry.to_crs], …; overlays via <code>&amp; / \|</code> |
 | Coordinates | [`Coordinates`][gometry.Coordinates] view | [`geom.coords`][gometry.Geometry.coords], packed point columns |
 | Witness pairs | `(left, right)` pair of point `GeometryArray` columns | [`nearest_points`][gometry.nearest_points] |
@@ -280,8 +280,8 @@ except gm.GeometryError as e:
     `gm.join(polys, points, predicate="contains")` runs a bbox prefilter plus
     exact refine in Rust and returns matching pairs. See [Indexing & joins](indexing.md).
 
-Coming from Shapely? See [Migrating](../migrating/index.md#coming-from-shapely).
-Shapely 2.x already follows NumPy broadcasting and raises on incompatible 1-D
+Coming from [Shapely](https://shapely.readthedocs.io/)? See [Migrating](../migrating/index.md#coming-from-shapely).
+Shapely 2.x already follows [NumPy](https://numpy.org/) broadcasting and raises on incompatible 1-D
 shapes (e.g. lengths 2 and 3) rather than a Cartesian product. gometry's
 differences that matter here are attaching a **CRS to arrays** and using the same
 strict equal-length / scalar-vs-array broadcast rules without n×m expansion.
@@ -398,33 +398,33 @@ as [`vertices.point`][gometry.H3VertexArray.point], [`edges.origin`][gometry.H3E
 
 Bulk point→cell construction uses the prefixed plural builders —
 [`gm.h3_cells`][gometry.h3_cells], [`gm.s2_cells`][gometry.s2_cells], and the geohash/tile twins. Grid cover
-factories return `CellArray` for one geometry and [`Groups`][gometry.Groups] of `CellArray` for geometry
+factories return `CellArray` for one geometry and [`ListArray`][gometry.ListArray] of `CellArray` for geometry
 arrays; hierarchy transforms on that set may return `CellArray` when the engine can keep
 a packed id column.
 
 For exact membership, keep the source geometry separately and use
 free predicates such as [`gm.covers`][gometry.covers] or [`gm.contains`][gometry.contains].
 
-## Groups (ragged results) {#groups-ragged-csr}
+## ListArray (ragged results) {#groups-ragged-csr}
 
 Some operations return **one variable-length result per input row** — spatial index
-queries against an array of probes, or multi-hit predicate scans. [`Groups`][gometry.Groups]
-stores those results as a flat [`.values`][gometry.Groups.values]
-payload plus [`.offsets`][gometry.Groups.offsets] that bound each row. The
+queries against an array of probes, or multi-hit predicate scans. [`ListArray`][gometry.ListArray]
+stores those results as a flat [`.values`][gometry.ListArray.values]
+payload plus [`.offsets`][gometry.ListArray.offsets] that bound each row. The
 payload keeps its actual type: an `int64` or `float64` ndarray, a
 [`GeometryArray`][gometry.GeometryArray], or a [`CellArray`][gometry.CellArray].
 
-Construct reusable groups with `Groups(values, offsets)`. The flat values
+Construct reusable list arrays with `ListArray(values, offsets)`. The flat values
 array determines the payload kind even when empty, and offsets start at zero
 and end at `len(values)`. Numeric payloads must be one-dimensional int64 or
 float64 ndarrays; integer IDs remain exact. Geometry and cell payloads keep
-their inner missing values. Use `missing=` for missing groups, whose offset
-windows must be empty. This distinguishes a missing group from a present
-group containing missing values.
+their inner missing values. Use `missing=` for missing rows, whose offset
+windows must be empty. This distinguishes a missing row from a present
+row containing missing values.
 
-For example, `gm.Groups(np.array([1.0, 3.0, 5.0]), [0, 2, 2, 3])`
-represents three station groups: `[1.0, 3.0]`, `[]`, and `[5.0]`.
-Passing numeric groups to `GeometryArray.line_interpolate` samples each route
+For example, `gm.ListArray(np.array([1.0, 3.0, 5.0]), [0, 2, 2, 3])`
+represents three station rows: `[1.0, 3.0]`, `[]`, and `[5.0]`.
+Passing a numeric `ListArray` to `GeometryArray.line_interpolate` samples each route
 at its own explicit stations.
 
 ```python exec="on" source="block" result="text"
@@ -445,19 +445,19 @@ print("offsets:", groups.offsets.tolist())
 
 ```
 
-`Groups.values` is the logical flat payload window; contiguous source windows
+`ListArray.values` is the logical flat payload window; contiguous source windows
 can share backing, while gathered values may be materialized. A slice whose
 first row is source row zero can share its offsets; a slice starting later
-returns rebased offsets. `Groups.counts` is materialized from adjacent offsets.
+returns rebased offsets. `ListArray.counts` is materialized from adjacent offsets.
 
 Index hits use read-only `int64` value and offset arrays; geometry-valued ragged
 results wrap per-row [`GeometryArray`][gometry.GeometryArray] slices.
 
 [`GeometryArray.parts`][gometry.GeometryArray.parts] and other ragged array
-operations return one group per source row. A missing source row is `None`;
-a present empty geometry is an empty group. `Groups.is_missing` identifies the
+operations return one row per source geometry. A missing source row is `None`;
+a present empty geometry is an empty row. `ListArray.is_missing` identifies the
 missing rows while `offsets` continues to map each source row to its flat
-payload. `Groups.to_list()` preserves missing rows as `None`.
+payload. `ListArray.to_list()` preserves missing rows as `None`.
 
 Coordinate extraction is the flat numeric exception: `geom.coords` exposes one
 vertex stream; convert it with NumPy for a matrix and read `view.row_index` when
@@ -465,7 +465,7 @@ source-row indexes are needed.
 
 !!! tip "Scalar vs array index query"
     A scalar [`idx.query(geom, predicate=...)`][gometry.SpatialIndex.query] returns a dense `int64` ndarray. Pass an
-    array of query geometries and you get `Groups` — one result row per element. See
+    array of query geometries and you get `ListArray` — one result row per element. See
     [Spatial indexing](indexing.md).
 
 ## Batching choices
@@ -612,17 +612,17 @@ See [Features & attributes](features.md) for selecting and updating rows.
 Per-row interop conversion changes a columnar boundary into Python object work. Bulk
 converters accept whole columns.
 
-- **pandas:** [`arr.to_pandas()`][gometry.GeometryArray.to_pandas] stores the native array behind a concrete extension dtype;
+- **[pandas](https://pandas.pydata.org/):** [`arr.to_pandas()`][gometry.GeometryArray.to_pandas] (and [`features.to_pandas()`][gometry.Features.to_pandas]) stores the native array behind a concrete extension dtype;
   [`gm.from_pandas()`][gometry.from_pandas] shares that storage **zero-copy**. It also imports object Series
   of geometry-like rows; those rows are converted rather than shared.
-- **Polars:** [`arr.to_polars()`][gometry.GeometryArray.to_polars] / [`gm.from_polars()`][gometry.from_polars] encode and decode a whole WKB/EWKB Binary
-  Series in native batched calls. The boundary does not require PyArrow.
-- **GeoPandas:** [`gm.from_geopandas()`][gometry.from_geopandas] / [`arr.to_geopandas()`][gometry.GeometryArray.to_geopandas] convert a `GeoSeries` in one
+- **[Polars](https://pola.rs/):** [`arr.to_polars()`][gometry.GeometryArray.to_polars] (and [`features.to_polars()`][gometry.Features.to_polars]) / [`gm.from_polars()`][gometry.from_polars] encode and decode a whole WKB/EWKB Binary
+  Series in native batched calls. The boundary does not require [PyArrow](https://arrow.apache.org/docs/python/).
+- **[GeoPandas](https://geopandas.org/):** [`gm.from_geopandas()`][gometry.from_geopandas] / [`arr.to_geopandas()`][gometry.GeometryArray.to_geopandas] (and [`features.to_geopandas()`][gometry.Features.to_geopandas]) convert a `GeoSeries` or `GeoDataFrame` in one
   vectorized WKB step. Avoid rebuilding a `GeoSeries` element by element (`[g.wkb for g in
   series]`); that per-row hop into Shapely is the per-item path the vectorized helpers exist to
   replace.
 - **Arrow:** [`array.to_arrow()`][gometry.GeometryArray.to_arrow] and
-  [`gm.from_arrow`][gometry.from_arrow] exchange whole columns through GeoArrow.
+  [`gm.from_arrow`][gometry.from_arrow] exchange whole columns through [GeoArrow](https://geoarrow.org/).
   Homogeneous geometry uses native layouts; mixed types can use WKB fallback.
   Importing an Arrow capsule provider does not require PyArrow.
 
@@ -632,11 +632,11 @@ portable GeoArrow interchange or GeoParquet storage, see [Arrow & storage](../ec
 ## See also
 
 - [Mental model](../mental-model.md) — the three operation models.
-- [Spatial indexing & joins](indexing.md) — [`Groups`][gometry.Groups] from array queries, index reuse.
+- [Spatial indexing & joins](indexing.md) — [`ListArray`][gometry.ListArray] from array queries, index reuse.
 - [CRS, units & measurement](crs.md) — projecting for planar speed and metric units.
 - [Grids](grids.md) — [`CellArray`][gometry.CellArray], coverages, and grid pre-filtering.
 - [DataFrames](../ecosystem/dataframes.md) — dataframe geometry columns.
 - [Arrow & storage](../ecosystem/arrow.md) — portable GeoArrow interchange and GeoParquet storage.
 - [NumPy handoff](../ecosystem/numpy.md) — numeric arrays and coordinate views.
 - [Benchmarks](../benchmarks.md) — measurements and methodology.
-- [API: GeometryArray][gometry.GeometryArray] · [points][gometry.points] · [Groups][gometry.Groups] · [CellArray][gometry.CellArray] · [from_wkb][gometry.from_wkb]
+- [API: GeometryArray][gometry.GeometryArray] · [points][gometry.points] · [ListArray][gometry.ListArray] · [CellArray][gometry.CellArray] · [from_wkb][gometry.from_wkb]

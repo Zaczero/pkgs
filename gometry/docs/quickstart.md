@@ -5,7 +5,7 @@ description: Find blocks within 500 meters of a station, then cover the area wit
 # Quickstart
 
 Find which blocks intersect a station's 500-meter radius, then cover the area
-with H3 cells. We'll use three fictional blocks near the Eiffel Tower.
+with [H3](https://h3geo.org/) cells. We'll use three fictional blocks near the Eiffel Tower.
 Requires **CPython 3.11 or newer**; see the [installation requirements](installation.md#requirements)
 for supported runtimes and platforms.
 
@@ -144,8 +144,8 @@ print(figure(
 | understand the planar / geodesic / grid models | [The gometry mental model](mental-model.md) |
 | get a specific job done | [The user guide](guide/index.md) |
 | see why metrics follow the CRS | [CRS, units & measurement](guide/crs.md) |
-| migrate existing Shapely code | [Coming from Shapely](migrating/index.md#coming-from-shapely) |
-| replace pyproj `Transformer` / `Geod` workflows | [Coming from pyproj](migrating/index.md#coming-from-pyproj) |
+| migrate existing [Shapely](https://shapely.readthedocs.io/) code | [Coming from Shapely](migrating/index.md#coming-from-shapely) |
+| replace [pyproj](https://pyproj4.github.io/pyproj/) `Transformer` / `Geod` workflows | [Coming from pyproj](migrating/index.md#coming-from-pyproj) |
 | tune joins and candidate/refine pipelines | [Spatial indexing & joins](guide/indexing.md) |
 | keep geometries, properties, and IDs together | [Features & attributes](guide/features.md) |
 | prepare or read vector tiles | [Mapbox Vector Tiles](ecosystem/vector-tiles.md) |

@@ -78,7 +78,7 @@ print("codes:", codes.tolist(), "| uniques:", uniques.token)
 
 ```
 
-Every cell class shares one uniform surface — [`.token`][gometry.Cell.token], [`.center`][gometry.Cell.center], [`.polygon`][gometry.Cell.polygon],
+Every cell class shares one uniform surface — [`.depth`][gometry.Cell.depth], [`.token`][gometry.Cell.token], [`.center`][gometry.Cell.center], [`.polygon`][gometry.Cell.polygon],
 [`.neighbors`][gometry.Cell.neighbors], [`.area`][gometry.Cell.area], [`.parent(...)`][gometry.Cell.parent], [`.children(...)`][gometry.Cell.children], and
 cell-hierarchy [`.contains(...)`][gometry.Cell.contains] / [`.intersects(...)`][gometry.Cell.intersects] — captured by the
 `gm.Cell` protocol, so grid-system-agnostic
@@ -97,19 +97,21 @@ Each system adds
 its own vocabulary on top: [`H3Cell.resolution`][gometry.H3Cell.resolution],
 [`.grid_disk(k)`][gometry.H3Cell.grid_disk] / [`.grid_ring(k)`][gometry.H3Cell.grid_ring] / [`.grid_path(...)`][gometry.H3Cell.grid_path]; [`S2Cell.level`][gometry.S2Cell.level].
 Arbitrary [`CellArray`][gometry.CellArray] sets roll up and down with
-[`cells.compact()`][gometry.CellArray.compact] / [`cells.uncompact(depth)`][gometry.CellArray.uncompact].
+[`cells.compact()`][gometry.CellArray.compact] / [`cells.uncompact(depth)`][gometry.CellArray.uncompact],
+and [`cells.children_count()`][gometry.CellArray.children_count] returns an `int64`
+[NumPy](https://numpy.org/) array of per-cell child counts.
 
-For a tile coordinate, name its frame: use `Tile(lon=..., lat=..., zoom=...)`
-for WGS84 coordinates or `Tile(x=..., y=..., zoom=...)` for XYZ indices.
-`Tile(Point(...), zoom=...)` is the geometry form. A two-number positional call
-is rejected because it cannot say which frame those numbers occupy.
+For a WGS 84 coordinate, pass `Tile(lon, lat, zoom=...)` or
+`Tile(Point(...), zoom=...)`; for explicit XYZ tile indices, pass keyword-only
+`Tile(x=..., y=..., zoom=...)`.
 
-!!! note "Scalar cells keep native depth names; CellArray uses generic depth"
+!!! note "Scalar cells expose both native depth names and uniform `.depth`"
     H3 says `resolution`, S2 says `level`, geohash says `precision`, and XYZ
-    tiles say `zoom` — scalar cells keep those native names on constructors,
-    `parent`, and `children`. A `CellArray` may be generic over the cell kind,
-    so its hierarchy methods use one positional `depth` argument:
-    `cells.parent(5)`, `cells.compact(5)`, and `cells.uncompact(7)`.
+    tiles say `zoom` — scalar cells keep those native names alongside the
+    uniform [`.depth`][gometry.Cell.depth] property. A `CellArray` may be
+    generic over the cell kind, so its hierarchy methods use one positional
+    `depth` argument: `cells.parent(5)`, `cells.compact(5)`, and
+    `cells.uncompact(7)`.
 
 !!! note "`.center` and `.polygon` are properties; `parent`/`children` step by one by default"
     On both `H3Cell` and `S2Cell`, `.center` and `.polygon` are *properties* (no
@@ -243,7 +245,7 @@ print("first cell id:", cov[0].id)
 ```
 
 Cover functions also accept an iterable of geometries. They return one
-`Groups` row per input item. A `None` input produces a missing row, while a
+[`ListArray`][gometry.ListArray] row per input item. A `None` input produces a missing row, while a
 present empty geometry produces an empty `CellArray`.
 
 ```python exec="on" source="block" result="text"
@@ -265,7 +267,7 @@ complete-coverage superset used for candidate keys.
 | `cell_rule` | A cell is included when… | Typical use |
 | --- | --- | --- |
 | `"within"` | the cell lies **entirely inside** the geometry | a *subset* — cells the area fully owns |
-| `"center"` | the cell's **center** falls inside the geometry | h3-py-style polygon-to-cell selection; boundary cells may be omitted |
+| `"center"` | the cell's **center** falls inside the geometry | [h3-py](https://uber.github.io/h3-py/)-style polygon-to-cell selection; boundary cells may be omitted |
 | `"overlap"` (default) | the cell **intersects** the geometry at any point (interior or boundary) | a *superset* — safe join/prefilter keys, never misses a true hit |
 | `"bbox"` | the cell meets the geometry's **envelope** (one window per part, split at the antimeridian) | loosest and fastest candidate rule: no shape test decides it |
 
@@ -490,38 +492,37 @@ zoom 8.
 
 ## Cell-set algebra (all four grids)
 
-Every grid family exposes the same **factories + set-algebra** shape: prefixed
-`union`, `intersection`, and `difference` functions on cell sets (H3, S2,
-geohash, and tiles). Hierarchy behavior still differs per system (S2 range nesting,
-H3 resolution parents, geohash/tile prefix parents). H3 cell sets require
-hierarchy-aware free functions rather than plain Python `set` arithmetic.
+Every grid family shares the same [`CellArray`][gometry.CellArray] set-algebra
+methods and operators: [`CellArray.union`][gometry.CellArray.union] (`|`),
+[`CellArray.intersection`][gometry.CellArray.intersection] (`&`), and
+[`CellArray.difference`][gometry.CellArray.difference] (`-`). Hierarchy behavior
+still matches each grid system (S2 range nesting, H3 resolution parents,
+geohash/tile prefix parents), giving hierarchy-aware set algebra that plain
+Python `set` arithmetic does not provide.
 
-**H3 resolution normalization** ([`gm.h3_union`][gometry.h3_union] / [`gm.h3_intersection`][gometry.h3_intersection] /
-[`gm.h3_difference`][gometry.h3_difference]): inputs may mix resolutions. The result is cell-ID algebra
-under the compact contract — sorted, with descendants absorbed by ancestors and
-complete sibling groups merged into parents — so mixed-resolution operands are
-normalized rather than rejected. This is identity algebra (an H3 child's *geometry*
-does not nest exactly inside its parent, but its id does). S2 algebra is
-range-nesting exact; geohash/tile algebra is prefix-based.
+**H3 resolution normalization**: operands may mix resolutions. The result is
+cell-ID algebra under the compact contract — sorted, with descendants absorbed
+by ancestors and complete sibling groups merged into parents — so
+mixed-resolution operands are normalized rather than rejected. This is identity
+algebra (an H3 child's *geometry* does not nest exactly inside its parent, but
+its id does). S2 algebra is range-nesting exact; geohash/tile algebra is
+prefix-based.
 
 Every set-algebra, `compact()`, and `uncompact()` result uses the grid family's
 public identity order: H3 and S2 numeric id order, tile packed Morton-id order,
-and geohash token order.
-Set-algebra operands skip `None` entries inside an iterable; use an empty
-iterable to represent an empty set.
+and geohash token order. Missing (`None`) rows in either `CellArray` are skipped.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
 a = gm.h3_cover(gm.box(20.0, 51.0, 22.0, 53.0, crs=4326), resolution=5)
 b = gm.h3_cover(gm.box(21.0, 52.0, 23.0, 54.0, crs=4326), resolution=5)
-print("h3 intersection:", len(gm.h3_intersection(a, b)))
-mixed = gm.h3_union(a, gm.h3_cover(gm.box(21.0, 52.0, 23.0, 54.0, crs=4326), resolution=6))
+print("h3 intersection:", len(a & b))
+mixed = a | gm.h3_cover(gm.box(21.0, 52.0, 23.0, 54.0, crs=4326), resolution=6)
 print("h3 mixed-res union resolutions:", sorted({c.resolution for c in mixed}))
-print("s2 union sample:", len(gm.s2_union(
-    gm.s2_cover(gm.box(20.0, 51.0, 21.0, 52.0, crs=4326), level=8),
-    gm.s2_cover(gm.box(21.0, 52.0, 22.0, 53.0, crs=4326), level=8),
-)))
+s2_a = gm.s2_cover(gm.box(20.0, 51.0, 21.0, 52.0, crs=4326), level=8)
+s2_b = gm.s2_cover(gm.box(21.0, 52.0, 22.0, 53.0, crs=4326), level=8)
+print("s2 union sample:", len(s2_a.union(s2_b)))
 
 ```
 
@@ -565,26 +566,30 @@ coordinate-keyword form.
 ### Cell-set algebra
 
 S2 cell ids nest as ranges, so whole-set operations stay exact without touching
-geometry: [`gm.s2_union`][gometry.s2_union] absorbs descendants and merges complete
-sibling groups, [`gm.s2_intersection`][gometry.s2_intersection] keeps the finer cell
-of an ancestor/descendant overlap, and [`gm.s2_difference`][gometry.s2_difference]
-splits partially-covered cells exactly (`gm.S2Cell` takes a [`Point`][gometry.Point] or a
-bare ``lon, lat`` pair):
+geometry: [`CellArray.union`][gometry.CellArray.union] (`|`) absorbs descendants
+and merges complete sibling groups,
+[`CellArray.intersection`][gometry.CellArray.intersection] (`&`) keeps the finer
+cell of an ancestor/descendant overlap, and
+[`CellArray.difference`][gometry.CellArray.difference] (`-`) splits
+partially-covered cells exactly (`gm.S2Cell` takes a [`Point`][gometry.Point] or
+a bare `lon, lat` pair):
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
+
 cell = gm.S2Cell(13.4, 52.5, level=10)
 children = cell.children()
-print('union:', list(gm.s2_union(children[:2], children[2:])) == [cell])
-print('intersection:', [c.level for c in gm.s2_intersection([cell], children[:2])])
-print('difference:', len(gm.s2_difference([cell], children[:1])), 'cells remain')
+parent_set = gm.CellArray([cell])
+print('union:', list(children[:2] | children[2:]) == [cell])
+print('intersection:', [c.level for c in (parent_set & children[:2])])
+print('difference:', len(parent_set - children[:1]), 'cells remain')
 
 ```
 
-`gm.h3_union` / `gm.h3_intersection`
-/ `gm.h3_difference` normalize mixed resolutions under
-the compact contract. A fixed-resolution `set` of raw IDs performs identity
-equality without parent/child absorption.
+The same `CellArray` methods and `|` / `&` / `-` operators work across H3, S2,
+geohash, and tiles, normalizing mixed depths under the compact contract. A
+fixed-resolution Python `set` of raw IDs performs identity equality without
+parent/child absorption.
 
 ## Geohash and XYZ tiles
 
@@ -661,7 +666,7 @@ print("refined district rows:", point_to_district.values.tolist())
 ```
 
 [`value_counts()`][gometry.CellArray.value_counts] is the direct aggregation primitive. [`factorize()`][gometry.CellArray.factorize] is the
-handoff shape for pandas/NumPy-style grouping: `codes[i]` points at a row in the
+handoff shape for [pandas](https://pandas.pydata.org/)/NumPy-style grouping: `codes[i]` points at a row in the
 returned unique `CellArray`.
 
 Cell equality is a candidate join, not polygon truth. After exporting cells
@@ -785,7 +790,7 @@ broadcast longitude and latitude columns; one scalar code is applied to each
 coordinate row. [`osm_shortlink_location`][gometry.osm_shortlink_location]
 accepts the legacy `@` spelling.
 
-Coming from h3-py or s2sphere? See [Migrating](../migrating/index.md#coming-from-h3-py-s2sphere).
+Coming from h3-py or [s2sphere](https://s2sphere.readthedocs.io/)? See [Migrating](../migrating/index.md#coming-from-h3-py-s2sphere).
 
 ## See also
 

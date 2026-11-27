@@ -312,6 +312,32 @@ def _render_curve(
     return figure
 
 
+# Historical public API symbol renames recorded in published benchmark runs
+# collected before a breaking API rename. Kept narrow so genuinely invalid
+# symbols still fail validation.
+_HISTORICAL_SYMBOL_RENAMES = {
+    'GeometryArray.repair': 'GeometryArray.make_valid',
+    'Groups.to_pairs': 'ListArray.to_pairs',
+}
+
+
+def _normalize_historical_symbols(payload: dict, artifacts: dict) -> None:
+    def _remap(entry: dict) -> None:
+        raw = entry.get('canonical_symbols')
+        if isinstance(raw, list):
+            entry['canonical_symbols'] = [
+                _HISTORICAL_SYMBOL_RENAMES.get(str(sym), sym) for sym in raw
+            ]
+
+    for op in payload.get('public_operations', ()):
+        if isinstance(op, dict):
+            _remap(op)
+    for artifact in artifacts.values():
+        op = artifact.get('operation')
+        if isinstance(op, dict):
+            _remap(op)
+
+
 def on_pre_build(config, **_kwargs):
     summary = (_ROOT / 'benches/results/current/summary.md').read_text()
     match = re.search(r'assets/benchmark-runs/([0-9a-f]+)/run\.json', summary)
@@ -320,6 +346,7 @@ def on_pre_build(config, **_kwargs):
     manifest = _ROOT / 'docs/assets/benchmark-runs' / match[1] / 'run.json'
     payload = json.loads(manifest.read_text())
     artifacts = load_run_artifacts(payload, manifest)
+    _normalize_historical_symbols(payload, artifacts)
     validate_exact_paired_matrix(payload, artifacts)
     rows = _build_rows(
         _parse_public_operations(payload['public_operations']),
@@ -372,7 +399,7 @@ def on_pre_build(config, **_kwargs):
 
 
 def on_page_markdown(markdown, page, config, **_kwargs):
-    if page.file.src_uri in {'benchmarks.md', 'about/benchmarks.md'}:
+    if page.file.src_uri == 'benchmarks.md':
         return markdown.replace(
             '<!-- benchmark-scaling -->', config.extra['_benchmark_scaling']
         )

@@ -34,11 +34,11 @@ its extension metadata. Pickle is for trusted Python data only.
 
 [`to_wkb`][gometry.Geometry.to_wkb] writes **ISO** [WKB](https://www.ogc.org/standard/sfa/)
 by default — the portable, standards-based binary boundary. It does **not** embed
-an SRID. Pass `include_srid=True` to write **PostGIS-style EWKB** with the SRID
+an SRID. Pass `include_srid=True` to write **[PostGIS](https://postgis.net/)-style EWKB** with the SRID
 encoded. EWKB is a PostGIS extension (not an OGC standard); use it with systems
 that explicitly speak PostGIS EWKB (PostGIS itself, and some drivers that
 document EWKB support). For a portable boundary, prefer ISO WKB plus CRS in side
-metadata (or GeoArrow).
+metadata (or [GeoArrow](https://geoarrow.org/)).
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -281,31 +281,26 @@ When constructing [`Features`][gometry.Features] directly, omitted or explicit
 empty mappings are wanted. Edits return replacement snapshots rather than
 changing an existing row.
 
-### `Features.__geo_interface__`
+### `Features.to_geojson()` and `Features.__geo_interface__` {#features__geo_interface__}
 
-`features.__geo_interface__` returns a fresh `FeatureCollection` with the
-record's geometries, properties, and IDs. Missing geometries and properties
-remain `null`, and rows without an ID omit `id`; encoding uses the same WGS 84,
-epoch, and M constraints as
-[`gm.to_feature_collection`][gometry.to_feature_collection].
+[`Feature.to_geojson()`][gometry.Feature.to_geojson] and
+[`Features.to_geojson()`][gometry.Features.to_geojson] serialize immutable
+feature snapshots directly to compact RFC 7946 GeoJSON strings, while
+`feature.__geo_interface__` and `features.__geo_interface__` return fresh
+GeoJSON `Feature` / `FeatureCollection` mappings.
 
-[`gm.to_feature_collection`][gometry.to_feature_collection] assembles a
-`FeatureCollection` from separate geometry and metadata columns, with keyword-only
-`properties` (and optional `ids`). Its geometry members are JSON-ready. The mapping is
-suitable for `json.dumps` **only when every property value is JSON-serializable**
-(strings, numbers, bools, `None`, and nested lists/dicts of those) — arbitrary
-Python objects in `properties` raise `TypeError` at dump time.
-
-Pass one mapping to broadcast shared metadata across every row (each feature gets
-an independent outer dictionary), or pass an aligned iterable of mappings/`None`.
-Omitting `properties` creates independent empty mappings. IDs are always aligned;
-scalar IDs never broadcast, avoiding accidental duplicate identifiers.
+Missing geometries and properties remain `null`, and rows without an ID omit
+`id`. Encoding enforces the same WGS 84, epoch, and M constraints as
+[`Geometry.to_geojson()`][gometry.Geometry.to_geojson]: pass `drop_epoch=True`
+to `.to_geojson()` (or clear the epoch first with `with_epoch(None)` before
+accessing `__geo_interface__`), and ensure property values are JSON-serializable
+when serializing to GeoJSON text.
 
 ## Pickle, multiprocessing, and copies
 
 Pickle applies to durable public value and container types: [`Geometry`][gometry.Geometry],
 `GeometryArray`, [`Circle`][gometry.Circle], [`CircleArray`][gometry.CircleArray],
-[`CellArray`][gometry.CellArray], [`Groups`][gometry.Groups],
+[`CellArray`][gometry.CellArray], [`ListArray`][gometry.ListArray],
 [`Features`][gometry.Features], `CRS`, [`H3Cell`][gometry.H3Cell], and
 [`S2Cell`][gometry.S2Cell].
 Their CRS, epoch, and Z/M metadata remain intact through pickle.
@@ -341,6 +336,8 @@ features = gm.Features([feature.geometry])
 transformed_geometries = gm.points([3], [4])
 updated_row = replace(feature, id=42)
 updated_features = replace(features, geometries=transformed_geometries)
+print('updated row id:', updated_row.id)
+print('updated features:', updated_features.geometries.to_wkt())
 ```
 
 For named property columns, use `features.with_columns({"rank": new_ranks})`.
@@ -393,7 +390,7 @@ print(restored == point, restored.crs, restored.epoch)
     or flattening Z/M identity. Prefer WKT/WKB/[`equals_identical`][gometry.equals_identical]
     when axes or multipart member positions matter.
 
-Coming from Shapely? See [Migrating](../migrating/index.md#coming-from-shapely).
+Coming from [Shapely](https://shapely.readthedocs.io/)? See [Migrating](../migrating/index.md#coming-from-shapely).
 
 ## See also
 

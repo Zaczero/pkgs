@@ -19,15 +19,17 @@ versions, and license notices present in each release artifact.
 
 ## Bundled CRS resources
 
-Release wheels bundle the PROJ CRS authority backend and the data resources that
+Release wheels bundle the [PROJ](https://proj.org/) CRS authority backend and the data resources that
 ship with it, so a core installation does not require a system PROJ shared
 library. PROJ and any transformation grid or other data resource retain their
 upstream license terms. If you add or redistribute caller-supplied grid files,
 check the terms from the provider of each file.
 
-Optional integrations such as PyArrow, pandas, Polars, GeoPandas, and lonboard
-remain separately licensed by their respective projects. Installing an extra
-does not change gometry's license.
+Optional integrations such as [PyArrow](https://arrow.apache.org/docs/python/),
+[pandas](https://pandas.pydata.org/), [Polars](https://pola.rs/),
+[GeoPandas](https://geopandas.org/), and
+[lonboard](https://developmentseed.org/lonboard/) remain separately licensed by
+their respective projects. Installing an extra does not change gometry's license.
 
 ## See also
 

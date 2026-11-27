@@ -13,7 +13,7 @@ Choose between similar predicates, cleanup operations, and spatial queries.
 | **one** geometry probed by many candidates | the same predicate, many times | the predicate itself — the geometry indexes itself after its first few probes and every later call reuses it |
 | **many** geometries queried by arbitrary probes | candidate retrieval + exact predicate | [`gm.SpatialIndex(values)`][gometry.SpatialIndex] then [`query(..., predicate=...)`][gometry.SpatialIndex.query] |
 | two whole collections matched row-to-row | a relational join | [`gm.join`][gometry.join] (inner/left semantics, any predicate) |
-| one collection grouped by mutual relationships | connected components under a geometric predicate | build a pair graph with [`gm.join`][gometry.join] / [`SpatialIndex.self_join`][gometry.SpatialIndex.self_join], then run a graph connected-components algorithm (networkx / scipy.sparse); reserve coordinate clustering ([NumPy handoff](../ecosystem/numpy.md#handing-off-to-scipy-and-scikit-learn)) for point features only |
+| one collection grouped by mutual relationships | connected components under a geometric predicate | build a pair graph with [`gm.join`][gometry.join] / [`SpatialIndex.self_join`][gometry.SpatialIndex.self_join], then run a graph connected-components algorithm (networkx / [SciPy](https://scipy.org/) `scipy.sparse`); reserve coordinate clustering ([NumPy handoff](../ecosystem/numpy.md#handing-off-to-scipy-and-scikit-learn)) for point features only |
 | a cheap pre-group before exact work | bounding-box candidates only | [`SpatialIndex.candidates`][gometry.SpatialIndex.candidates] |
 
 A geometry's own index is per-geometry state; [`SpatialIndex(values)`][gometry.SpatialIndex]
@@ -50,11 +50,11 @@ selects the interval crossing the longitude seam.
 | drop consecutive duplicate (or near-duplicate) vertices | [`remove_repeated_points`][gometry.Geometry.remove_repeated_points] | the geometry kind, with consecutive runs collapsed |
 | reduce vertex count while keeping shape | [`simplify`][gometry.Geometry.simplify] (`method='vw'` [Visvalingam–Whyatt](https://en.wikipedia.org/wiki/Visvalingam%E2%80%93Whyatt_algorithm) by default, or `method='dp'` [Douglas–Peucker](https://en.wikipedia.org/wiki/Ramer%E2%80%93Douglas%E2%80%93Peucker_algorithm) for a distance band; `preserve_topology=True` keeps valid polygonal components valid and simple lineal components simple, but does not preserve relationships between separate [GeometryCollection][gometry.GeometryCollection] members) | a vertex subset within tolerance |
 | collect the distinct vertices themselves | [`unique_points`][gometry.Geometry.unique_points] | a [`MultiPoint`][gometry.MultiPoint] for homogeneous survivors, or an ordered [`GeometryCollection`][gometry.GeometryCollection] of full-fidelity points when axes differ |
-| fix actual invalidity (self-intersections, bad rings) | [`repair`][gometry.Geometry.repair] | a valid geometry, rebuilt |
+| fix actual invalidity (self-intersections, bad rings) | [`make_valid`][gometry.Geometry.make_valid] | a valid geometry, rebuilt |
 
 [`quantize`][gometry.Geometry.quantize] and [`snap_to_grid`][gometry.Geometry.snap_to_grid] can *create* invalidity on tight geometries —
 pass `repair=True` to `snap_to_grid` (or follow `quantize` with
-[`repair`][gometry.Geometry.repair]) when downstream code needs validity, and use
+[`make_valid`][gometry.Geometry.make_valid]) when downstream code needs validity, and use
 [`validate`][gometry.Geometry.validate] to see exactly what broke.
 
 See the [worked simplification comparison](constructive.md#simplify-and-offset)

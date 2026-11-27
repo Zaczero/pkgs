@@ -243,10 +243,10 @@ straight chart edge, including across later cuts; see
 [Z/M under operations](geometry.md#zm-under-operations).
 
 If no topology-preserving assignment fits the overlay's coordinate choices,
-it raises `OverflowError` with
-`code == 'output_unrepresentable'` instead of returning geometry with changed
-topology. This does not rule out every possible binary64 drawing of the
-mathematical result.
+it raises [`RepresentabilityError`][gometry.RepresentabilityError] (a subclass
+of `OverflowError`) with `code == 'output_unrepresentable'` instead of returning
+geometry with changed topology. This does not rule out every possible binary64
+drawing of the mathematical result.
 
 For a geographic overlay, exhausting the
 bounded work budget raises [`ResourceLimitError`][gometry.ResourceLimitError] with
@@ -299,7 +299,7 @@ print(len(region.sample_points(100, seed=42)))
 ```
 
 Omit `seed` for fresh entropy, pass an integer to reproduce a stream, or pass a
-NumPy `Generator` to advance that generator once per call. Array calls accept
+[NumPy](https://numpy.org/) `Generator` to advance that generator once per call. Array calls accept
 per-row counts and integer seeds; a scalar seed derives a separate stream for
 each row, with row zero matching the scalar call. `unit='planar'` selects native
 chart area or length instead of physical measure.
@@ -550,7 +550,8 @@ Call `.to_polygon(quadrant_segments=16)` when you need geometry. It uses the
 retained disk without repeating the optimization; changing resolution does not
 change the center or radius. Inscribed polygons are certified inside that disk.
 The default has 64 vertices; a zero or subnormal-radius disk yields a `Point`,
-and an empty disk yields `POLYGON EMPTY`. Polygonization can raise `OverflowError`
+and an empty disk yields `POLYGON EMPTY`. Polygonization can raise
+[`RepresentabilityError`][gometry.RepresentabilityError] (a subclass of `OverflowError`)
 when a finite numerical solution has no representable polygonal realization.
 The numerical result remains usable.
 
@@ -634,7 +635,7 @@ across inputs; its default form returns one [`GeometryArray`][gometry.GeometryAr
 of polygons.
 
 The row-wise [`GeometryArray.polygonize()`][gometry.GeometryArray.polygonize]
-returns [`Groups`][gometry.Groups], one polygon array per input row; missing
+returns [`ListArray`][gometry.ListArray], one polygon array per input row; missing
 rows yield `None` groups and present empty rows yield empty groups.
 [`GeometryArray.build_area()`][gometry.GeometryArray.build_area] likewise
 builds one areal result per input row without pooling linework between rows;

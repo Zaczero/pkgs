@@ -5,7 +5,7 @@ description: Migrating to gometry from Shapely, pyproj, h3-py, s2sphere, and rtr
 # Migrating to gometry
 
 gometry provides geometry, CRS, geodesy, grid, and spatial-index APIs for workflows
-commonly split across **Shapely + pyproj + h3-py + s2sphere + rtree**.
+commonly split across **[Shapely](https://shapely.readthedocs.io/) + [pyproj](https://pyproj4.github.io/pyproj/) + [h3-py](https://uber.github.io/h3-py/) + [s2sphere](https://s2sphere.readthedocs.io/) + [rtree](https://rtree.readthedocs.io/)**.
 
 [:octicons-arrow-right-24: Migration cheatsheet](cheatsheet.md){ .md-button .md-button--primary }
 
@@ -19,7 +19,7 @@ gometry keeps Shapely's role as the in-process geometry type system — the same
 seven [Simple Features](https://www.ogc.org/standard/sfa/) families, the same
 predicates and constructive operations, the same WKB/WKT/GeoJSON interop and
 `__geo_interface__`. Scalar predicates become **free functions** ([`gm.contains(a, b)`][gometry.contains], vectorized over
-arrays), metrics read the CRS, and the kernels are GEOS-free. Behavior differences
+arrays), metrics read the CRS, and the kernels are [GEOS](https://libgeos.org/)-free. Behavior differences
 include validity, CRS-aware metrics, index refinement, and point-set overlay
 presentation: when `union`, `symmetric_difference`, or `difference` with a
 higher-dimensional geometry on the left retains that operand, its stored
@@ -27,12 +27,13 @@ line/polygon coordinates and Z/M pass through. See [Overlay (set
 operations)](../guide/constructive.md#overlay-set-operations) for the exact
 cases and when to call `normalize()`.
 
-### `make_valid` → `repair`
+### Validation and `make_valid` {#make_valid-repair}
 
-Use [`repair`][gometry.Geometry.repair] in place of `make_valid`.
-`validate()`
-returns a structured report with the reason and location, where Shapely splits the
-job across `is_valid`, `explain_validity`, and `make_valid`.
+Use [`geom.make_valid()`][gometry.Geometry.make_valid] as a method on any
+`Geometry` or `GeometryArray`. [`validate()`][gometry.Geometry.validate]
+returns a structured [`ValidationReport`][gometry.ValidationReport] with
+`.is_valid`, `.reason`, and `.location`, where Shapely splits the job across
+`is_valid`, `explain_validity`, and `make_valid`.
 
 === "Shapely"
 
@@ -53,7 +54,7 @@ job across `is_valid`, `explain_validity`, and `make_valid`.
     print("valid:", bowtie.is_valid)
     report = bowtie.validate()
     print("reason:", report.reason)
-    fixed = bowtie.repair()
+    fixed = bowtie.make_valid()
     print("repaired:", fixed.geometry_type, "| now valid:", fixed.is_valid)
     ```
 
@@ -170,8 +171,8 @@ object to construct, cache, or reuse.
     print("bounds:", [round(v) for v in gm.crs_transform_bounds(4326, 3857, (20, 51, 22, 53))])
     ```
 
-Scalar inputs return a tuple; bulk inputs return one row-major `(N, 2)` / `(N, 3)`
-NumPy matrix. `transform_bounds` takes the bounds as one `(minx, miny, maxx, maxy)`
+Scalar inputs return a tuple `(x, y)` / `(x, y, z)`; bulk inputs return a tuple
+of read-only 1D `float64` [NumPy](https://numpy.org/) arrays `(xs, ys)` / `(xs, ys, zs)`. `transform_bounds` takes the bounds as one `(minx, miny, maxx, maxy)`
 tuple and accepts a `densify=` count for curved CRS edges. To pick a working
 projection without hand-choosing a UTM zone, ask
 [`geom.estimate_local_crs()`][gometry.Geometry.estimate_local_crs]. When every
@@ -269,28 +270,27 @@ range to adapt refinement through the same operation.
 
 ### Cell-set algebra
 
-Every grid family exposes its own prefixed `union` / `intersection` /
-`difference` functions (`h3_*`, `s2_*`, `geohash_*`, `tile_*`). `CellArray`s
-also carry `compact()` / `uncompact(...)` for multi-resolution
-rollups. Family algebra preserves hierarchy-aware behavior that plain Python
-`set`s do not.
+[`CellArray`][gometry.CellArray] provides hierarchy-aware set algebra across all
+four grids via [`union`][gometry.CellArray.union] (`|`),
+[`intersection`][gometry.CellArray.intersection] (`&`), and
+[`difference`][gometry.CellArray.difference] (`-`), alongside
+[`compact()`][gometry.CellArray.compact] /
+[`uncompact(...)`][gometry.CellArray.uncompact] for multi-resolution rollups.
+Missing (`None`) rows are skipped automatically, preserving hierarchy-aware
+behavior that plain Python `set`s do not.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
 a = gm.s2_cover(gm.box(0.0, 0.0, 2.0, 2.0, crs=4326), level=8)
 b = gm.s2_cover(gm.box(1.0, 1.0, 3.0, 3.0, crs=4326), level=8)
-a_present = [cell for cell in a if cell is not None]
-b_present = [cell for cell in b if cell is not None]
-shared = gm.s2_intersection(a_present, b_present)
+shared = a & b
 rollup = shared.compact()
 print("shared S2 cells:", len(shared), "compacted:", len(rollup))
 
 h3_a = gm.h3_cover(gm.box(0.0, 0.0, 2.0, 2.0, crs=4326), resolution=5)
 h3_b = gm.h3_cover(gm.box(1.0, 1.0, 3.0, 3.0, crs=4326), resolution=5)
-h3_a_present = [cell for cell in h3_a if cell is not None]
-h3_b_present = [cell for cell in h3_b if cell is not None]
-combined = gm.h3_union(h3_a_present, h3_b_present)
+combined = h3_a | h3_b
 print("combined H3 cells:", len(combined))
 ```
 
@@ -303,7 +303,7 @@ compact/uncompact operations.
 
 ## Coming from rtree & STRtree
 
-rtree, Shapely's `STRtree`, and GeoPandas `sjoin` all accelerate spatial
+rtree, Shapely's `STRtree`, and [GeoPandas](https://geopandas.org/) `sjoin` all accelerate spatial
 predicates with a bounding-box prefilter. **Shapely 2.x and GeoPandas already
 refine exactly** when you pass a predicate (`STRtree.query(..., predicate=...)`,
 `sjoin(..., predicate=...)`); rtree's `intersection` path is bbox-only
@@ -428,16 +428,16 @@ GeoPandas) remain adjacent; gometry is the geometry engine they use.
 
 | Package | What it does | gometry surface for the same workflow |
 | --- | --- | --- |
-| `shapely` | planar geometry, predicates, overlay | the whole geometry surface — [`gm.Point`][gometry.Point], [`geom.buffer(...)`][gometry.Geometry.buffer], [`gm.intersection`][gometry.intersection], [`gm.contains`][gometry.contains], … |
-| `pyproj` | CRS transforms, projection | [`geom.to_crs`][gometry.Geometry.to_crs], [`gm.CRS`][gometry.CRS], [`gm.crs_transform`][gometry.crs_transform] |
-| `geographiclib` | geodesic & rhumb solutions | Use `path='rhumb'` with [`gm.distance`][gometry.distance] for point distance, [`gm.bearing`][gometry.bearing], `point.destination`, [`gm.point_between`][gometry.point_between], or [`geom.segmentize(..., path='rhumb')`][gometry.Geometry.segmentize] for constant-bearing routes. `path='geodesic'` on `segmentize` samples the shortest ellipsoidal route. |
-| `pyclipper` | polygon buffer / offset / clip | `Geometry.buffer`, [`Geometry.offset_curve`][gometry.Geometry.offset_curve], [`gm.intersection`][gometry.intersection] with [`gm.box`][gometry.box], the overlay ops |
-| `pygeohash` family | geohash encode/decode | [`gm.GeohashCell`][gometry.GeohashCell], [`cell.polygon`][gometry.Cell.polygon], [`gm.geohash_cover(geom, ...)`][gometry.geohash_cover] |
-| `haversine` | point-to-point distance | [`gm.distance(a, b)`][gometry.distance] on a geographic CRS ([ellipsoidal geodesic](https://geographiclib.sourceforge.io/), not the haversine sphere) |
-| `polyline` | Google encoded polyline | [`gm.from_polyline`][gometry.from_polyline], [`Geometry.to_polyline`][gometry.Geometry.to_polyline] |
-| `mercantile` | XYZ tiles / quadkeys | [`gm.Tile`][gometry.Tile], [`gm.tile_cover(geom, ...)`][gometry.tile_cover] |
-| `s2sphere` | S2 cells & coverings | `gm.s2_*`, [`gm.s2_cover(geom, ...)`][gometry.s2_cover] |
-| `h3` | H3 hexagonal cells | `gm.h3_*`, [`gm.h3_cover(geom, ...)`][gometry.h3_cover] |
-| `openlocationcode` | plus codes | [`gm.pluscode_encode`][gometry.pluscode_encode], [`gm.pluscode_polygon`][gometry.pluscode_polygon], [`gm.pluscode_shorten`][gometry.pluscode_shorten]/`recover` |
-| `utm` | lat/lon ↔ UTM | [`geom.estimate_local_crs()`][gometry.Geometry.estimate_local_crs] + `geom.to_crs(...)` |
-| `rtree` / Shapely `STRtree` | bounding-box index | [`gm.SpatialIndex`][gometry.SpatialIndex], [`gm.join`][gometry.join] |
+| [`shapely`](https://shapely.readthedocs.io/) | planar geometry, predicates, overlay | the whole geometry surface — [`gm.Point`][gometry.Point], [`geom.buffer(...)`][gometry.Geometry.buffer], [`gm.intersection`][gometry.intersection], [`gm.contains`][gometry.contains], … |
+| [`pyproj`](https://pyproj4.github.io/pyproj/) | CRS transforms, projection | [`geom.to_crs`][gometry.Geometry.to_crs], [`gm.CRS`][gometry.CRS], [`gm.crs_transform`][gometry.crs_transform] |
+| [`geographiclib`](https://geographiclib.sourceforge.io/) | geodesic & rhumb solutions | Use `path='rhumb'` with [`gm.distance`][gometry.distance] for point distance, [`gm.bearing`][gometry.bearing], `point.destination`, [`gm.point_between`][gometry.point_between], or [`geom.segmentize(..., path='rhumb')`][gometry.Geometry.segmentize] for constant-bearing routes. `path='geodesic'` on `segmentize` samples the shortest ellipsoidal route. |
+| [`pyclipper`](https://github.com/fonttools/pyclipper) | polygon buffer / offset / clip | `Geometry.buffer`, [`Geometry.offset_curve`][gometry.Geometry.offset_curve], [`gm.intersection`][gometry.intersection] with [`gm.box`][gometry.box], the overlay ops |
+| [`pygeohash`](https://github.com/wdm0006/pygeohash) family | geohash encode/decode | [`gm.GeohashCell`][gometry.GeohashCell], [`cell.polygon`][gometry.Cell.polygon], [`gm.geohash_cover(geom, ...)`][gometry.geohash_cover] |
+| [`haversine`](https://github.com/mapado/haversine) | point-to-point distance | [`gm.distance(a, b)`][gometry.distance] on a geographic CRS ([ellipsoidal geodesic](https://geographiclib.sourceforge.io/), not the haversine sphere) |
+| [`polyline`](https://github.com/frederickjansen/polyline) | Google encoded polyline | [`gm.from_polyline`][gometry.from_polyline], [`Geometry.to_polyline`][gometry.Geometry.to_polyline] |
+| [`mercantile`](https://mercantile.readthedocs.io/) | XYZ tiles / quadkeys | [`gm.Tile`][gometry.Tile], [`gm.tile_cover(geom, ...)`][gometry.tile_cover] |
+| [`s2sphere`](https://s2sphere.readthedocs.io/) | S2 cells & coverings | `gm.s2_*`, [`gm.s2_cover(geom, ...)`][gometry.s2_cover] |
+| [`h3`](https://uber.github.io/h3-py/) | H3 hexagonal cells | `gm.h3_*`, [`gm.h3_cover(geom, ...)`][gometry.h3_cover] |
+| [`openlocationcode`](https://github.com/google/open-location-code) | plus codes | [`gm.pluscode_encode`][gometry.pluscode_encode], [`gm.pluscode_polygon`][gometry.pluscode_polygon], [`gm.pluscode_shorten`][gometry.pluscode_shorten]/`recover` |
+| [`utm`](https://github.com/Turbo87/utm) | lat/lon ↔ UTM | [`geom.estimate_local_crs()`][gometry.Geometry.estimate_local_crs] + `geom.to_crs(...)` |
+| [`rtree`](https://rtree.readthedocs.io/) / Shapely `STRtree` | bounding-box index | [`gm.SpatialIndex`][gometry.SpatialIndex], [`gm.join`][gometry.join] |

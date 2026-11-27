@@ -1,5 +1,5 @@
 site_name: gometry
-site_description: A geospatial engine for Python, written in Rust. Geometry, geodesy, CRS, and H3/S2 grids with no GEOS, GDAL, or system PROJ to install.
+site_description: A geospatial engine for Python, written in Rust. Self-contained wheels with bundled PROJ for geometry, geodesy, CRS, and H3/S2 grids — no system C libraries to install.
 site_url: https://gometry.monicz.dev/
 repo_url: https://github.com/Zaczero/pkgs/tree/main/gometry
 repo_name: Zaczero/pkgs
@@ -104,6 +104,7 @@ plugins:
             docstring_options:
               warn_unknown_params: false
             allow_inspection: false
+            line_length: 80
             show_source: false
             show_root_heading: true
             show_root_full_path: false
@@ -161,8 +162,8 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Get started:
-    - Quickstart: quickstart.md
     - Installation: installation.md
+    - Quickstart: quickstart.md
     - The mental model: mental-model.md
     - Migrating:
       - migrating/index.md
@@ -205,7 +206,7 @@ nav:
       - Geometry: api/geometry.md
       - Geometry types: api/geometry-types.md
       - GeometryArray: api/geometry-array.md
-      - Coordinates, parts & groups: api/coordinates.md
+      - Coordinates, parts & list arrays: api/coordinates.md
     - Features & attributes: api/features.md
     - CRS: api/crs.md
     - Grids & geocodes:

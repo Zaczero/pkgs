@@ -41,12 +41,13 @@ for payload in payloads:
 
 ```
 
-Validate topology with [`geom.validate()`][gometry.Geometry.validate] / [`arr.is_valid`][gometry.GeometryArray.is_valid], and call [`repair()`][gometry.Geometry.repair]
+Validate topology with [`geom.validate()`][gometry.Geometry.validate] / [`arr.is_valid`][gometry.GeometryArray.is_valid], and call [`make_valid()`][gometry.Geometry.make_valid]
 where the workflow accepts repaired shapes.
 
 ## Ingress threat model
 
-gometry is an ordinary native extension (like pyarrow, numpy, or polars), not a
+gometry is an ordinary native extension (like [PyArrow](https://arrow.apache.org/docs/python/),
+[NumPy](https://numpy.org/), or [Polars](https://pola.rs/)), not a
 sandbox. Its ingress boundaries validate the structures they consume: for
 example, Arrow offsets and validity, buffer spans, and supported encoding
 shapes are checked before decoding. These checks reject malformed structure;
@@ -78,7 +79,7 @@ generated-output cap, [`ResourceLimitError.code`][gometry.ResourceLimitError.cod
 `'output_limit'` for that refusal. A bounded exact search may return
 `code == 'work_limit'` when it stops before certification; that does not prove
 no acceptable result exists.
-An `OverflowError` with `code == 'output_unrepresentable'` means the operation
+A [`RepresentabilityError`][gometry.RepresentabilityError] (subclass of `OverflowError`) with `code == 'output_unrepresentable'` means the operation
 could not represent its result while preserving the required topology. None of
 these operation-specific errors is a general CPU deadline or a global resource
 guarantee.
@@ -86,7 +87,7 @@ guarantee.
 Syntactically valid geometry can still exhaust CPU or memory through enormous
 payloads, vertex counts, feature collections, or expensive topology. Run hostile
 or multi-tenant workloads in a process with OS memory/CPU limits and a timeout.
-Treat [`repair`][gometry.Geometry.repair], overlay, validation, and exact spatial refinement as potentially
+Treat [`make_valid`][gometry.Geometry.make_valid], overlay, validation, and exact spatial refinement as potentially
 expensive work after a successful parse.
 Python thread timeouts are not hard isolation.
 
@@ -111,4 +112,4 @@ metadata. Security fixes ship in a normal release;
 ## See also
 
 - [Errors & exceptions](../guide/errors.md) — [`ParseError`][gometry.ParseError], [`InvalidGeometryError`][gometry.InvalidGeometryError], structured attrs.
-- [Validation & repair](../guide/validation.md) — [`validate`][gometry.Geometry.validate] / [`repair`][gometry.Geometry.repair] at the boundary.
+- [Validation & repair](../guide/validation.md) — [`validate`][gometry.Geometry.validate] / [`make_valid`][gometry.Geometry.make_valid] at the boundary.

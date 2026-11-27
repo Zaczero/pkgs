@@ -17,6 +17,7 @@
 
 <p align="center">
   <a href="https://gometry.monicz.dev/">Documentation</a> ·
+  <a href="https://gometry.monicz.dev/installation/">Installation</a> ·
   <a href="https://gometry.monicz.dev/quickstart/">Quickstart</a> ·
   <a href="https://gometry.monicz.dev/guide/">User guide</a> ·
   <a href="https://gometry.monicz.dev/api/">API reference</a> ·
@@ -25,16 +26,18 @@
 
 ---
 
-- **One package for a specialist stack** — geometry, CRS transforms, H3/S2,
-  geohash/tile keys, and spatial indexing, with no GEOS, no GDAL, and no system
-  PROJ
+- **One package for a specialist stack** — self-contained wheels with bundled
+  [PROJ](https://proj.org/) for geometry, CRS transforms,
+  [H3](https://h3geo.org/)/[S2](https://s2geometry.io/), geohash/tile keys,
+  and spatial indexing — no system C libraries to install
 - **The CRS decides the measure** — ellipsoidal chart-edge measures and
   point-to-point geodesics on a geographic CRS, native linear units on a
   projected one, raw coordinate units without one. See the
   [CRS, units & measurement guide](https://gometry.monicz.dev/guide/crs/)
 - **Vectorized in Rust** — predicates, overlays, buffering, geodesics, and
-  coverage run as batched kernels over packed buffers and return NumPy arrays.
-  The same names work on a `Geometry` or on a Rust-owned `GeometryArray`
+  coverage run as batched kernels over packed buffers and return
+  [NumPy](https://numpy.org/) arrays. The same names work on a `Geometry` or on
+  a Rust-owned `GeometryArray`
 - **Exchange data** — [GeoArrow](https://geoarrow.org/)
   packed arrays for homogeneous XY/XYZ/XYM/XYZM geometries, WKB fallback for
   mixed types, WKT/WKB/EWKB/GeoJSON codecs, and
@@ -49,7 +52,7 @@
   structured exception hierarchy
 - **Apache-2.0 OR MIT** · [Python compatibility](https://gometry.monicz.dev/about/compatibility/)
 
-## Install
+## Installation
 
 ```bash
 uv add gometry # or: pip install gometry
@@ -57,12 +60,15 @@ uv add gometry # or: pip install gometry
 
 On x86_64, wheels require an x86-64-v2 CPU (roughly 2009 or newer); arm64
 wheels target native arm64. The [installation guide](https://gometry.monicz.dev/installation/)
-covers requirements and extras for Arrow, pandas, Polars, GeoPandas, and notebook maps.
+covers requirements and extras for [PyArrow](https://arrow.apache.org/docs/python/),
+[pandas](https://pandas.pydata.org/), [Polars](https://pola.rs/),
+[GeoPandas](https://geopandas.org/), and [lonboard](https://developmentseed.org/lonboard/)
+notebook maps.
 
 ## gometry in action
 
 One `area` call, two answers: the geometry carries `crs=4326`, so it measures
-ellipsoidal **square metres** along its straight chart edges, and
+ellipsoidal **square meters** along its straight chart edges, and
 `unit='planar'` drops to raw coordinate units.
 
 ```python
@@ -90,9 +96,9 @@ print(type(mask).__name__, mask.tolist())  # ndarray [True, False]
 
 ## Benchmarks
 
-For 1,000 bounding-box candidate queries, gometry is 1.15× faster than Shapely
-with 1,000 indexed polygons, 1.29× faster with 5,000, and 1.51× faster with
-10,000.
+For 1,000 bounding-box candidate queries, gometry is 1.15× faster than
+[Shapely](https://shapely.readthedocs.io/) with 1,000 indexed polygons, 1.29×
+faster with 5,000, and 1.51× faster with 10,000.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-spatial-index-cardinality-dark.svg">
@@ -106,13 +112,13 @@ These are candidate queries, before exact predicate refinement.
 
 | Instead of | use |
 |---|---|
-| Shapely geometry, predicates, overlays, constructive ops | `gm.Point/box/...`, `gm.contains(a, b)`, `geom.buffer(...)` |
-| pyproj transforms and CRS introspection | `geom.to_crs(...)`, `gm.CRS(...)`, `gm.crs_*` |
-| geographiclib / haversine geodesy | CRS-aware ellipsoidal chart-edge `area`/`length`, geodesic point-to-point `distance`, `gm.bearing(..., path='rhumb')` / `point.destination(..., path='rhumb')` |
-| h3-py, s2sphere | `gm.h3_cover(geom, ...)`, fixed `gm.s2_cover(geom, level=...)` or adaptive `gm.s2_cover(geom, target_cells=...)`, typed cell arrays |
-| pygeohash, mercantile | `gm.geohash_cover(geom, ...)` / `gm.tile_cover(geom, ...)` |
-| rtree | `gm.SpatialIndex(values)` with exact-predicate refinement |
-| polyline, openlocationcode | `gm.from_polyline(...)`, `gm.pluscode_*` |
+| [Shapely](https://shapely.readthedocs.io/) geometry, predicates, overlays, constructive ops | `gm.Point/box/...`, `gm.contains(a, b)`, `geom.buffer(...)` |
+| [pyproj](https://pyproj4.github.io/pyproj/) transforms and CRS introspection | `geom.to_crs(...)`, `gm.CRS(...)`, `gm.crs_*` |
+| [GeographicLib](https://geographiclib.sourceforge.io/) / [haversine](https://github.com/mapado/haversine) geodesy | CRS-aware ellipsoidal chart-edge `area`/`length`, geodesic point-to-point `distance`, `gm.bearing(..., path='rhumb')` / `point.destination(..., path='rhumb')` |
+| [h3-py](https://uber.github.io/h3-py/), [s2sphere](https://s2sphere.readthedocs.io/) | `gm.h3_cover(geom, ...)`, fixed `gm.s2_cover(geom, level=...)` or adaptive `gm.s2_cover(geom, target_cells=...)`, typed cell arrays |
+| [pygeohash](https://github.com/wdm0006/pygeohash), [Mercantile](https://mercantile.readthedocs.io/) | `gm.geohash_cover(geom, ...)` / `gm.tile_cover(geom, ...)` |
+| [rtree](https://rtree.readthedocs.io/) | `gm.SpatialIndex(values)` with exact-predicate refinement |
+| [polyline](https://github.com/frederickjansen/polyline), [openlocationcode](https://github.com/google/open-location-code) | `gm.from_polyline(...)`, `gm.pluscode_*` |
 
 See the [migration guide](https://gometry.monicz.dev/migrating/) for symbol-level
 mappings.

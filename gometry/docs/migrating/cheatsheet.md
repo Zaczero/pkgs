@@ -14,7 +14,7 @@ defaults, units, errors, and output shapes, see:
 Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 `idx = gm.SpatialIndex(...)`.
 
-## Shapely
+## [Shapely](https://shapely.readthedocs.io/)
 
 ### Construction
 
@@ -43,7 +43,7 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 | — | [`geom.epoch`][gometry.Geometry.epoch] | |
 | `geom.crs` (n/a in Shapely) | [`geom.crs`][gometry.Geometry.crs] | |
 | `shapely.get_coordinates(geom)` | [`geom.coords`][gometry.Geometry.coords] (`list(...)`, `.x`/`.y`, `.row_index`) | Use `np.asarray(view, dtype=np.float64)` for the flat matrix; `view.row_index` maps array coordinates to source rows. |
-| `get_parts(...)` | [`geom.parts`][gometry.Geometry.parts] | A scalar gives a sequence view; an array gives row-preserving `Groups`. |
+| `get_parts(...)` | [`geom.parts`][gometry.Geometry.parts] | A scalar gives a sequence view; an array gives row-preserving [`ListArray`][gometry.ListArray]. |
 | `get_rings(...)` | [`polygon.exterior`][gometry.Polygon.exterior] / [`polygon.interiors`][gometry.Polygon.interiors] | These expose stored shell and hole rings. For a MultiPolygon, inspect each polygon in `geom.parts`; use [`geom.boundary()`][gometry.Geometry.boundary] for the topological boundary of occupied support. |
 | `str(geom)` / `f"{geom:.2f}"` / `f"{geom:x}"` | same | WKT text; `.Nf`/`.Ng` round for display, `x`/`X` hex WKB. |
 | `bool(geom)` | same | Falsy when empty. |
@@ -105,7 +105,7 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 | `delaunay_triangles(g)` | `g.triangulate(method='delaunay')` | Use `method='constrained'` for constrained edges or `method='earcut'` for polygon interiors. |
 | Voronoi diagram output | [`g.voronoi()`][gometry.Geometry.voronoi] / `g.voronoi(output='edges')` | Use the `output` keyword to select cells or internal edges. |
 | `shapely.ops.polygonize(...)` / `shapely.ops.polygonize_full(...)` | [`gm.polygonize_all(values)`][gometry.polygonize_all], with `diagnostics=True` for pooled cut edges, dangles, and invalid rings; `array.polygonize()` for independent rows | The pooled function accepts a `GeometryArray` directly and pools its present rows; see [geographic diagnostic semantics](../guide/constructive.md#polygonize-diagnostics). |
-| `build_area(...)` (GEOS) | `(...).build_area()` | Even-odd fill; unlike `polygonize`. |
+| `build_area(...)` ([GEOS](https://libgeos.org/)) | `(...).build_area()` | Even-odd fill; unlike `polygonize`. |
 | `node(...)` (GEOS 3.7+) | `(...).node()` | Noded linework as `MultiLineString`. |
 | `line_merge(...)` | `(...).line_merge()` | |
 | `shared_paths(...)` | [`gm.shared_paths(...)`][gometry.shared_paths] | |
@@ -125,7 +125,7 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 | `line.interpolate(d)` | `line.line_interpolate(d)` | |
 | `line.project(pt)` | `line.line_locate(pt)` | |
 | `substring(line, a, b)` | `line.line_substring(a, b)` | |
-| `split(geom, splitter)` | [`gm.split(geom, splitter)`][gometry.split] | Binary free function; array line inputs return one `Groups` row per source line. |
+| `split(geom, splitter)` | [`gm.split(geom, splitter)`][gometry.split] | Binary free function; array line inputs return one [`ListArray`][gometry.ListArray] row per source line. |
 
 ### Validation, repair, precision
 
@@ -133,7 +133,7 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 |---|---|---|
 | `geom.is_valid` | [`geom.is_valid`][gometry.Geometry.is_valid] | Unchanged; [`geom.validate()`][gometry.Geometry.validate] adds the reason/location. |
 | `explain_validity(geom)` | `report.reason` / `report.location` | |
-| `make_valid(geom)` | [`geom.repair()`][gometry.Geometry.repair] | |
+| `make_valid(geom)` | [`geom.make_valid()`][gometry.Geometry.make_valid] | |
 | `set_precision(g, grid_size)` | [`geom.snap_to_grid(grid_size=..., repair=...)`][gometry.Geometry.snap_to_grid] | Closest fixed-grid snap. `grid_size` must be positive and finite; unlike `coverage_clean(grid_size=0)`, zero is invalid. Optional `repair=`. JTS-style snap-rounding precision models are not supported. |
 | — | [`geom.quantize(precision)`][gometry.Geometry.quantize] | Decimal-place rounding of coordinates (different model from `set_precision`). |
 | `require(...)` at boundary | [`gm.require(obj, crs=..., axes=...)`][gometry.require] | Storage contract. |
@@ -149,7 +149,7 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 | EWKB | `gm.from_wkb(b)` / `g.to_wkb(include_srid=True)` |
 | [WKT](https://www.ogc.org/standard/sfa/) `from_wkt(s)` / `to_wkt(g)` | [`gm.from_wkt(s)`][gometry.from_wkt] / `g.to_wkt()` |
 | [GeoJSON](https://datatracker.ietf.org/doc/html/rfc7946) | `gm.from_geojson(obj)` / `g.to_geojson()` |
-| GeoJSON features w/ attributes | [`gm.from_geojson(fc)`][gometry.from_geojson] → validated [`Features`][gometry.Features] record; serialize it with [`Features.__geo_interface__`](../ecosystem/text-formats.md#features__geo_interface__), or use [`gm.to_feature_collection(geoms, properties=..., ids=...)`][gometry.to_feature_collection] for separate columns |
+| GeoJSON features w/ attributes | [`gm.from_geojson(fc)`][gometry.from_geojson] → validated [`Features`][gometry.Features] record; serialize it with [`Features.to_geojson()`][gometry.Features.to_geojson], [`Feature.to_geojson()`][gometry.Feature.to_geojson], or [`Features.__geo_interface__`](../ecosystem/text-formats.md#features__geo_interface__) |
 | `geom.__geo_interface__` | [`geom.__geo_interface__`](../ecosystem/text-formats.md#__geo_interface__) |
 | [GeoArrow](https://geoarrow.org/) | [`gm.from_arrow(obj)`][gometry.from_arrow] / [`geom.to_arrow()`][gometry.Geometry.to_arrow] |
 | `shapely.to_wkb(Point(...))` / `shapely.to_wkb(box(...))` | [`gm.Point(x, y).to_wkb(precision=...)`][gometry.Geometry.to_wkb] / `gm.box(...).to_wkb(include_srid=..., precision=...)` |
@@ -171,7 +171,7 @@ for coordinate exports without changing the geometry.
 | `tree.query_nearest(g, exclusive=True)` | `idx.nearest(g, exclusive=True)` | skip self-matches |
 | `prepare(g)` + predicate | `gm.<predicate>(g, geom)` or `idx.query(g, predicate=...)` | A geometry indexes itself once it is probed repeatedly. |
 
-## pyproj
+## [pyproj](https://pyproj4.github.io/pyproj/)
 
 | pyproj | gometry | Notes |
 |---|---|---|
@@ -210,7 +210,7 @@ for coordinate exports without changing the geometry.
 | geographic meter buffer | `point.buffer(meters)` on a geographic CRS (local-projection approximation) | |
 | non-WGS 84 ellipsoid | The same calls on points in that geographic CRS, e.g. `gm.Point(lon, lat, crs=4230)`; [`geom.area`][gometry.Geometry.area] / [`geom.length`][gometry.Geometry.length] likewise | |
 
-## h3-py
+## [h3-py](https://uber.github.io/h3-py/)
 
 | h3-py | gometry | Notes |
 |---|---|---|
@@ -220,7 +220,7 @@ for coordinate exports without changing the geometry.
 | `compact_cells` / `uncompact_cells` | `cells.compact()` / `cells.uncompact(r)` | |
 | per-point membership | [`gm.covers(geom, points)`][gometry.covers] | |
 
-## s2sphere
+## [s2sphere](https://s2sphere.readthedocs.io/)
 
 | s2sphere | gometry | Notes |
 |---|---|---|
@@ -228,11 +228,11 @@ for coordinate exports without changing the geometry.
 | `Cell(cell_id)` boundary | [`cell.polygon`][gometry.Cell.polygon] / [`cells.polygon`][gometry.CellArray.polygon] | |
 | `RegionCoverer().get_covering(region)` | [`gm.s2_cover(geom, ...)`][gometry.s2_cover] | `target_cells` guides refinement; `max_cells` is the hard output cap. |
 | `RegionCoverer(min_level=L, max_level=L).get_covering(region)` | [`gm.s2_cover(geom, level=L, max_cells=...)`][gometry.s2_cover] | The requested level is never coarsened. |
-| `CellUnion` set ops | [`gm.s2_union(a, b)`][gometry.s2_union] / [`gm.s2_intersection(a, b)`][gometry.s2_intersection] / [`gm.s2_difference(a, b)`][gometry.s2_difference] | |
+| `CellUnion` set ops | [`a.union(b)`][gometry.CellArray.union] (`a \| b`) / [`a.intersection(b)`][gometry.CellArray.intersection] (`a & b`) / [`a.difference(b)`][gometry.CellArray.difference] (`a - b`) | |
 | `CellUnion.normalize()` / expand | `cells.compact()` / `cells.uncompact(level)` | |
 | geometry membership | [`gm.covers(geometry, probe)`][gometry.covers] | |
 
-## rtree / STRtree / GeoPandas
+## [rtree](https://rtree.readthedocs.io/) / STRtree / [GeoPandas](https://geopandas.org/)
 
 | Old | gometry | Notes |
 |---|---|---|
@@ -243,7 +243,7 @@ for coordinate exports without changing the geometry.
 | `STRtree(geoms)` | `gm.SpatialIndex(geoms)` | |
 | `geopandas.sjoin(a, b, predicate=...)` | [`gm.join(a, b, predicate=...)`][gometry.join] | |
 
-## python-geohash / pygeohash
+## python-geohash / [pygeohash](https://github.com/wdm0006/pygeohash)
 
 | Old | gometry | Notes |
 |---|---|---|
@@ -253,18 +253,18 @@ for coordinate exports without changing the geometry.
 | `geohash.neighbors(token)` | [`cell.neighbors`][gometry.Cell.neighbors] | 8-neighborhood, seam-wrapping. |
 | coverage of a polygon | [`gm.geohash_cover(geom, precision=p)`][gometry.geohash_cover] | |
 
-## mercantile
+## [Mercantile](https://mercantile.readthedocs.io/)
 
 | mercantile | gometry | Notes |
 |---|---|---|
-| `mercantile.tile(lng, lat, zoom)` | [`gm.Tile(lon=lng, lat=lat, zoom=z)`][gometry.Tile] | Typed `Tile` with `.zoom/.x/.y`. |
+| `mercantile.tile(lng, lat, zoom)` | [`gm.Tile(lng, lat, zoom=z)`][gometry.Tile] | Typed `Tile` with `.zoom/.x/.y`; positional `(lon, lat)` and keyword-only `zoom=`. |
 | `mercantile.quadkey(tile)` | `tile.token` | |
 | `mercantile.quadkey_to_tile(qk)` | `gm.Tile(qk)` | |
 | `mercantile.bounds(tile)` | `tile.polygon.bounds` | Tile footprint bounds. |
 | `mercantile.parent/children(tile)` | `tile.parent()` / `tile.children()` | |
 | `mercantile.tiles(*bbox, zooms)` | [`gm.tile_cover(geom, zoom=z)`][gometry.tile_cover] | |
 
-## polyline / openlocationcode / OSM shortlink
+## [polyline](https://github.com/frederickjansen/polyline) / [openlocationcode](https://github.com/google/open-location-code) / OSM shortlink
 
 | Old | gometry | Notes |
 |---|---|---|
@@ -275,9 +275,9 @@ for coordinate exports without changing the geometry.
 | `shorten` / `recoverNearest` | [`gm.pluscode_shorten`][gometry.pluscode_shorten] / [`gm.pluscode_recover`][gometry.pluscode_recover] | |
 | OSM `ShortLink.encode/decode` | [`gm.osm_shortlink_encode`][gometry.osm_shortlink_encode] / [`gm.osm_shortlink_location`][gometry.osm_shortlink_location] | Legacy `@` accepted. |
 
-## scikit-learn / scipy clustering
+## [scikit-learn](https://scikit-learn.org/) / [SciPy](https://scipy.org/) clustering
 
 | Old | gometry | Notes |
 |---|---|---|
-| `DBSCAN(...).fit(coords)` / k-means / hierarchical clustering | feed `np.asarray(geom.coords, dtype=np.float64)` (or `.coords.x`/`.y`) to scikit-learn / scipy | gometry stays a geometry engine; cluster in coordinate space via NumPy handoff. |
-| scattered-data interpolation (IDW, kriging, …) | scipy / scikit-gstat over `np.asarray(geom.coords, dtype=np.float64)` | Project to a suitable CRS first when planar XY is wrong. |
+| `DBSCAN(...).fit(coords)` / k-means / hierarchical clustering | feed `np.asarray(geom.coords, dtype=np.float64)` (or `.coords.x`/`.y`) to scikit-learn / SciPy | gometry stays a geometry engine; cluster in coordinate space via [NumPy](https://numpy.org/) handoff. |
+| scattered-data interpolation (IDW, kriging, …) | SciPy / scikit-gstat over `np.asarray(geom.coords, dtype=np.float64)` | Project to a suitable CRS first when planar XY is wrong. |

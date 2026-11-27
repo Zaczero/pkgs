@@ -1,5 +1,5 @@
 ---
-description: Install gometry from PyPI — NumPy is required, with no system GEOS, GDAL, or PROJ installation.
+description: Install gometry from PyPI — self-contained wheels with bundled PROJ, NumPy core dependency, and optional Arrow and DataFrame extras.
 ---
 
 # Installation
@@ -24,8 +24,8 @@ Install gometry from PyPI on CPython 3.11–3.15, including free-threaded CPytho
 | Requirement | Detail |
 |---|---|
 | Python | See the [supported runtimes and wheel families](about/compatibility.md#runtime-and-platform-matrix). |
-| Runtime dependencies | **NumPy.** `typing-extensions>=4.15` is also installed when Python is below 3.15. |
-| System libraries | No GEOS, GDAL, or system PROJ. |
+| Runtime dependencies | **[NumPy](https://numpy.org/).** `typing-extensions>=4.15` is also installed when Python is below 3.15. |
+| Self-contained wheels | Bundles [PROJ](https://proj.org/) and its CRS resources — no system C libraries to install. |
 | CPU | **x86_64: x86-64-v2** (roughly 2009 or newer); **arm64: native arm64.** |
 
 On x86_64, importing a wheel checks detectable baseline features before loading
@@ -33,7 +33,7 @@ the native extension. If required features are missing, `ImportError` names
 them and recommends an x86-64-v2-capable CPU. When the operating system cannot
 report CPU features, the check does not block import.
 
-Wheels bundle PROJ and its CRS resources. To add regional transformation grids,
+Wheels bundle PROJ and its CRS database. To add regional transformation grids,
 see [Transformation resources](guide/crs.md#transformation-resources).
 Linux wheels cover both glibc and musl systems, including Alpine with musl 1.2
 or newer. Optional integrations can require source builds when their dependencies
@@ -46,11 +46,11 @@ needed.
 
 | Extra | Purpose |
 |---|---|
-| `arrow` | [`to_arrow`][gometry.Geometry.to_arrow] / [`gm.from_arrow`][gometry.from_arrow] pyarrow materialization |
-| `pandas` | concrete extension storage via [`arr.to_pandas()`][gometry.GeometryArray.to_pandas] / [`gm.from_pandas()`][gometry.from_pandas] |
-| `polars` | WKB/EWKB Binary Series via [`arr.to_polars()`][gometry.GeometryArray.to_polars] / [`gm.from_polars()`][gometry.from_polars] |
-| `geopandas` | vectorized `GeoSeries` / `GeoDataFrame` conversion |
-| `viz` | [`gm.explore`][gometry.explore] + lonboard notebook previews |
+| `arrow` | [`to_arrow`][gometry.Geometry.to_arrow] / [`gm.from_arrow`][gometry.from_arrow] [PyArrow](https://arrow.apache.org/docs/python/) materialization and [GeoParquet](https://geoparquet.org/) I/O |
+| `pandas` | concrete extension storage via [`arr.to_pandas()`][gometry.GeometryArray.to_pandas], [`features.to_pandas()`][gometry.Features.to_pandas], and [`gm.from_pandas()`][gometry.from_pandas] for [pandas](https://pandas.pydata.org/) |
+| `polars` | WKB/EWKB Binary Series and DataFrames via [`arr.to_polars()`][gometry.GeometryArray.to_polars], [`features.to_polars()`][gometry.Features.to_polars], and [`gm.from_polars()`][gometry.from_polars] for [Polars](https://pola.rs/) |
+| `geopandas` | vectorized `GeoSeries` / `GeoDataFrame` conversion for [GeoPandas](https://geopandas.org/) via [`to_geopandas`][gometry.to_geopandas] and [`Features.to_geopandas`][gometry.Features.to_geopandas] |
+| `viz` | [`gm.explore`][gometry.explore] + [lonboard](https://developmentseed.org/lonboard/) notebook previews |
 
 <span id="the-arrow-extra"></span>
 
@@ -72,8 +72,31 @@ Geometry objects also expose Arrow PyCapsules without PyArrow installed.
 [Arrow & storage](ecosystem/arrow.md) covers both interfaces.
 
 <span id="verify-your-install"></span>
+
+## Verify and start coding
+
+Confirm your install and run your first geographic query:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+station = gm.Point(2.2945, 48.8584, crs=4326)
+corridor = station.buffer(500)
+print("area m²:", round(corridor.area))
+```
+
 ## Next steps
 
-- [Quickstart](quickstart.md) — find features within a station's service area.
-- [Migrating to gometry](migrating/index.md) — adapt Shapely, pyproj, H3, S2,
-  and rtree workflows.
+- **[Quickstart](quickstart.md)** — walk through a complete runnable example:
+  buffering a station, loading GeoJSON features, querying a
+  [`SpatialIndex`][gometry.SpatialIndex], and covering the area with H3 cells.
+- **[The mental model](mental-model.md)** — understand how CRS frames, planar
+  topology, and discrete grid keys fit together.
+- **[User guide](guide/index.md)** — jump straight to code examples for
+  predicates, overlays, CRS transforms, and arrays.
+- **[Migrating to gometry](migrating/index.md)** — adapt
+  [Shapely](https://shapely.readthedocs.io/),
+  [pyproj](https://pyproj4.github.io/pyproj/),
+  [h3-py](https://uber.github.io/h3-py/),
+  [s2sphere](https://s2sphere.readthedocs.io/), and
+  [rtree](https://rtree.readthedocs.io/) workflows.

@@ -34,7 +34,7 @@ For a point supplied as longitude and latitude without CRS metadata,
 `with_crs(4326)` assigns WGS 84 without changing the numbers.
 `to_crs(3857)` then transforms those coordinates to Web Mercator:
 
-```python exec="on" source="block" result="text" session="declare-transform"
+```python exec="on" source="block" result="text"
 from math import isclose
 
 import gometry as gm
@@ -293,7 +293,7 @@ explicit_closure = gm.Polygon(
 )
 
 print("unmarked ring:", ambiguous.validate().code)
-print("explicit pole closure:", explicit_closure.validate().valid)
+print("explicit pole closure:", explicit_closure.validate().is_valid)
 
 ```
 
@@ -771,7 +771,7 @@ predicates, relate, overlay,
 centroid, [`point_on_surface`][gometry.Geometry.point_on_surface], bounds,
 distance/[`dwithin`][gometry.dwithin], the
 spatial index, and validation/repair ([`is_valid`][gometry.Geometry.is_valid],
-[`validate`][gometry.Geometry.validate], [`require`][gometry.require], [`self_intersections`][gometry.Geometry.self_intersections], [`repair`][gometry.Geometry.repair], and
+[`validate`][gometry.Geometry.validate], [`require`][gometry.require], [`self_intersections`][gometry.Geometry.self_intersections], [`make_valid`][gometry.Geometry.make_valid], and
 [`snap_to_grid(..., repair=True)`][gometry.Geometry.snap_to_grid]) — interpret
 coordinates using the CRS's periodic longitude and pole identities.
 
@@ -1068,8 +1068,8 @@ without `limit`, the catalog returns every matching record.
 When you have loose coordinate arrays rather than geometries, transform them
 directly with [`gm.crs_transform`][gometry.crs_transform]. Like the geometry API it
 is always X/Y. Scalar inputs return an `(x, y)` or `(x, y, z)` tuple; bulk inputs
-return one frozen interleaved `float64` NumPy matrix with shape `(N, 2)` or
-`(N, 3)`:
+return a tuple of read-only 1D `float64` [NumPy](https://numpy.org/) arrays
+`(xs, ys)` or `(xs, ys, zs)`:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -1077,8 +1077,8 @@ import gometry as gm
 x, y = gm.crs_transform(4326, 3857, 21.0, 52.0)
 print("3857:", round(x), round(y))
 
-xy = gm.crs_transform(4326, 3857, [21.0, 22.0], [52.0, 53.0])
-print("bulk x:", [round(v) for v in xy[:, 0]])
+xs, ys = gm.crs_transform(4326, 3857, [21.0, 22.0], [52.0, 53.0])
+print("bulk x:", [round(v) for v in xs])
 
 print(gm.crs_transform_bounds(4326, 3857, (20.0, 51.0, 22.0, 53.0)))
 
@@ -1142,7 +1142,7 @@ codes, datum pipelines, grid-aware transforms, [WKT](https://www.ogc.org/standar
 and PROJJSON are available without requiring a system PROJ shared library in the
 wheel.
 
-Coming from pyproj? See [Migrating](../migrating/index.md#coming-from-pyproj).
+Coming from [pyproj](https://pyproj4.github.io/pyproj/)? See [Migrating](../migrating/index.md#coming-from-pyproj).
 
 ## Geographic numerical accuracy
 

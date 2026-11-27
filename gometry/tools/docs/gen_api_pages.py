@@ -170,7 +170,7 @@ with mkdocs_gen_files.open('api/index.md', 'w') as file:
         '| Missing rows | [Missing rows](../guide/arrays.md#missing-rows) | Missing rows remain row-aligned; fixed-width columns use sentinels and `.is_missing` is authoritative. |\n'
         '| Coordinate axes | [Coordinates & dimensions](coordinates.md) | Scalar `coordinate_axes` is one layout; array `coordinate_axes` is per row and `common_coordinate_axes` is shared-or-`None`. |\n'
         '| Geometry with attributes and IDs | [Feature and Features](features.md) | Immutable snapshots keep geometry, sparse or typed properties, and explicit IDs aligned. |\n'
-        '| Ragged matches or grouped output | [Groups](coordinates.md#gometry.Groups) | `Groups` stores row offsets and grouped values. |\n'
+        '| Ragged matches or grouped output | [ListArray](coordinates.md#gometry.ListArray) | `ListArray` stores row offsets and grouped values. |\n'
         '| Optional dataframe, storage, or map interop | [Optional interoperability](interop.md) | Optional adapters are explicit extras; each page states copy, CRS, epoch, missing-row, and loss behavior. |\n'
         '\n'
         '## Route by operation\n\n'
@@ -180,7 +180,7 @@ with mkdocs_gen_files.open('api/index.md', 'w') as file:
         'constructors and continues through [Geometry](geometry.md).\n'
         '- [Relate geometries](predicates.md) uses free predicates and strict scalar/array broadcasting.\n'
         '- [Find candidates, refine, or join](join.md) returns integer arrays or '
-        '[`Groups`](coordinates.md#gometry.Groups); candidates are not exact matches.\n'
+        '[`ListArray`](coordinates.md#gometry.ListArray); candidates are not exact matches.\n'
         '- [Exchange data](io.md) covers text, binary, GeoJSON, and Arrow; '
         '[optional interop](interop.md) covers dataframe and map adapters.\n'
     )

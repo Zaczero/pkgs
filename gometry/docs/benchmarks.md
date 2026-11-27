@@ -6,9 +6,12 @@ hide:
 
 # Benchmarks
 
-These benchmarks compare gometry with Shapely, pyproj, h3-py, Mercantile, and
-other Python libraries across geometry, coordinate transforms, grids, and
-spatial indexes.
+These benchmarks compare gometry with [Shapely](https://shapely.readthedocs.io/),
+[pyproj](https://pyproj4.github.io/pyproj/),
+[h3-py](https://uber.github.io/h3-py/),
+[Mercantile](https://mercantile.readthedocs.io/), and other Python libraries
+across geometry, coordinate transforms, grids, and
+[`SpatialIndex`][gometry.SpatialIndex] queries.
 
 ## API comparisons {#all-measured-comparisons}
 
@@ -17,7 +20,7 @@ spatial indexes.
 ## Reference implementations
 
 Ellipsoidal area and length along straight longitude/latitude edges are
-compared with a Python/NumPy quadrature reference.
+compared with a Python/[NumPy](https://numpy.org/) quadrature reference.
 
 --8<-- "benches/results/current/summary.md:references"
 
@@ -36,13 +39,16 @@ Each workload uses six to twelve paired measurements after warm-up, alternating
 which library runs first. Outputs are checked for equivalent rows, types,
 coordinates, and topology before timing. Where gometry performs stricter work
 than a comparator—such as exact arithmetic predicates and overlay, occupied-support
-semantics, automatic coverage validation in `coverage_union_all`, geographic
+semantics, automatic coverage validation in
+[`coverage_union_all`][gometry.coverage_union_all], geographic
 domain admission, or retaining full feature properties and IDs in
-`from_geojson`—those guarantees stay enabled during timing rather than being
+[`from_geojson`][gometry.from_geojson]—those guarantees stay enabled during timing rather than being
 bypassed for benchmark parity.
 
-A separate MVT profile compares tile-local encoding and decoding with the
-Python `mapbox-vector-tile` package, using point and mixed-geometry layers.
+A separate MVT profile compares tile-local [`to_mvt`][gometry.to_mvt] encoding
+and [`from_mvt`][gometry.from_mvt] decoding with the Python
+[`mapbox-vector-tile`](https://github.com/tilezen/mapbox-vector-tile) package,
+using point and mixed-geometry layers.
 These codec measurements start with prepared tile-local geometry; source
 selection, projection, and clipping are outside their timing boundary.
 Encoding and decoding compare equivalent values, while their Python result

@@ -1110,7 +1110,7 @@ def expand_annotation(
                 griffe.ExprName('GeometryArray'), griffe.ExprName('Geometry')
             )
             return griffe.ExprSubscript(
-                griffe.ExprName('Groups'),
+                griffe.ExprName('ListArray'),
                 griffe.ExprBinOp(members, '|', griffe.ExprName('None')),
             )
         if expr.name == '_CellGroupsProjection':
@@ -1118,10 +1118,10 @@ def expand_annotation(
                 griffe.ExprName('CellArray'), griffe.ExprName('Cell')
             )
             return griffe.ExprSubscript(
-                griffe.ExprName('Groups'),
+                griffe.ExprName('ListArray'),
                 griffe.ExprBinOp(cells, '|', griffe.ExprName('None')),
             )
-        if expr.name == '_GroupsValuesProjection':
+        if expr.name in {'_GroupsValuesProjection', '_ListArrayValuesProjection'}:
             ndarray = griffe.ExprSubscript(
                 griffe.ExprName('np.ndarray'),
                 griffe.ExprTuple([griffe.ExprName('Any'), griffe.ExprName('Any')]),
@@ -1226,6 +1226,7 @@ def _walk_annotations(obj: Any, aliases: dict[str, Any], seen: set[int]) -> None
             '_CellGroupsProjection',
             '_GeometryArrayPartsProjection',
             '_GroupsValuesProjection',
+            '_ListArrayValuesProjection',
         }
         is_circle_projection = (
             isinstance(obj.annotation, griffe.ExprName)

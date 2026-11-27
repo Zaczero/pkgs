@@ -5,8 +5,9 @@ description: Arrow C Data Interface and GeoArrow interchange in gometry — depe
 # Arrow & storage
 
 Exchange geometry columns through [GeoArrow](https://geoarrow.org/), store them
-in GeoParquet, or export cell IDs as Arrow columns. Install PyArrow support for
-the conversion and file examples:
+in [GeoParquet](https://geoparquet.org/), or export cell IDs as Arrow columns.
+Install [PyArrow](https://arrow.apache.org/docs/python/) support for the
+conversion and file examples:
 
 ```bash
 uv add "gometry[arrow]"
@@ -17,8 +18,9 @@ can exchange data without PyArrow installed.
 
 ## Round-trip
 
-A `GeometryArray` converts to an Arrow array with
-`to_arrow` and back with `gm.from_arrow`, retaining CRS and coordinate epoch:
+A [`GeometryArray`][gometry.GeometryArray] converts to an Arrow array with
+[`to_arrow`][gometry.GeometryArray.to_arrow] and back with
+[`gm.from_arrow`][gometry.from_arrow], retaining CRS and coordinate epoch:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -56,11 +58,12 @@ without this typed geographic adaptation.
 
 ## Feature tables
 
-`gm.from_arrow` returns a `GeometryArray` for a geometry column and `Features`
-for a geometry-bearing table, record batch or reader. It also accepts providers
-of the Arrow C array and stream interfaces without requiring PyArrow for import.
-The feature snapshot keeps attributes and explicit feature IDs aligned with its
-geometries:
+[`gm.from_arrow`][gometry.from_arrow] returns a
+[`GeometryArray`][gometry.GeometryArray] for a geometry column and
+[`Features`][gometry.Features] for a geometry-bearing table, record batch or
+reader. It also accepts providers of the Arrow C array and stream interfaces
+without requiring PyArrow for import. The feature snapshot keeps attributes and
+explicit feature IDs aligned with its geometries:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -89,16 +92,19 @@ print("rank type:", table.schema.field("rank").type)
 Input buffers are snapshotted at admission, so later changes to the producer
 cannot change the features. Replacements share unchanged columns. Whole-column
 and contiguous-window exports share compatible owned buffers; gathers may
-allocate. Use `features.materialize()` to detach a small selection from its
-larger backing storage.
+allocate. Use [`features.materialize()`][gometry.Features.materialize] to detach
+a small selection from its larger backing storage.
 
-For a record-batch stream, `gm.from_arrow_batches(reader)` yields one feature
-snapshot at a time. Closing the iterator releases its stream; the caller owns
-the original reader.
+For a record-batch stream,
+[`gm.from_arrow_batches(reader, crs=..., epoch=...)`][gometry.from_arrow_batches]
+yields one [`Features`][gometry.Features] snapshot at a time, applying optional
+`crs=` and `epoch=` metadata to each imported batch. Closing the iterator
+releases its stream; the caller owns the original reader.
 
-Values with no faithful ordinary Python representation use `ArrowValue`.
-For example, a nanosecond timestamp keeps its exact unit and value rather than
-being truncated to Python's microsecond precision:
+Values with no faithful ordinary Python representation use
+[`ArrowValue`][gometry.ArrowValue]. For example, a nanosecond timestamp keeps
+its exact unit and value rather than being truncated to Python's microsecond
+precision:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -132,10 +138,12 @@ Arrow null. The original feature snapshot retains that distinction.
 
 ## GeoParquet — durable columnar storage
 
-[`GeometryArray.to_geoparquet()`][gometry.GeometryArray.to_geoparquet] and
-`Features.to_geoparquet()` write geometry and aligned attributes to a file.
-[`gm.from_geoparquet`][gometry.from_geoparquet] returns `Features`, retaining
-CRS, coordinate epoch, missing rows and any declared ID role.
+[`Geometry.to_geoparquet()`][gometry.Geometry.to_geoparquet],
+[`GeometryArray.to_geoparquet()`][gometry.GeometryArray.to_geoparquet], and
+[`Features.to_geoparquet()`][gometry.Features.to_geoparquet] write geometry and
+aligned attributes to a file. [`gm.from_geoparquet`][gometry.from_geoparquet]
+returns [`Features`][gometry.Features], retaining CRS, coordinate epoch, missing
+rows and any declared ID role.
 
 ```python exec="on" source="block" result="text"
 import tempfile
@@ -344,9 +352,9 @@ Pass the gometry object to a consumer that supports the Arrow PyCapsule
 protocol and GeoArrow. To import, pass the provider object to `from_arrow`.
 
 Gometry's [`to_polars()`][gometry.GeometryArray.to_polars] /
-[`from_polars()`][gometry.from_polars] adapter instead uses a batched WKB/EWKB `Binary`
+[`from_polars()`][gometry.from_polars] adapter for [Polars](https://pola.rs/) instead uses a batched WKB/EWKB `Binary`
 Series so it remains independent of PyArrow; that boundary is covered in
-[DataFrames](dataframes.md). The lonboard adapter passes the geometry array, or
+[DataFrames](dataframes.md). The [lonboard](https://developmentseed.org/lonboard/) adapter passes the geometry array, or
 an Arrow-compatible table when attributes are supplied, through the direct
 capsule route.
 

@@ -1,17 +1,19 @@
 ---
-description: Typed conversion between GeometryArray and pandas, Polars, or GeoPandas, with lazy optional integrations and pandas dtype discovery.
+description: Typed conversion between GeometryArray or Features and pandas, Polars, or GeoPandas, with lazy optional integrations and pandas dtype discovery.
 ---
 
 # DataFrames
 
-Convert dataframe columns to [`GeometryArray`][gometry.GeometryArray] for
-geometry computation, then attach the results to your dataframe.
+Convert dataframe columns to [`GeometryArray`][gometry.GeometryArray] or
+[`Features`][gometry.Features] for geometry computation, then attach or export
+the results back to [pandas](https://pandas.pydata.org/),
+[Polars](https://pola.rs/), or [GeoPandas](https://geopandas.org/).
 
 | Extra | Storage | Into gometry | Out of gometry |
 | --- | --- | --- | --- |
-| `pandas` (`gometry[pandas]`, `pandas>=3.0.3`; add `gometry[arrow]` for GeoArrow-backed `ArrowDtype`) | `GeometryExtensionArray`, GeoArrow-backed `ArrowDtype`, or object Series | [`gm.from_pandas(series)`][gometry.from_pandas] | [`array.to_pandas()`][gometry.GeometryArray.to_pandas] |
-| `polars` | WKB/EWKB `Binary` Series | [`gm.from_polars(series)`][gometry.from_polars] | [`array.to_polars()`][gometry.GeometryArray.to_polars] |
-| `geopandas` | Shapely geometry column | [`gm.from_geopandas(series_or_frame)`][gometry.from_geopandas] | [`gm.to_geopandas(geometry_or_features)`][gometry.to_geopandas] |
+| `pandas` (`gometry[pandas]`, `pandas>=3.0.3`; add `gometry[arrow]` for [GeoArrow](https://geoarrow.org/)-backed `ArrowDtype`) | `GeometryExtensionArray`, GeoArrow-backed `ArrowDtype`, or object Series | [`gm.from_pandas(series)`][gometry.from_pandas] | [`array.to_pandas()`][gometry.GeometryArray.to_pandas], [`features.to_pandas()`][gometry.Features.to_pandas] |
+| `polars` | WKB/EWKB `Binary` Series | [`gm.from_polars(series)`][gometry.from_polars] | [`array.to_polars()`][gometry.GeometryArray.to_polars], [`features.to_polars()`][gometry.Features.to_polars] |
+| `geopandas` | [Shapely](https://shapely.readthedocs.io/) geometry column | [`gm.from_geopandas(series_or_frame)`][gometry.from_geopandas] | [`gm.to_geopandas(geometry_or_features)`][gometry.to_geopandas], [`features.to_geopandas()`][gometry.Features.to_geopandas] |
 
 Install the adapters you use:
 
@@ -24,23 +26,27 @@ uv add "gometry[geopandas]"
 
 ## pandas geometry storage
 
-`GeometryArray.to_pandas()` constructs a Series backed by gometry's concrete
-extension array. The Series and gometry array share immutable geometry storage,
-so `gm.from_pandas()` returns that native column without a WKB round trip.
+[`GeometryArray.to_pandas()`][gometry.GeometryArray.to_pandas] constructs a
+Series backed by gometry's concrete extension array, and
+[`Features.to_pandas()`][gometry.Features.to_pandas] exports aligned geometries,
+properties, and IDs as a pandas `DataFrame`. The Series and gometry array share
+immutable geometry storage, so [`gm.from_pandas()`][gometry.from_pandas] returns
+that native column without a WKB round trip.
 
-`from_pandas()` also imports ordinary object Series whose rows are Geometry
-objects, WKB buffers, GeoJSON mappings, or objects exposing
-`__geo_interface__`. That path constructs geometry rows rather than sharing
-the Series' storage. `None`, `pd.NA`, and pandas-recognized missing values
-become missing geometry rows; empty geometries remain values. Use
-`from_geopandas()` for a GeoSeries so its CRS metadata is retained.
+[`gm.from_pandas()`][gometry.from_pandas] also imports ordinary object Series
+whose rows are [`Geometry`][gometry.Geometry] objects, WKB buffers, GeoJSON
+mappings, or objects exposing `__geo_interface__`. That path constructs geometry
+rows rather than sharing the Series' storage. `None`, `pd.NA`, and
+pandas-recognized missing values become missing geometry rows; empty geometries
+remain values. Use [`gm.from_geopandas()`][gometry.from_geopandas] for a
+GeoSeries so its CRS metadata is retained.
 
 A pandas Series backed by `pd.ArrowDtype` can also carry a GeoArrow extension
 column. `from_pandas()` passes that Arrow column directly to
 [`from_arrow`][gometry.from_arrow], preserving chunks, nulls, dimensions, CRS,
 and coordinate epoch without converting rows to Python dictionaries. This path
-requires `pyarrow` (`gometry[arrow]`); unrelated Arrow dtypes are rejected as
-non-geometry input.
+requires [PyArrow](https://arrow.apache.org/docs/python/) (`gometry[arrow]`);
+unrelated Arrow dtypes are rejected as non-geometry input.
 
 ```python exec="on" source="block" result="text"
 import pandas as pd
@@ -93,10 +99,11 @@ print(geometries.to_wkt())
 
 `GeometryDtype` registers as `gometry.geometry` when the pandas adapter is
 imported. Use that name with `pandas_dtype`, `Series(..., dtype=...)`, and
-`astype(...)`; `array.to_pandas()` remains the direct path from gometry.
+`astype(...)`; [`array.to_pandas()`][gometry.GeometryArray.to_pandas] remains
+the direct path from gometry.
 
-Missing rows are native `GeometryArray` state. `None` and
-`pd.NA` are missing; an empty geometry is a value. pandas operations such as
+Missing rows are native [`GeometryArray`][gometry.GeometryArray] state. `None`
+and `pd.NA` are missing; an empty geometry is a value. pandas operations such as
 `dropna`, `factorize`, `groupby`, and `value_counts` use the extension-array
 protocol directly.
 
@@ -117,8 +124,12 @@ print(frame.columns.tolist())
 
 ## Polars binary storage
 
-Polars stores the boundary as a `Binary` Series. `to_polars()` encodes the
-whole column through native batched WKB; `from_polars()` decodes it in one
+Polars stores the boundary as a `Binary` Series.
+[`GeometryArray.to_polars()`][gometry.GeometryArray.to_polars] encodes the whole
+column through native batched WKB,
+[`Features.to_polars()`][gometry.Features.to_polars] exports aligned geometries,
+properties, and IDs as a Polars `DataFrame`, and
+[`gm.from_polars()`][gometry.from_polars] decodes a `Binary` Series in one
 native call. Neither direction requires PyArrow.
 
 ```python exec="on" source="block" result="text"
@@ -142,17 +153,21 @@ are not representable in WKB. `drop_crs=True` removes non-EPSG CRS metadata and
 and round-trip as missing geometry rows.
 
 gometry registers no Polars Series or Expr namespace. `to_polars()` eagerly
-encodes a `GeometryArray` as a binary Series, and `gm.from_polars()` eagerly
-decodes the supplied Series into a `GeometryArray` in one native batch. These
-conversions run when called; they do not become deferred `LazyFrame`
-expressions.
+encodes a [`GeometryArray`][gometry.GeometryArray] as a binary Series, and
+[`gm.from_polars()`][gometry.from_polars] eagerly decodes the supplied Series
+into a `GeometryArray` in one native batch. These conversions run when called;
+they do not become deferred `LazyFrame` expressions.
 
 ## GeoPandas interchange
 
-`gm.from_geopandas()` decodes a GeoSeries to a `GeometryArray`, or a
-GeoDataFrame to aligned `Features`. Geometry conversion uses vectorized WKB.
-`gm.to_geopandas()` returns a GeoSeries for geometries and a GeoDataFrame for
-features.
+[`gm.from_geopandas()`][gometry.from_geopandas] decodes a GeoSeries to a
+[`GeometryArray`][gometry.GeometryArray], or a GeoDataFrame to aligned
+[`Features`][gometry.Features]. Geometry conversion uses vectorized WKB.
+[`gm.to_geopandas()`][gometry.to_geopandas] returns a GeoSeries for geometries
+and a GeoDataFrame for features;
+[`GeometryArray.to_geopandas()`][gometry.GeometryArray.to_geopandas] and
+[`Features.to_geopandas()`][gometry.Features.to_geopandas] expose the same
+conversion as methods.
 
 ```python exec="on" source="block" result="text"
 import geopandas as gpd
@@ -163,7 +178,7 @@ frame = gpd.GeoDataFrame(
     geometry=gpd.points_from_xy([21.0, 22.0], [52.0, 52.5], crs=4326),
 )
 features = gm.from_geopandas(frame, id_column="fid")
-back = gm.to_geopandas(features)
+back = features.to_geopandas()
 print(type(back).__name__, len(back), back.crs)
 print(list(gm.from_geopandas(back).ids))
 ```
@@ -178,9 +193,10 @@ This boundary copies. Use the pandas extension path when native shared geometry
 storage is the goal. Epoch-bearing geometries require `drop_epoch=True` when
 exporting because GeoPandas cannot represent the coordinate epoch.
 
-For interactive maps, pass the aligned snapshot directly to `gm.explore(features)`.
-Its selected properties and IDs travel with the geometry into lonboard; no
-separate attribute table is needed.
+For interactive maps, pass the aligned snapshot directly to
+[`gm.explore(features)`][gometry.explore]. Its selected properties and IDs
+travel with the geometry into [lonboard](https://developmentseed.org/lonboard/);
+no separate attribute table is needed.
 
 ## Import behavior
 

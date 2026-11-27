@@ -65,7 +65,7 @@ and keeps it.
 
 The module-level predicates are **vectorized**: when one argument is scalar and
 the other is a [`GeometryArray`][gometry.GeometryArray] or another gometry geometry
-sequence, they return a read-only `bool_` `numpy.ndarray` mask evaluated in Rust
+sequence, they return a read-only `bool_` [NumPy](https://numpy.org/) `ndarray` mask evaluated in Rust
 without the Python per-pair overhead.
 
 ```python exec="on" source="block" result="text"
@@ -163,6 +163,45 @@ print("contains:", gm.contains(region, flush))
 print("contains_properly:", gm.contains_properly(region, flush))
 print("properly inside:", gm.contains_properly(region, inner))
 
+```
+
+```python exec="on" html="true"
+from _figures import panels
+import gometry as gm
+
+region = gm.box(0, 0, 10, 10)
+print(panels(
+    [
+        (
+            "edge point: covers only",
+            {'source': region, 'anchor': gm.Point(0, 5)},
+            "The point sits on the polygon's left edge, so covers and touches are true while contains is false.",
+        ),
+        (
+            "interior point: contains & covers",
+            {'source': region, 'result': gm.Point(5, 5)},
+            "The point lies strictly inside the polygon interior, satisfying covers, contains, and contains_properly.",
+        ),
+        (
+            "flush box: contains, not properly",
+            {'source': region, 'query': gm.box(0, 0, 5, 5)},
+            "The smaller box shares the lower-left boundary of the container, so covers and contains are true while contains_properly is false.",
+        ),
+        (
+            "interior box: contains_properly",
+            {'source': region, 'result': gm.box(2, 2, 8, 8)},
+            "The inner box stays completely away from the container boundary, satisfying covers, contains, and contains_properly.",
+        ),
+    ],
+    caption="How boundary contact separates covers, contains, and contains_properly.",
+    alt="Four panels compare an edge point (covered but not contained), an interior point (contained properly), a flush box sharing two edges (contained but not properly), and a strictly interior box (contained properly).",
+    labels={
+        'source': 'container polygon',
+        'anchor': 'boundary point (covers)',
+        'query': 'shared-boundary box (contains)',
+        'result': 'interior target (contains_properly)',
+    },
+))
 ```
 
 ## Empty geometry semantics
@@ -287,6 +326,6 @@ both on-line points and `disjoint` is true only for the off-line point.
 - [Constructive operations](constructive.md) — overlays that produce new geometry.
 - [Arrays & performance](arrays.md) — vectorized calls and broadcasting.
 - [Spatial indexing & joins](indexing.md) — `query(..., predicate=...)` refine.
-- Coming from Shapely? See [Migrating](../migrating/index.md#coming-from-shapely).
+- Coming from [Shapely](https://shapely.readthedocs.io/)? See [Migrating](../migrating/index.md#coming-from-shapely).
 - [API: contains][gometry.contains] · [intersects][gometry.intersects] ·
   [relate][gometry.relate] · [dwithin][gometry.dwithin]

@@ -30,21 +30,21 @@ geometry** rather than rejected:
 import gometry as gm
 
 bowtie = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
-print("built:", bowtie.geometry_type, "| valid:", bowtie.validate().valid)
+print("built:", bowtie.geometry_type, "| valid:", bowtie.validate().is_valid)
 
 ```
 
 Parsers ([`gm.from_wkt`][gometry.from_wkt], [`gm.from_wkb`][gometry.from_wkb],
 [`gm.from_geojson`][gometry.from_geojson]) follow the same rule: detect
 topological invalidity with [`validate()`][gometry.Geometry.validate] and fix
-it with [`repair()`][gometry.Geometry.repair].
+it with [`make_valid()`][gometry.Geometry.make_valid].
 
 Cosmetic noise that does *not* change the shape is, by contrast, **valid**: a
 repeated consecutive vertex does not itself invalidate a line with at least two
 distinct XY positions or a ring with at least three; a clockwise shell is also
 valid because ring orientation does not affect validity. A nonempty line whose
 coordinates all share one XY position is invalid;
-[`repair()`][gometry.Geometry.repair] converts it to a Point.
+[`make_valid()`][gometry.Geometry.make_valid] converts it to a Point.
 [`remove_repeated_points`][gometry.Geometry.remove_repeated_points] and
 [`orient_polygons`][gometry.Geometry.orient_polygons] can canonicalize valid
 redundancy when required.
@@ -69,11 +69,11 @@ except gm.InvalidGeometryError as e:
     print("invalid:", e)
 
 report = (gm.box(0, 0, 1, 1)).validate()
-print("valid box →", report.valid)
+print("valid box →", report.is_valid)
 
 ```
 
-The returned `ValidationReport` exposes [`.valid`][gometry.ValidationReport.valid],
+The returned `ValidationReport` exposes [`.is_valid`][gometry.ValidationReport.is_valid],
 [`.reason`][gometry.ValidationReport.reason] (a human-readable message that names the actual fault — e.g. a
 self-intersection in the exterior ring), [`.location`][gometry.ValidationReport.location] (the `(x, y)` coordinate of
 the first problem), [`.path`][gometry.ValidationReport.path] (a structural path to it, e.g. `'$.shell'`),
@@ -95,7 +95,7 @@ raising, and `GeometryArray.is_valid` writes `False` for the affected row.
 `validate` reports the issue without raising.
 
 Geographic operations still raise
-`InvalidGeometryError` for unsupported coordinates. `repair` raises the same
+`InvalidGeometryError` for unsupported coordinates. `make_valid` raises the same
 exception when it cannot reconstruct an out-of-domain coordinate.
 
 For quotient-topology issues, the witness is a canonical coordinate of the
@@ -107,7 +107,7 @@ seam and pole, while a planar frame has no identified seam.
 
 `is_valid`, [`is_simple`][gometry.Geometry.is_simple], [`is_ring`][gometry.Geometry.is_ring], `validate`, [`require`][gometry.require], and
 [`self_intersections`][gometry.Geometry.self_intersections] all use the same
-geographic frame. `repair` validates the quotient result before returning it,
+geographic frame. `make_valid` validates the quotient result before returning it,
 and [`snap_to_grid(..., repair=True)`][gometry.Geometry.snap_to_grid] checks
 each snapped result in that same frame.
 
@@ -126,9 +126,9 @@ print("valid:", polygon.is_valid)
 `is_simple` and `is_ring` answer narrower topological questions; neither
 replaces polygon validity.
 
-## Fixing: `repair`
+## Fixing: `make_valid` {#fixing-repair}
 
-When repair succeeds, it returns a valid geometry; it can refuse input it
+When `make_valid` succeeds, it returns a valid geometry; it can refuse input it
 cannot reconstruct. It offers two strategies via `method`:
 
 | `method` | Strategy |
@@ -143,11 +143,11 @@ import gometry as gm
 
 bowtie = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
 
-fixed = bowtie.repair()
-print(fixed.geometry_type, "valid:", fixed.validate().valid)
+fixed = bowtie.make_valid()
+print(fixed.geometry_type, "valid:", fixed.validate().is_valid)
 
-fixed_struct = bowtie.repair(method="structure")
-print(fixed_struct.geometry_type, "valid:", fixed_struct.validate().valid)
+fixed_struct = bowtie.make_valid(method="structure")
+print(fixed_struct.geometry_type, "valid:", fixed_struct.validate().is_valid)
 
 ```
 
@@ -156,10 +156,10 @@ from _figures import before_after, with_vertices
 import gometry as gm
 
 bowtie = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
-print(before_after(with_vertices(bowtie), with_vertices(bowtie.repair()),
+print(before_after(with_vertices(bowtie), with_vertices(bowtie.make_valid()),
                    before_caption="invalid parcel", after_caption="repaired parcel pieces",
                    before_alt="The parcel boundary crosses itself at the center, making the bowtie polygon invalid.",
-                   after_alt="Repair splits the self-crossing bowtie into valid polygonal pieces."))
+                   after_alt="make_valid splits the self-crossing bowtie into valid polygonal pieces."))
 
 ```
 
@@ -173,8 +173,8 @@ import gometry as gm
 overlap = gm.from_wkt(
     "MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0)), ((2 2, 6 2, 6 6, 2 6, 2 2)))"
 )
-print("linework:", overlap.repair().area)
-print("structure:", overlap.repair(method="structure").area)
+print("linework:", overlap.make_valid().area)
+print("structure:", overlap.make_valid(method="structure").area)
 
 ```
 
@@ -186,15 +186,15 @@ is retained alongside them in a GeometryCollection:
 import gometry as gm
 
 collapsed = gm.from_wkt("LINESTRING (2 3, 2 3)")
-print(collapsed.is_valid, collapsed.validate().code, collapsed.repair().to_wkt())
+print(collapsed.is_valid, collapsed.validate().code, collapsed.make_valid().to_wkt())
 
 mixed = gm.from_wkt("MULTILINESTRING ((0 0, 0 0), (1 1, 2 2))")
-print(mixed.repair().to_wkt())
+print(mixed.make_valid().to_wkt())
 
 ```
 
 Already-valid input is returned as-is after the validation check on every surface:
-`geom.repair()` and `array.repair()` reuse valid rows. Z/M ordinates are carried
+`geom.make_valid()` and `array.make_valid()` reuse valid rows. Z/M ordinates are carried
 through the rebuild.
 
 For a geographic periodic-seam crossing, the validity check runs before any
@@ -202,7 +202,7 @@ rebuild. A valid input therefore keeps its original coordinates exactly; an
 invalid crossing is repaired from the seam-split topology. The same
 rule powers `snap_to_grid(..., repair=True)`.
 
-`repair` can split, merge, or drop parts to reach validity. Choose the method
+`make_valid` can split, merge, or drop parts to reach validity. Choose the method
 whose boundary or area interpretation matches your data.
 
 ## Enforcing contracts at the boundary
@@ -326,7 +326,7 @@ order / ring orientation).
     Overlay operations are sensitive to near-coincident vertices. An explicit
     `quantize` / `snap_to_grid` pass can help sources align — but it can also
     *create* invalidity on tight geometries (see [choosing](choosing.md)). Prefer
-    a precision workflow followed by `validate` / `repair` rather than
+    a precision workflow followed by `validate` / `make_valid` rather than
     treating quantize as a universal sliver cure — see
     [constructive operations](constructive.md#dissolving-many-geometries-union_all).
 
@@ -345,16 +345,16 @@ def ingest(payload):
         raise
     geom = geom.remove_repeated_points()
     if not geom.is_valid:
-        geom = geom.repair()
+        geom = geom.make_valid()
     return gm.require(geom, crs=4326, axes="XY")
 
 result = ingest("POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))")
-print(result.geometry_type, "valid:", result.validate().valid)
+print(result.geometry_type, "valid:", result.validate().is_valid)
 
 ```
 
 Parse failures ([`ParseError`][gometry.ParseError]) stay separate from geometric invalidity
-(`InvalidGeometryError` / repair). See [Security](../about/security.md) for parsing
+(`InvalidGeometryError` / `make_valid`). See [Security](../about/security.md) for parsing
 and resource limits.
 
 Crossing a geographic longitude seam (±180° for EPSG:4326) does not itself make
@@ -369,4 +369,4 @@ you must call [`split_antimeridian`][gometry.Geometry.split_antimeridian] yourse
 - [CRS, units & measurement](crs.md#across-the-antimeridian) — reprojection and the antimeridian.
 - [Security](../about/security.md) — untrusted formats and resource limits.
 - [API: Geometry.validate][gometry.Geometry.validate] ·
-  [Geometry.repair][gometry.Geometry.repair] · [require][gometry.require]
+  [Geometry.make_valid][gometry.Geometry.make_valid] · [require][gometry.require]

@@ -49,9 +49,9 @@ In this example, geometry **1** is a false
 positive because its diagonal triangle's bounding box overlaps the query while the
 shape does not.
 
-Array queries return one `Groups` row per query row. A missing query appears as
-`None` and is marked in `Groups.is_missing`; a present query with no matches
-appears as an empty row. Scalar queries keep their flat `int64` result.
+Array queries return one [`ListArray`][gometry.ListArray] row per query row. A missing query appears as
+`None` and is marked in [`ListArray.is_missing`][gometry.ListArray.is_missing]; a present query with no matches
+appears as an empty row. Scalar queries keep their flat `int64` [NumPy](https://numpy.org/) result.
 
 ```python exec="on" html="true" session="index-candidates"
 from _figures import figure
@@ -196,7 +196,7 @@ the data and query.
 - `max_distance=` caps the search radius.
 - `return_distance=True` returns `(indices, distances)` for a scalar query or
   `(matches, distances)` for an array query; scalar `indices` is a read-only
-  `int64` NumPy array, array `matches` is CSR [`Groups`][gometry.Groups], and `distances` is a
+  `int64` NumPy array, array `matches` is CSR [`ListArray`][gometry.ListArray], and `distances` is a
   read-only `float64` NumPy array aligned with the ids.
 - For array queries, missing input rows are `None` groups; present queries with
   no indexed match are empty groups.
@@ -297,7 +297,7 @@ as [WKB or EWKB](../ecosystem/text-formats.md) and construct a new index.
 
 - [Predicates](predicates.md) — the exact relationships [`query`][gometry.SpatialIndex.query] refines with.
 - [Discrete grids](grids.md) — cell coverages as another candidate layer.
-- [Arrays & performance](arrays.md) — array query → [`Groups`][gometry.Groups], vectorized refine.
+- [Arrays & performance](arrays.md) — array query → [`ListArray`][gometry.ListArray], vectorized refine.
 - [API: SpatialIndex][gometry.SpatialIndex] ·
   [SpatialIndex.candidates][gometry.SpatialIndex.candidates] ·
   [SpatialIndex.query][gometry.SpatialIndex.query] ·

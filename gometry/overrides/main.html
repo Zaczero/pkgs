@@ -12,6 +12,7 @@
   {%- if not page -%}
     <meta name="robots" content="noindex">
     <meta name="theme-color" content="#0d9488">
+    <link rel="apple-touch-icon" href="{{ 'assets/favicon-192.png' | url }}">
   {%- else -%}
     {%- set is_home = page.is_homepage -%}
     {%- set page_title = config.site_name if is_home else (page.title ~ " — " ~ config.site_name) -%}
@@ -35,6 +36,7 @@
     <meta name="twitter:image" content="{{ og_image }}">
 
     <meta name="theme-color" content="#0d9488">
+    <link rel="apple-touch-icon" href="{{ 'assets/favicon-192.png' | url }}">
 
     {%- if is_home -%}
       {%- set ld = {

@@ -21,6 +21,9 @@ ValueError
 TypeError
 └── GeometryTypeError        wrong geometry kind for the operation
 
+OverflowError
+└── RepresentabilityError    exact geometric result cannot be represented in binary64
+
 RuntimeError
 └── ResourceLimitError       output or computation budget exhausted
 ```
@@ -47,11 +50,13 @@ polygon. It is not caught by `except ValueError` or `except GeometryError`.
 
 [`ResourceLimitError`][gometry.ResourceLimitError] subclasses `RuntimeError`.
 It means a bounded computation stopped; it does not establish that the input is
-invalid or that no result exists. `OverflowError` means a size or result cannot
-be represented, including certified binary64 geometry output. Operating-system
-failures remain `OSError`; Python allocation failures remain `MemoryError`.
-Internal computation consistency failures use `RuntimeError`, not a bad-input
-exception.
+invalid or that no result exists.
+[`RepresentabilityError`][gometry.RepresentabilityError] subclasses
+`OverflowError` for exact geometric results that cannot be represented in
+binary64 while preserving required topology; size overflows remain plain
+`OverflowError`. Operating-system failures remain `OSError`; Python allocation
+failures remain `MemoryError`. Internal computation consistency failures use
+`RuntimeError`, not a bad-input exception.
 
 ## Catching errors
 
@@ -67,7 +72,7 @@ The most specific exception class identifies the recovery strategy:
 | treat a wrong geometry kind as a type bug | `TypeError` *(or [`GeometryTypeError`][gometry.GeometryTypeError])* |
 | treat any bad value like the stdlib does | `ValueError` |
 | reduce generated output or work after a budget refusal | [`ResourceLimitError`][gometry.ResourceLimitError] |
-| handle an unrepresentable result or size | `OverflowError` |
+| handle an unrepresentable binary64 geometry result | [`RepresentabilityError`][gometry.RepresentabilityError] *(or `OverflowError`)* |
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -123,7 +128,7 @@ for catch in (TypeError, gm.GeometryTypeError):
 | [`ParseError`][gometry.ParseError] with `.format` set | a serialized input (WKT/WKB/GeoJSON/GeoArrow/GeoParquet/pickle/cell id/quadkey) is malformed | check `e.format` for which codec rejected it; a batch fails as a unit and attaches the failing row as a note |
 | `GeometryError: values contains missing geometries` | a list/sequence was used where the operation requires dense geometry values | call [`drop_missing()`][gometry.GeometryArray.drop_missing] first or [`fill_missing(...)`][gometry.GeometryArray.fill_missing] with an explicit replacement |
 | `GeometryError: ... must be between ... got ...` | a parameter value is out of its documented range | the message names the kwarg and the valid range |
-| `OverflowError: <operation> cannot be represented in binary64` | no adjacent-coordinate assignment passed the exact output certificate | simplify or snap near-coincident input boundaries when the application allows it, or split the operation |
+| `RepresentabilityError: <operation> cannot be represented in binary64` | no adjacent-coordinate assignment passed the exact output certificate | simplify or snap near-coincident input boundaries when the application allows it, or split the operation |
 | `ResourceLimitError: <operation> could not certify ... within its search budget` | the bounded search stopped before certifying an assignment; this does not prove that no assignment exists | simplify or snap near-coincident input boundaries when the application allows it, or split the operation |
 | `GeometryError: unknown ... did you mean ...?` | a token typo (`'mitter'` vs `'miter'`, …) | take the suggestion; tokens are also `Literal`-typed, so a type checker catches this before runtime |
 | `InvalidGeometryError: invalid longitude/latitude (...)` | geographic input outside the CRS-native longitude period or latitude/pole domain | check axis order — gometry is always `(x, y)`; under a geographic CRS that is `(lon, lat)` in native angular units; [`swap_xy()`][gometry.Geometry.swap_xy] repairs latitude-first data |
@@ -134,9 +139,7 @@ for catch in (TypeError, gm.GeometryTypeError):
 
 Operation-raised errors carry operation values as attributes, so handlers act on
 data instead of parsing messages. Gometry classes provide `None` defaults when
-an attribute does not apply. Built-in `OverflowError` instances carry `code` and
-`operation` only for certified output refusals; use `getattr(error, 'code', None)`
-when handling other overflow sources too.
+an attribute does not apply.
 
 | Attribute | Classes | Meaning |
 |---|---|---|
@@ -145,17 +148,17 @@ when handling other overflow sources too.
 | [`index`][gometry.CRSMismatchError.index] | `CRSMismatchError` | Collection item that disagreed (when applicable) |
 | [`format`][gometry.ParseError.format] | [`ParseError`][gometry.ParseError] | Lowercase space-free codec key, including `'pickle'` alongside `'wkt'`, `'wkb'`, `'geojson'`, `'geoarrow'`, `'geoparquet'`, grid codecs, and geocoders |
 | [`position`][gometry.ParseError.position] | `ParseError` | WKT/EWKT reports the zero-based UTF-8 byte offset where parsing detected the error, including an EWKT prefix; WKB reports its zero-based binary byte offset; other codecs report `None` when unavailable |
-| [`param`][gometry.GeometryError.param] / [`value`][gometry.GeometryError.value] | [`GeometryError`][gometry.GeometryError] (invalid values) | Offending keyword and value |
+| [`code`][gometry.GeometryError.code] / [`param`][gometry.GeometryError.param] / [`value`][gometry.GeometryError.value] | [`GeometryError`][gometry.GeometryError] (invalid values) | Machine-readable reason code, offending keyword, and value |
 | [`parameter`][gometry.ResourceLimitError.parameter] / [`produced`][gometry.ResourceLimitError.produced] / [`limit`][gometry.ResourceLimitError.limit] | bounded-output `ResourceLimitError` | Controlling parameter, prospective count (or proven lower bound), and configured limit |
 | [`code`][gometry.ResourceLimitError.code] | `ResourceLimitError` | `'output_limit'` or `'work_limit'`; `None` for hand-built errors |
-| `code` / `operation` | certified-output `OverflowError` | `'output_unrepresentable'` and the operation that could not publish its result |
-| [`expected`][gometry.GeometryTypeError.expected] / [`got`][gometry.GeometryTypeError.got] | [`GeometryTypeError`][gometry.GeometryTypeError] | Required and received geometry kinds |
+| [`code`][gometry.RepresentabilityError.code] / [`operation`][gometry.RepresentabilityError.operation] | [`RepresentabilityError`][gometry.RepresentabilityError] | `'output_unrepresentable'` and the operation that could not publish its result |
+| [`expected`][gometry.GeometryTypeError.expected] / [`got`][gometry.GeometryTypeError.got] | [`GeometryTypeError`][gometry.GeometryTypeError] | Required and received geometry kinds (populated when known) |
 | [`source`][gometry.TransformError.source] / [`target`][gometry.TransformError.target] | [`TransformError`][gometry.TransformError] | Source and target CRS of a failed transform |
 | [`operation`][gometry.ResourceLimitError.operation] / [`operation`][gometry.InvalidGeometryError.operation] | `ResourceLimitError`; `InvalidGeometryError` (empty sequence or invalid coverage) | Operation associated with the failure |
 | [`row`][gometry.InvalidGeometryError.row] / [`path`][gometry.InvalidGeometryError.path] | [`InvalidGeometryError`][gometry.InvalidGeometryError] (require) | Failing array row and structural path |
 | [`code`][gometry.InvalidGeometryError.code] / [`detail`][gometry.InvalidGeometryError.detail] | [`InvalidGeometryError`][gometry.InvalidGeometryError] (require) | Open-string validity issue code and human-readable issue detail |
 | [`location`][gometry.InvalidGeometryError.location] | [`InvalidGeometryError`][gometry.InvalidGeometryError] (require) | Coordinate witness for the validity issue; quotient-topology issues choose a canonical coordinate of their contact set deterministically by minimum latitude then longitude |
-| [`crs`][gometry.CRSError.crs] | [`CRSError`][gometry.CRSError] | CRS involved in a unit/authority mismatch |
+| [`crs`][gometry.CRSError.crs] | [`CRSError`][gometry.CRSError] | Offending CRS when known |
 
 ```python exec="on" source="block" result="text"
 import gometry as gm

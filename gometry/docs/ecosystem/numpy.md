@@ -4,7 +4,7 @@ description: NumPy interchange in gometry — read-only typed ndarrays for every
 
 # NumPy arrays & coordinates
 
-gometry returns numeric bulk results as **typed NumPy arrays** — `float64` for
+gometry returns numeric bulk results as **typed [NumPy](https://numpy.org/) arrays** — `float64` for
 metrics and coordinates, `bool_` for predicate masks, `int64` for ids and labels,
 `uint64` for grid-cell ids and space-filling-curve keys. NumPy is installed with
 the core package.
@@ -30,7 +30,7 @@ The arrays come back read-only and already in the right dtype, so
 `numpy.asarray(result)` is a **zero-copy view** when the dtype matches and
 `.tolist()` returns plain Python lists. Per-row bounds are `(rows, 4)`
 `float64` matrices (`nan` rows for empty geometries); array index queries return
-[`Groups`][gometry.Groups], a CSR wrapper whose [`.values`][gometry.Groups.values]/[`.offsets`][gometry.Groups.offsets] and
+[`ListArray`][gometry.ListArray], a CSR wrapper whose [`.values`][gometry.ListArray.values]/[`.offsets`][gometry.ListArray.offsets] and
 per-row views are `int64` ndarrays. Text outputs ([`to_wkt`][gometry.Geometry.to_wkt], geohash tokens), byte
 outputs ([`to_wkb`][gometry.Geometry.to_wkb]), and ragged diagnostics stay Python lists because they have no
 single dense ndarray shape.
@@ -71,7 +71,7 @@ Per-axis columns can borrow storage when the carried layout permits it;
 
 [`coords.to_dict()`][gometry.Coordinates.to_dict] returns
 read-only ndarray columns such as `{'x': ndarray, 'y': ndarray}` for direct
-Pandas/Polars construction. It omits Z/M when the view does not carry those
+[pandas](https://pandas.pydata.org/)/[Polars](https://pola.rs/) construction. It omits Z/M when the view does not carry those
 axes; mixed views include their union and use `NaN` where a row lacks an axis.
 
 Use `coords.select('XY')`, `coords.select('XYZ')`, `coords.select('XYM')`, or
@@ -114,7 +114,7 @@ flattened ordering, omission, and dimension-removal rules are described in
 array when requested. The inverse is the [`GeometryArray`][gometry.GeometryArray]
 constructor, which accepts an object
 ndarray (or any iterable) of gometry geometries **or** `__geo_interface__` objects,
-including Shapely geometries.
+including [Shapely](https://shapely.readthedocs.io/) geometries.
 
 [`Geometry`][gometry.Geometry] and `GeometryArray` set `__array_ufunc__ = None`, so
 NumPy ufuncs defer with a clear `TypeError` instead of assigning numeric meaning
@@ -183,8 +183,8 @@ print("object:", type(np.asarray(cells, dtype=object)[0]).__name__)
 ## Handing off to SciPy and scikit-learn
 
 Scattered-data interpolation (IDW, kriging, natural-neighbor) and coordinate
-clustering (k-means, DBSCAN, hierarchical) live in SciPy, scikit-gstat, and
-scikit-learn; gometry supplies their coordinate input.
+clustering (k-means, DBSCAN, hierarchical) live in [SciPy](https://scipy.org/), scikit-gstat, and
+[scikit-learn](https://scikit-learn.org/); gometry supplies their coordinate input.
 Pull a `float64` matrix with `np.asarray(geom.coords, dtype=np.float64)`
 (or use per-axis `.coords.x`/`.y`) and pass it straight in. Project to a metric CRS first when planar XY is wrong for geographic data:
 
@@ -214,4 +214,4 @@ arrays, then pass them to NumPy, SciPy, or scikit-learn.
 
 - [Arrow & storage](arrow.md) — columnar, zero-copy interchange beyond raw coordinates.
 - [DataFrames](dataframes.md) — store geometry columns in pandas/polars.
-- [Arrays & performance](../guide/arrays.md) — the `GeometryArray`/`CellArray`/`Groups` model.
+- [Arrays & performance](../guide/arrays.md) — the `GeometryArray`/`CellArray`/`ListArray` model.

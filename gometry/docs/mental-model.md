@@ -52,10 +52,55 @@ gometry does not use one Earth model for every operation:
   CRS-native frame; seam-crossing inputs are split into chart pieces. This is
   not a geodesic operation. See [spatial predicates](guide/predicates.md)
   and [constructive operations](guide/constructive.md).
-- **Partition with spatial keys** — H3, S2, geohash, and tiles select cells for
+- **Partition with spatial keys** — [H3](https://h3geo.org/),
+  [S2](https://s2geometry.io/), geohash, and tiles select cells for
   grouping, joining, and candidate filtering. S2 cell selection and hierarchy are
   seam-free, but S2 does not provide spherical boolean topology here. Exact source
   membership remains predicate-owned. See [grids & geocodes](guide/grids.md#the-spherical-model).
+
+```python exec="on" html="true"
+from _figures import panels
+import gometry as gm
+
+region = gm.box(2.20, 48.80, 2.45, 48.92, crs=4326)
+start = gm.Point(2.22, 48.82, crs=4326)
+end = gm.Point(2.43, 48.90, crs=4326)
+geodesic_route = gm.LineString([(start.x, start.y), (end.x, end.y)], crs=4326).segmentize(
+    2_000, path='geodesic'
+)
+window = gm.box(2.30, 48.84, 2.52, 48.96, crs=4326)
+overlap = gm.intersection(region, window)
+cells = gm.h3_cover(region, resolution=8)
+
+print(panels(
+    [
+        (
+            f'1. Ellipsoidal measurement ({round(region.area / 1e6)} km², {gm.distance(start, end) / 1000:.1f} km)',
+            {'source': region, 'result': geodesic_route, 'anchor': [start, end]},
+            'Ellipsoidal measurement evaluates area on the source chart region and geodesic distance between two anchor points.',
+        ),
+        (
+            '2. Planar chart topology (intersection)',
+            {'source': region, 'query': window, 'result': overlap},
+            'Planar chart topology intersects the source region and query window in coordinate space to produce the overlapping polygon.',
+        ),
+        (
+            f'3. Discrete grid keys ({len(cells)} H3 cells)',
+            {'candidate': cells.polygon, 'source': region},
+            'Discrete grid keys cover the source region with candidate H3 cells that extend past its edges and require predicate refinement.',
+        ),
+    ],
+    caption='One geographic region viewed through gometry’s three operation families: ellipsoidal measurement, planar chart topology, and discrete grid keys.',
+    alt='Three side-by-side panels compare ellipsoidal measurement of area and geodesic distance, planar chart polygon intersection, and candidate H3 grid cells covering the same geographic region.',
+    labels={
+        'source': 'source region',
+        'query': 'query window',
+        'candidate': 'grid candidates',
+        'result': 'measured / exact result',
+        'anchor': 'geodesic endpoints',
+    },
+))
+```
 
 ## Geometries are Python values
 
