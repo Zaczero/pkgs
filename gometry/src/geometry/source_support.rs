@@ -106,6 +106,18 @@ pub(crate) struct RingView<'a> {
     pub(crate) kind: RingKind,
 }
 
+/// Cartesian location for a single borrowed `Polygon` part without wrapping it
+/// in a `Shape`.
+pub(crate) fn cartesian_polygon_point_location(polygon: &Polygon, point: Point) -> Loc {
+    let mut location = StreamingLocation::for_stored_point(point);
+    location
+        .visit_polygon(polygon)
+        .expect("stored polygon point location does not construct exact values");
+    location
+        .finish_location()
+        .expect("stored polygon point location does not construct exact values")
+}
+
 /// Cartesian location for any source shape.
 pub(crate) fn cartesian_point_location(shape: &Shape, point: Point) -> Loc {
     let mut location = StreamingLocation::for_stored_point(point);

@@ -22,9 +22,11 @@ pub(crate) struct GateOperand<'a> {
 }
 
 impl<'a> GateOperand<'a> {
+    #[cfg(test)]
     pub(crate) const fn bounds(&self) -> Option<Bounds> {
         self.bounds
     }
+
     /// Read Cartesian gate facts off `row`, preferring `bounds` when the caller
     /// already holds them cached. Packed rows stay unmaterialized.
     pub(crate) fn cartesian(row: ShapeRow<'a>, bounds: Option<Bounds>) -> Self {

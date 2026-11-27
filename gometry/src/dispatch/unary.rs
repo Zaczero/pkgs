@@ -96,9 +96,7 @@ pub(crate) fn unary_scalar<R: BulkElement>(
         let potentially_bounded = scalar_unary_is_bounded(op, &plan, TopologyDomain::Cartesian)
             || (op == Operation::IsValid && plan.existing_structure_issue().is_some());
         if potentially_bounded {
-            let crs = geometry.crs_str();
-            if crs.is_none_or(crate::crs::is_wgs84_lonlat) {
-                let domain = crate::geometry::topology_domain(&geometry.frame)?;
+            if let Some(domain) = geometry.frame.cached_topology_domain() {
                 if scalar_unary_is_bounded(op, &plan, domain) {
                     return Ok(execute_unary_scalar(
                         geometry,
@@ -114,11 +112,17 @@ pub(crate) fn unary_scalar<R: BulkElement>(
             }
             let state = crate::crs::runtime_state_snapshot()?;
             if crate::crs::thread_caches_are_current(&state)
-                && let Some(info) = crate::crs::info_if_cached(crs.expect("tagged frame"), &state)?
+                && let Some(info) =
+                    crate::crs::info_if_cached(geometry.crs_str().expect("tagged frame"), &state)?
             {
                 let domain = info
                     .geographic_frame()
                     .map_or(TopologyDomain::Cartesian, TopologyDomain::Geographic);
+                crate::crs::cache_topology_domain(
+                    geometry.crs_str().expect("tagged frame"),
+                    domain,
+                    &state,
+                );
                 if scalar_unary_is_bounded(op, &plan, domain) {
                     return Ok(execute_unary_scalar(
                         geometry,

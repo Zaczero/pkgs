@@ -279,21 +279,21 @@ pub(super) fn fast_ring_area_columns(xs: &[f64], ys: &[f64], pairs: usize) -> Op
         return Some((0.0, 0.0));
     }
     let (&ox, &oy) = xs.first().zip(ys.first())?;
-    let x0s = xs.get(..pairs).expect("pairs fit the closed x column");
     let x1s = xs.get(1..=pairs).expect("pairs fit the closed x column");
-    let y0s = ys.get(..pairs).expect("pairs fit the closed y column");
     let y1s = ys.get(1..=pairs).expect("pairs fit the closed y column");
     let mut cross = 0.0_f64;
     let mut product_scale = 0.0_f64;
-    for ((&x0, &x1), (&y0, &y1)) in x0s.iter().zip(x1s).zip(y0s.iter().zip(y1s)) {
-        let x0 = x0 - ox;
-        let y0 = y0 - oy;
-        let x1 = x1 - ox;
-        let y1 = y1 - oy;
-        let term = x0 * y1 - x1 * y0;
-        let products = x0.abs() * y1.abs() + x1.abs() * y0.abs();
-        cross += term;
-        product_scale += products;
+    let mut rx0 = 0.0_f64;
+    let mut ry0 = 0.0_f64;
+    for (&x1, &y1) in std::iter::zip(x1s, y1s) {
+        let rx1 = x1 - ox;
+        let ry1 = y1 - oy;
+        let p1 = rx0 * ry1;
+        let p2 = rx1 * ry0;
+        cross += p1 - p2;
+        product_scale += p1.abs() + p2.abs();
+        rx0 = rx1;
+        ry0 = ry1;
     }
     // A non-finite term keeps the non-negative `product_scale` non-finite, so
     // one check after the loop leaves the loop free of branches.

@@ -467,12 +467,14 @@ impl CoordinateView {
                     offsets, row_map, ..
                 }) if row_map.is_identity() => {
                     let offsets = offsets.as_slice();
-                    let mut indexes = vec![zero; capacity];
+                    let mut indexes = Vec::with_capacity(capacity);
                     for (row, &[start, end]) in offsets.array_windows::<2>().enumerate() {
                         let start = start as usize;
                         let end = end as usize;
-                        indexes[start..end].fill(cast(row));
+                        debug_assert_eq!(indexes.len(), start);
+                        indexes.resize(end, cast(row));
                     }
+                    debug_assert_eq!(indexes.len(), capacity);
                     return indexes;
                 },
                 GeometryArrayStorage::Packed(PackedStorage::Polygons {
@@ -483,7 +485,7 @@ impl CoordinateView {
                 }) if row_map.is_identity() => {
                     let rings = ring_offsets.as_slice();
                     let polys = polygon_offsets.as_slice();
-                    let mut indexes = vec![zero; capacity];
+                    let mut indexes = Vec::with_capacity(capacity);
                     for (row, &[ring_start, ring_end]) in polys.array_windows::<2>().enumerate() {
                         let ring_start = ring_start as usize;
                         let ring_end = ring_end as usize;
@@ -492,8 +494,10 @@ impl CoordinateView {
                         }
                         let start = rings[ring_start] as usize;
                         let end = rings[ring_end] as usize;
-                        indexes[start..end].fill(cast(row));
+                        debug_assert_eq!(indexes.len(), start);
+                        indexes.resize(end, cast(row));
                     }
+                    debug_assert_eq!(indexes.len(), capacity);
                     return indexes;
                 },
                 GeometryArrayStorage::Mixed(_) | GeometryArrayStorage::Packed(_) => {},
@@ -506,20 +510,18 @@ impl CoordinateView {
         }
 
         // Mask / gather / window / mixed: one fill per coordinate run, logical
-        // row ids, missing rows skipped by `for_each`.
-        let mut indexes = vec![zero; capacity];
-        let mut remaining = indexes.as_mut_slice();
+        // row ids, missing rows skipped by `for_each`. `Vec::resize` writes
+        // directly into spare capacity without pre-zeroing the buffer.
+        let mut indexes = Vec::with_capacity(capacity);
         self.for_each(&mut |geometry, run| {
             let len = match run {
                 CoordRun::Seq(seq) => seq.len(),
                 CoordRun::Point(_) => 1,
             };
             let id = cast(geometry.unwrap_or(0));
-            let (output, rest) = std::mem::take(&mut remaining).split_at_mut(len);
-            output.fill(id);
-            remaining = rest;
+            indexes.resize(indexes.len().wrapping_add(len), id);
         });
-        debug_assert!(remaining.is_empty());
+        debug_assert_eq!(indexes.len(), capacity);
         indexes
     }
 

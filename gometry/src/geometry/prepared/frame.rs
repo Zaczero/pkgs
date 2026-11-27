@@ -124,7 +124,11 @@ impl FrameDependentCaches {
         bounds_sound: bool,
         route: GeographicTopologyRoute,
     ) {
-        if self.first_admission.set((frame, bounds_sound, route)).is_ok() {
+        if self
+            .first_admission
+            .set((frame, bounds_sound, route))
+            .is_ok()
+        {
             return;
         }
         *self

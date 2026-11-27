@@ -169,6 +169,11 @@ pub(super) struct CachedCrsExport {
     pub value: String,
 }
 
+pub(super) struct CachedTopologyDomain {
+    pub definition: SmolStr,
+    pub domain: crate::geometry::TopologyDomain,
+}
+
 /// Declare one thread-local CRS LRU cache and register it for clear/report.
 ///
 /// `reported` caches surface in [`cache_info`]; `internal` caches are cleared
@@ -289,7 +294,62 @@ crs_cache! {
     reported CRS_GEODESIC_CACHE, CRS_GEODESIC_CACHE_CAPACITY, CachedGeodesicObject, 256, "crs_geodesic";
     internal CRS_RHUMB_CACHE, CRS_RHUMB_CACHE_CAPACITY, CachedRhumbEllipsoid, 256;
     internal CRS_IN_CORE_DESCRIPTOR_CACHE, CRS_IN_CORE_DESCRIPTOR_CACHE_CAPACITY, super::in_core::CachedInCoreDescriptor, 256;
+    internal CRS_TOPOLOGY_DOMAIN_CACHE, CRS_TOPOLOGY_DOMAIN_CACHE_CAPACITY, CachedTopologyDomain, 256;
     reported CRS_EXPORT_CACHE, CRS_EXPORT_CACHE_CAPACITY, CachedCrsExport, 32, "crs_export";
+}
+
+/// Look up a cached `TopologyDomain` for `crs` if the current thread's CRS
+/// caches match `generation`. Checks the MRU tail first in O(1) without
+/// acquiring the global runtime `RwLock`.
+pub(crate) fn cached_topology_domain(
+    crs: &str,
+    generation: u64,
+) -> Option<crate::geometry::TopologyDomain> {
+    if !CRS_CACHE_GENERATION.with(|cached| *cached.borrow() == generation) {
+        return None;
+    }
+    CRS_TOPOLOGY_DOMAIN_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(last) = cache.last()
+            && last.definition == crs
+        {
+            return Some(last.domain);
+        }
+        let index = cache.iter().rposition(|item| item.definition == crs)?;
+        let entry = cache.remove(index);
+        let domain = entry.domain;
+        cache.push(entry);
+        Some(domain)
+    })
+}
+
+/// Record a resolved `TopologyDomain` in the current thread's generation-tagged
+/// cache after resolving `crs` under `state`.
+pub(crate) fn cache_topology_domain(
+    crs: &str,
+    domain: crate::geometry::TopologyDomain,
+    state: &RuntimeState,
+) {
+    ensure_thread_caches_current(state);
+    CRS_TOPOLOGY_DOMAIN_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(last) = cache.last()
+            && last.definition == crs
+        {
+            return;
+        }
+        if lru_promote(&mut cache, |item| item.definition == crs) {
+            return;
+        }
+        let _ = lru_insert(
+            &mut cache,
+            CRS_TOPOLOGY_DOMAIN_CACHE_CAPACITY,
+            CachedTopologyDomain {
+                definition: crs.into(),
+                domain,
+            },
+        );
+    });
 }
 
 pub(super) fn ensure_thread_caches_current(state: &RuntimeState) {
@@ -589,7 +649,7 @@ mod tests {
         (x[0], y[0])
     }
 
-    fn thread_cache_lengths() -> [usize; 17] {
+    fn thread_cache_lengths() -> [usize; 18] {
         [
             PROJ_CACHE.with(|cache| cache.borrow().len()),
             PROJ_DIAGNOSTIC_CACHE.with(|cache| cache.borrow().len()),
@@ -607,12 +667,13 @@ mod tests {
             CRS_GEODESIC_CACHE.with(|cache| cache.borrow().len()),
             CRS_RHUMB_CACHE.with(|cache| cache.borrow().len()),
             CRS_IN_CORE_DESCRIPTOR_CACHE.with(|cache| cache.borrow().len()),
+            CRS_TOPOLOGY_DOMAIN_CACHE.with(|cache| cache.borrow().len()),
             CRS_EXPORT_CACHE.with(|cache| cache.borrow().len()),
         ]
     }
 
     fn assert_thread_caches_are_empty() {
-        assert_eq!(thread_cache_lengths(), [0; 17]);
+        assert_eq!(thread_cache_lengths(), [0; 18]);
     }
 
     fn assert_some_thread_cache_is_warm() {

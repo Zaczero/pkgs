@@ -22,7 +22,7 @@ pub(crate) enum CellPickleArg {
 /// stable order exposed by cell arrays and set algebra; keeping the two keys
 /// separate matters for tiles, whose public identity is a packed Morton id
 /// while hierarchy subtraction walks a descendant range.
-pub(crate) trait HierarchicalCell: Copy + Eq {
+pub(crate) trait HierarchicalCell: Copy + Eq + 'static {
     fn depth(self) -> u8;
     fn max_depth() -> u8;
     fn public_key(self) -> u64;
@@ -77,7 +77,7 @@ pub(crate) trait GridCell: HierarchicalCell + Copy + Eq + Ord + Send + Sync {
 
 /// Rectangular lon/lat grid cells — per-system metadata plus hierarchy hooks
 /// that [`GridCell`] blanket-implements from [`RectCell`]'s bounds geometry.
-pub(crate) trait RectGridCell: RectCell + Send + Sync {
+pub(crate) trait RectGridCell: RectCell + Send + Sync + 'static {
     const MIN_DEPTH: u8;
     const MAX_DEPTH: u8;
     const DEPTH_NAME: &'static str;

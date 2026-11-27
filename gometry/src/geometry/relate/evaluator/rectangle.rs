@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::cartesian_polygon_point_location;
 
 /// The exact relation of two certified rectangles is the product of their
 /// one-dimensional endpoint/open-interval partitions.
@@ -171,8 +172,10 @@ pub(super) fn rectangle_location(x: Loc, y: Loc) -> Loc {
 }
 
 /// Exact test for whether closed segment `(a, b)` intersects closed axis-aligned
-/// rectangle `rect`. Uses exact Shewchuk `orient2d` on the four corners once the
-/// segment's bounding box overlaps `rect`.
+/// rectangle `rect`. Once the segment AABB overlaps `rect` and neither endpoint
+/// lies in `rect`, the signed line functional attains its extrema over `rect`
+/// at two opposite diagonal corners selected by `(b.x >= a.x) ^ (b.y >= a.y)`,
+/// reducing the exact test from 4 to 2 Shewchuk `orient2d` calls.
 fn segment_intersects_rect(a: XY, b: XY, rect: Bounds) -> bool {
     use crate::geometry::numerics::product::ExactSign;
     use crate::geometry::tessellation::exact::orient2d;
@@ -180,10 +183,8 @@ fn segment_intersects_rect(a: XY, b: XY, rect: Bounds) -> bool {
     if rect.contains_point(a) || rect.contains_point(b) {
         return true;
     }
-    let seg_minx = a.x.min(b.x);
-    let seg_maxx = a.x.max(b.x);
-    let seg_miny = a.y.min(b.y);
-    let seg_maxy = a.y.max(b.y);
+    let (seg_minx, seg_maxx) = if a.x <= b.x { (a.x, b.x) } else { (b.x, a.x) };
+    let (seg_miny, seg_maxy) = if a.y <= b.y { (a.y, b.y) } else { (b.y, a.y) };
     if seg_maxx < rect.minx()
         || seg_minx > rect.maxx()
         || seg_maxy < rect.miny()
@@ -191,23 +192,22 @@ fn segment_intersects_rect(a: XY, b: XY, rect: Bounds) -> bool {
     {
         return false;
     }
-    let corners = [
-        XY::new(rect.minx(), rect.miny()),
-        XY::new(rect.maxx(), rect.miny()),
-        XY::new(rect.maxx(), rect.maxy()),
-        XY::new(rect.minx(), rect.maxy()),
-    ];
-    let first = orient2d(a, b, corners[0]);
+    let (c0, c1) = if (b.x >= a.x) ^ (b.y >= a.y) {
+        (
+            XY::new(rect.minx(), rect.miny()),
+            XY::new(rect.maxx(), rect.maxy()),
+        )
+    } else {
+        (
+            XY::new(rect.minx(), rect.maxy()),
+            XY::new(rect.maxx(), rect.miny()),
+        )
+    };
+    let first = orient2d(a, b, c0);
     if first == ExactSign::Zero {
         return true;
     }
-    for &corner in &corners[1..] {
-        let sign = orient2d(a, b, corner);
-        if sign != first {
-            return true;
-        }
-    }
-    false
+    orient2d(a, b, c1) != first
 }
 
 fn coords_intersect_rect(coords: &impl crate::geometry::Coordinates, rect: Bounds) -> bool {
@@ -229,49 +229,123 @@ fn coords_intersect_rect(coords: &impl crate::geometry::Coordinates, rect: Bound
     false
 }
 
-fn ring_rect_hit(coords: &impl crate::geometry::Coordinates, rect: Bounds) -> (bool, Option<XY>) {
+enum RingRectHit {
+    None,
+    Vertex { point: XY, index: usize },
+    Crossing,
+}
+
+fn ring_rect_hit(coords: &impl crate::geometry::Coordinates, rect: Bounds) -> RingRectHit {
     let count = coords.coord_count();
     if count == 0 {
-        return (false, None);
+        return RingRectHit::None;
     }
     let mut prev = coords.nth_coord(0).xy();
     if rect.contains_point(prev) {
-        return (true, Some(prev));
+        return RingRectHit::Vertex {
+            point: prev,
+            index: 0,
+        };
     }
-    let mut any_hit = false;
     for index in 1..count {
         let next = coords.nth_coord(index).xy();
         if rect.contains_point(next) {
-            return (true, Some(next));
+            return RingRectHit::Vertex { point: next, index };
         }
-        if !any_hit && segment_intersects_rect(prev, next, rect) {
-            any_hit = true;
+        if segment_intersects_rect(prev, next, rect) {
+            return RingRectHit::Crossing;
         }
         prev = next;
     }
-    (any_hit, None)
+    RingRectHit::None
 }
 
-/// Exact Cartesian `intersects` fast path when one operand is a certified filled
-/// axis-aligned rectangle `rect` and the other is `row` (whose bounds already
-/// overlap `rect`). Returns `None` for cases that require the general DE-9IM
-/// evaluator (for example, a narrow polygon or cancelled spur piercing across
-/// `rect` with no vertex inside and all four corners outside).
-pub(crate) fn rectangle_intersects_row(rect: Bounds, row: ShapeRow<'_>) -> Option<bool> {
-    if let Some(line) = row.line_coords() {
-        return Some(coords_intersect_rect(&line, rect));
+/// Certify that vertex `index` of a hole-free 3- or 4-edge closed ring lies in
+/// the ring's occupied areal support without running full ray-cast point
+/// location. Retraced 1D spurs (`A->B->C->B->A`) and collinear folds fail this
+/// check and fall back to exact point location.
+fn simple_small_shell_vertex_is_occupied(
+    shell: &impl crate::geometry::Coordinates,
+    index: usize,
+) -> bool {
+    use crate::geometry::numerics::product::ExactSign;
+    use crate::geometry::tessellation::exact::orient2d;
+
+    let count = shell.coord_count();
+    if !(count == 4 || count == 5) {
+        return false;
     }
-    if let Some(mut rings) = row.polygon_rings() {
-        let shell = rings.next()?;
-        let (mut any_ring_hits, mut vertex_in_rect) = ring_rect_hit(&shell, rect);
-        if vertex_in_rect.is_none() {
-            for hole in rings {
-                let (hit, v) = ring_rect_hit(&hole, rect);
-                any_ring_hits |= hit;
-                if v.is_some() {
-                    vertex_in_rect = v;
+    let n = count.wrapping_sub(1);
+    let vertex_index = if index >= n { 0 } else { index };
+    let prev_index = if vertex_index == 0 {
+        n.wrapping_sub(1)
+    } else {
+        vertex_index.wrapping_sub(1)
+    };
+    let next_index = if vertex_index.wrapping_add(1) == n {
+        0
+    } else {
+        vertex_index.wrapping_add(1)
+    };
+    let prev = shell.nth_coord(prev_index).xy();
+    let curr = shell.nth_coord(vertex_index).xy();
+    let next = shell.nth_coord(next_index).xy();
+    if orient2d(prev, curr, next) == ExactSign::Zero {
+        return false;
+    }
+    if n == 4 {
+        let opposite_index = vertex_index.wrapping_add(2) % 4;
+        let opposite = shell.nth_coord(opposite_index).xy();
+        if same_point(opposite, curr) {
+            return false;
+        }
+    }
+    true
+}
+
+fn polygon_row_intersects_rect(rect: Bounds, row: ShapeRow<'_>) -> Option<bool> {
+    let mut rings = row.polygon_rings()?;
+    let shell = rings.next()?;
+    let shell_hit = ring_rect_hit(&shell, rect);
+    let mut first_hole = rings.next();
+    let has_holes = first_hole.is_some();
+
+    let mut any_ring_hits = !matches!(shell_hit, RingRectHit::None);
+    let mut vertex_in_rect = match shell_hit {
+        RingRectHit::Vertex { point, index } => {
+            if !has_holes
+                && point.x > rect.minx()
+                && point.x < rect.maxx()
+                && point.y > rect.miny()
+                && point.y < rect.maxy()
+                && simple_small_shell_vertex_is_occupied(&shell, index)
+            {
+                return Some(true);
+            }
+            Some(point)
+        },
+        RingRectHit::None | RingRectHit::Crossing => None,
+    };
+
+    if let Some(v) = vertex_in_rect
+        && let Ok(probe) = Point::new(v.x, v.y)
+        && cartesian_row_point_location(row, probe, false) != Loc::Exterior
+    {
+        return Some(true);
+    }
+
+    if vertex_in_rect.is_none() {
+        for hole in first_hole.take().into_iter().chain(rings) {
+            match ring_rect_hit(&hole, rect) {
+                RingRectHit::None => {},
+                RingRectHit::Crossing => {
+                    any_ring_hits = true;
+                },
+                RingRectHit::Vertex { point, .. } => {
+                    any_ring_hits = true;
+                    vertex_in_rect = Some(point);
                     break;
-                }
+                },
             }
         }
         if let Some(v) = vertex_in_rect
@@ -280,30 +354,253 @@ pub(crate) fn rectangle_intersects_row(rect: Bounds, row: ShapeRow<'_>) -> Optio
         {
             return Some(true);
         }
-        let corners = [
-            (rect.minx(), rect.miny()),
-            (rect.maxx(), rect.miny()),
-            (rect.maxx(), rect.maxy()),
-            (rect.minx(), rect.maxy()),
-        ];
-        let first_probe = Point::new(corners[0].0, corners[0].1).ok()?;
-        let first_loc = cartesian_row_point_location(row, first_probe, false);
-        if !any_ring_hits {
-            // No ring boundary meets the closed rectangle, so the entire
-            // rectangle lies in one connected component of R^2 \ (U rings).
-            return Some(first_loc != Loc::Exterior);
-        }
-        if first_loc != Loc::Exterior {
+    }
+
+    let corners = [
+        (rect.minx(), rect.miny()),
+        (rect.maxx(), rect.miny()),
+        (rect.maxx(), rect.maxy()),
+        (rect.minx(), rect.maxy()),
+    ];
+    let first_probe = Point::new(corners[0].0, corners[0].1).ok()?;
+    let first_loc = cartesian_row_point_location(row, first_probe, false);
+    if !any_ring_hits {
+        // No ring boundary meets the closed rectangle, so the entire
+        // rectangle lies in one connected component of R^2 \ (U rings).
+        return Some(first_loc != Loc::Exterior);
+    }
+    if first_loc != Loc::Exterior {
+        return Some(true);
+    }
+    for &(cx, cy) in &corners[1..] {
+        if let Ok(probe) = Point::new(cx, cy)
+            && cartesian_row_point_location(row, probe, false) != Loc::Exterior
+        {
             return Some(true);
         }
-        for &(cx, cy) in &corners[1..] {
-            if let Ok(probe) = Point::new(cx, cy)
-                && cartesian_row_point_location(row, probe, false) != Loc::Exterior
+    }
+    None
+}
+
+fn polygon_part_intersects_rect(rect: Bounds, polygon: &crate::geometry::Polygon) -> Option<bool> {
+    if let Some(bounds) = polygon.bounds()
+        && !bounds.intersects(rect)
+    {
+        return Some(false);
+    }
+    let has_holes = !polygon.holes.is_empty();
+    let shell_hit = ring_rect_hit(&polygon.shell, rect);
+    let mut any_ring_hits = !matches!(shell_hit, RingRectHit::None);
+    let mut vertex_in_rect = match shell_hit {
+        RingRectHit::Vertex { point, index } => {
+            if !has_holes
+                && point.x > rect.minx()
+                && point.x < rect.maxx()
+                && point.y > rect.miny()
+                && point.y < rect.maxy()
+                && simple_small_shell_vertex_is_occupied(&polygon.shell, index)
             {
                 return Some(true);
             }
+            Some(point)
+        },
+        RingRectHit::None | RingRectHit::Crossing => None,
+    };
+
+    let probe_polygon = |point: XY| -> Option<bool> {
+        let probe = Point::new(point.x, point.y).ok()?;
+        Some(cartesian_polygon_point_location(polygon, probe) != Loc::Exterior)
+    };
+
+    if let Some(v) = vertex_in_rect
+        && probe_polygon(v) == Some(true)
+    {
+        return Some(true);
+    }
+    if vertex_in_rect.is_none() {
+        for hole in polygon.holes.iter() {
+            match ring_rect_hit(hole, rect) {
+                RingRectHit::None => {},
+                RingRectHit::Crossing => {
+                    any_ring_hits = true;
+                },
+                RingRectHit::Vertex { point, .. } => {
+                    any_ring_hits = true;
+                    vertex_in_rect = Some(point);
+                    break;
+                },
+            }
         }
-        return None;
+        if let Some(v) = vertex_in_rect
+            && probe_polygon(v) == Some(true)
+        {
+            return Some(true);
+        }
+    }
+
+    let corners = [
+        XY::new(rect.minx(), rect.miny()),
+        XY::new(rect.maxx(), rect.miny()),
+        XY::new(rect.maxx(), rect.maxy()),
+        XY::new(rect.minx(), rect.maxy()),
+    ];
+    let first_occupied = probe_polygon(corners[0])?;
+    if !any_ring_hits {
+        return Some(first_occupied);
+    }
+    if first_occupied {
+        return Some(true);
+    }
+    for &corner in &corners[1..] {
+        if probe_polygon(corner) == Some(true) {
+            return Some(true);
+        }
     }
     None
+}
+
+fn rectangle_intersects_shape(
+    rect: Bounds,
+    shape: &Shape,
+    owners: &mut crate::geometry::SharedShapeOwners,
+) -> Option<bool> {
+    match shape {
+        Shape::Empty(..) => Some(false),
+        Shape::Point(point) => Some(rect.contains_point(point.xy())),
+        Shape::MultiPoint(points) => {
+            Some(points.points().any(|point| rect.contains_point(point.xy())))
+        },
+        Shape::LineString(line) => Some(coords_intersect_rect(line, rect)),
+        Shape::MultiLineString(lines) => {
+            Some(lines.iter().any(|line| coords_intersect_rect(line, rect)))
+        },
+        Shape::Polygon(_) => polygon_row_intersects_rect(rect, ShapeRow::Shape(shape)),
+        Shape::MultiPolygon(polygons) => {
+            let mut any_unknown = false;
+            for polygon in polygons.iter() {
+                match polygon_part_intersects_rect(rect, polygon) {
+                    Some(true) => return Some(true),
+                    Some(false) => {},
+                    None => any_unknown = true,
+                }
+            }
+            (!any_unknown).then_some(false)
+        },
+        Shape::GeometryCollection(parts) => {
+            if !owners.first_collection(parts.as_slice(), parts.members_are_shared()) {
+                return Some(false);
+            }
+            let mut any_unknown = false;
+            for part in parts {
+                match rectangle_intersects_shape(rect, part, owners) {
+                    Some(true) => return Some(true),
+                    Some(false) => {},
+                    None => any_unknown = true,
+                }
+            }
+            (!any_unknown).then_some(false)
+        },
+    }
+}
+
+/// Exact Cartesian `intersects` fast path when one operand is a certified filled
+/// axis-aligned rectangle `rect` and the other is `row` (whose bounds already
+/// overlap `rect`). Returns `None` for cases that require the general DE-9IM
+/// evaluator (for example, a narrow polygon or cancelled spur piercing across
+/// `rect` with no vertex inside and all four corners outside).
+pub(crate) fn rectangle_intersects_row(rect: Bounds, row: ShapeRow<'_>) -> Option<bool> {
+    if let Some(point) = row.point() {
+        return Some(rect.contains_point(point.xy()));
+    }
+    if let Some(line) = row.line_coords() {
+        return Some(coords_intersect_rect(&line, rect));
+    }
+    if row.polygon_rings().is_some() {
+        return polygon_row_intersects_rect(rect, row);
+    }
+    let shape = match row {
+        ShapeRow::Shape(shape) => shape,
+        ShapeRow::Handle(plan) => plan.shape(),
+        ShapeRow::Point(_) | ShapeRow::Packed(_) => return None,
+    };
+    rectangle_intersects_shape(
+        rect,
+        shape,
+        &mut crate::geometry::SharedShapeOwners::for_collections(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::parse_wkt;
+
+    #[test]
+    fn rectangle_intersects_row_handles_multipart_and_collections() {
+        let rect = Bounds::new(0.0, 0.0, 2.0, 2.0).unwrap();
+        let mp_hit = parse_wkt("MULTIPOINT ((5 5), (1 1))").unwrap();
+        let mp_miss = parse_wkt("MULTIPOINT ((5 5), (-1 -1))").unwrap();
+        assert_eq!(
+            rectangle_intersects_row(rect, ShapeRow::Shape(&mp_hit)),
+            Some(true)
+        );
+        assert_eq!(
+            rectangle_intersects_row(rect, ShapeRow::Shape(&mp_miss)),
+            Some(false)
+        );
+
+        let mls_hit = parse_wkt("MULTILINESTRING ((5 5, 6 6), (-1 1, 3 1))").unwrap();
+        let mls_miss = parse_wkt("MULTILINESTRING ((5 5, 6 6), (-2 -2, -1 -2))").unwrap();
+        assert_eq!(
+            rectangle_intersects_row(rect, ShapeRow::Shape(&mls_hit)),
+            Some(true)
+        );
+        assert_eq!(
+            rectangle_intersects_row(rect, ShapeRow::Shape(&mls_miss)),
+            Some(false)
+        );
+
+        let mpoly_hit =
+            parse_wkt("MULTIPOLYGON (((5 5, 6 5, 6 6, 5 6, 5 5)), ((1 1, 3 1, 3 3, 1 3, 1 1)))")
+                .unwrap();
+        let mpoly_miss = parse_wkt(
+            "MULTIPOLYGON (((5 5, 6 5, 6 6, 5 6, 5 5)), ((-3 -3, -1 -3, -1 -1, -3 -1, -3 -3)))",
+        )
+        .unwrap();
+        assert_eq!(
+            rectangle_intersects_row(rect, ShapeRow::Shape(&mpoly_hit)),
+            Some(true)
+        );
+        assert_eq!(
+            rectangle_intersects_row(rect, ShapeRow::Shape(&mpoly_miss)),
+            Some(false)
+        );
+
+        let gc_hit = Shape::geometry_collection(vec![mp_miss.clone(), mls_hit]).unwrap();
+        let gc_miss = Shape::geometry_collection(vec![mp_miss, mpoly_miss]).unwrap();
+        assert_eq!(
+            rectangle_intersects_row(rect, ShapeRow::Shape(&gc_hit)),
+            Some(true)
+        );
+        assert_eq!(
+            rectangle_intersects_row(rect, ShapeRow::Shape(&gc_miss)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn rectangle_intersects_row_preserves_cancelled_spur_semantics() {
+        let rect = Bounds::new(0.5, 0.5, 1.5, 1.5).unwrap();
+        // A polygon with a 1D retraced spur reaching strictly inside `rect` at (1, 1):
+        // the spur cancels out of occupied areal support, so `intersects` must be false.
+        let spur_poly =
+            parse_wkt("POLYGON ((0 0, 2 0, 2 0.2, 1 1, 2 0.2, 2 0.4, 0 0.4, 0 0))").unwrap();
+        let rect_shape =
+            parse_wkt("POLYGON ((0.5 0.5, 1.5 0.5, 1.5 1.5, 0.5 1.5, 0.5 0.5))").unwrap();
+        let expected = rect_shape.intersects(&spur_poly).unwrap();
+        assert!(!expected);
+        if let Some(fast) = rectangle_intersects_row(rect, ShapeRow::Shape(&spur_poly)) {
+            assert_eq!(fast, expected);
+        }
+    }
 }

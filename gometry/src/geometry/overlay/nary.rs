@@ -63,6 +63,27 @@ macro_rules! puntal_nary_lane {
     }};
 }
 
+/// Binary Cartesian overlay reusing already-computed operand bounds from
+/// `PreparedPlan`. Disjoint intersections return immediately without staging
+/// or sorting, and intersecting pairs skip per-pair `Vec` bounds allocations.
+pub(crate) fn overlay_binary_cartesian_with_bounds(
+    left: &Shape,
+    left_bounds: Option<Bounds>,
+    right: &Shape,
+    right_bounds: Option<Bounds>,
+    op: OverlayOp,
+    strictness: Strictness,
+) -> Result<Shape> {
+    overlay_all_inner::<&Shape, crate::crs::GeodesicMetric>(
+        &[left, right],
+        TopologyDomain::Cartesian,
+        op,
+        strictness,
+        Some(&[left_bounds, right_bounds]),
+        None,
+    )
+}
+
 /// Evaluate one or more operands in the canonical overlay owner.
 ///
 /// Binary Cartesian puntal pairs use set membership; all other inputs retain
@@ -170,6 +191,34 @@ fn overlay_all_inner<S: Borrow<Shape>, M: crate::geometry::ChartMetric>(
             ExactPartitionBudget::Charge,
         )? {
             return Ok(shape);
+        }
+        // Binary Cartesian fast path: avoid Vec<&Shape> and Vec<Option<Bounds>>
+        // allocations on batch pairwise overlay when bounds are already known.
+        let left_bounds = overlay_operand_bounds(known_bounds, 0, left);
+        let right_bounds = overlay_operand_bounds(known_bounds, 1, right);
+        if op == OverlayOp::Intersection {
+            if left_bounds
+                .zip(right_bounds)
+                .is_none_or(|(lb, rb)| !lb.intersects(rb))
+            {
+                return Ok(empty_nary_overlay_shape(&[left, right], op));
+            }
+            let mut pair = [left, right];
+            sort_overlay_inputs!(pair, op);
+            let declared_axes = overlay_declared_axes(&pair, op);
+            let shape = exact_partition_overlay::<M>(
+                &pair,
+                op,
+                declared_axes,
+                strictness.is_strict(),
+                ExactPartitionBudget::Charge,
+                &context,
+            )?;
+            return Ok(if shape.is_empty() {
+                empty_nary_overlay_shape(&pair, op)
+            } else {
+                shape.normalize()?
+            });
         }
     }
     overlay_all_with_bounds_certificates_and_metric(geometries, &context, op, strictness, true)

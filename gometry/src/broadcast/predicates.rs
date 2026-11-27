@@ -154,35 +154,43 @@ pub(crate) fn predicate_pairwise_arrays(
                         if let Some(verdict) = spec.pre_topology(&left_gate, &right_gate) {
                             return Ok(verdict);
                         }
-                        if matches!(spec.predicate, Predicate::Intersects | Predicate::Disjoint) {
-                            if let Some(verdict) =
+                        if matches!(spec.predicate, Predicate::Intersects | Predicate::Disjoint)
+                            && let Some(verdict) =
                                 engine::row_point_intersection(&spec, left, right)?
-                            {
-                                return Ok(verdict);
-                            }
-                            let left = left_rows.prepared_at_with_bounds(
-                                index,
-                                left,
-                                left_gate.bounds(),
-                            )?;
-                            let right = right_rows.prepared_at_with_bounds(
-                                index,
-                                right,
-                                right_gate.bounds(),
-                            )?;
-                            engine::topology_pair_after_gates(
-                                &spec,
-                                &PreparedTopologyPair::cartesian(&left, &right),
-                            )
-                        } else {
-                            crate::geometry::predicate_rows(left, right, spec.predicate)
+                        {
+                            return Ok(verdict);
                         }
+                        crate::geometry::predicate_rows(left, right, spec.predicate)
                     })
                 },
                 TopologyDomain::Geographic(frame) => {
                     pairs!(index, left, right, {
                         if let Some(verdict) = spec.predicate.kind_gate(left.kind(), right.kind()) {
                             return Ok(verdict);
+                        }
+                        let left_cached = left_bounds
+                            .as_ref()
+                            .and_then(|bounds| bounds.get(index).copied().flatten());
+                        let right_cached = right_bounds
+                            .as_ref()
+                            .and_then(|bounds| bounds.get(index).copied().flatten());
+                        if let Some(lb) = left_cached.or_else(|| left.quick_bounds())
+                            && let Some(rb) = right_cached.or_else(|| right.quick_bounds())
+                            && frame.bounds_certify_ordinary_support(lb)
+                            && frame.bounds_certify_ordinary_support(rb)
+                        {
+                            let left_gate = GateOperand::cartesian(left, Some(lb));
+                            let right_gate = GateOperand::cartesian(right, Some(rb));
+                            if let Some(verdict) = spec.pre_topology(&left_gate, &right_gate) {
+                                return Ok(verdict);
+                            }
+                            if matches!(spec.predicate, Predicate::Intersects | Predicate::Disjoint)
+                                && let Some(verdict) =
+                                    engine::row_point_intersection(&spec, left, right)?
+                            {
+                                return Ok(verdict);
+                            }
+                            return crate::geometry::predicate_rows(left, right, spec.predicate);
                         }
                         let left = left_rows.prepared_at(index, left)?;
                         let right = right_rows.prepared_at(index, right)?;

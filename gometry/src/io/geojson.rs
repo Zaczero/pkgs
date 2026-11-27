@@ -470,11 +470,17 @@ pub(crate) fn parse_geojson_at(value: &Value, path: &str) -> Result<Shape> {
 
 #[path = "geojson_object.rs"]
 mod geojson_object;
+#[path = "geojson_stream.rs"]
+mod geojson_stream;
 // Crate-visible for feature decoding and the shared §7.1 check.
 pub(crate) use geojson_object::{
     DefiningMembers, GeoJsonMemberKind, json_number_to_f64, reject_rfc7946_cross_type_members,
     validate_geojson_bbox, validate_geojson_bbox_member, validate_geojson_feature_id,
     validate_geojson_feature_members, validate_geojson_feature_properties,
+};
+pub(crate) use geojson_stream::{
+    parse_geojson_bytes_streaming, parse_geojson_bytes_streaming_with_legacy_crs,
+    parse_geojson_str_streaming,
 };
 
 fn json_number(value: &Value, message: &'static str) -> Result<f64> {

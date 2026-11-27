@@ -44,6 +44,23 @@ pub(crate) fn scalar_vs_shapes<'a>(
                     if let Some(verdict) = evaluator.kind_gate(row) {
                         return Ok(verdict);
                     }
+                    let row_bounds = element_bounds
+                        .as_ref()
+                        .and_then(|bounds| bounds.get(index).copied().flatten());
+                    if let Some(verdict) = evaluator.geographic_ordinary_fast(
+                        frame,
+                        row,
+                        row_bounds,
+                        element_count,
+                        || {
+                            row_operation.as_mut().map_or_else(
+                                || crate::array::PreparedRow::transient(row),
+                                |operation| operation.prepared_at(index, row),
+                            )
+                        },
+                    ) {
+                        return verdict;
+                    }
                     let element = row_operation.as_mut().map_or_else(
                         || crate::array::PreparedRow::transient(row),
                         |operation| operation.prepared_at(index, row),

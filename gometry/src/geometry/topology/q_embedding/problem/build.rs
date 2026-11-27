@@ -32,10 +32,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             || emission.publication.counts.len() != emission.fragment_recipes.len()
             || emission.publication.ordinates.len() != emission.publication.samples.len()
         {
-            return Err(GeometryErrorKind::Invalid(
-                "Q publication inventory does not match its fragment recipes".into(),
-            )
-            .into());
+            return Err(GeometryErrorKind::NativeRefinementMismatch.into());
         }
         budget.charge_into_error(
             u64::try_from(emission.fragment_recipes.len())
@@ -55,20 +52,19 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             if fragment.recipe.0 as usize != index
                 || fragment.trace.rows.edge_count().checked_add(1) != Some(fragment.points.len())
             {
-                return Err(GeometryErrorKind::Invalid(
-                    "Q publication fragment trace is not indexed by its recipe".into(),
-                )
-                .into());
+                return Err(GeometryErrorKind::NativeRefinementMismatch.into());
             }
-            *publication_counts.get_mut(index).ok_or_else(|| {
-                GeometryErrorKind::Invalid("Q publication count row is unknown".into())
-            })? = fragment.trace.samples.len();
-            let previous = *publication_chord_offsets.last().ok_or_else(|| {
-                GeometryErrorKind::Invalid("Q publication chord prefix is empty".into())
-            })?;
-            let edge_count = fragment.points.len().checked_sub(1).ok_or_else(|| {
-                GeometryErrorKind::Invalid("Q publication fragment has no endpoints".into())
-            })?;
+            *publication_counts
+                .get_mut(index)
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)? = fragment.trace.samples.len();
+            let previous = *publication_chord_offsets
+                .last()
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
+            let edge_count = fragment
+                .points
+                .len()
+                .checked_sub(1)
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             publication_chord_offsets.push(
                 previous
                     .checked_add(edge_count)
@@ -79,10 +75,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             u64::try_from(publication_counts.len()).map_err(|_| ResourceError::SizeOverflow)?,
         )?;
         if publication_counts != emission.publication.counts {
-            return Err(GeometryErrorKind::Invalid(
-                "Q publication sample counts disagree with their traces".into(),
-            )
-            .into());
+            return Err(GeometryErrorKind::NativeRefinementMismatch.into());
         }
         budget.charge_into_error(
             u64::try_from(publication_counts.len()).map_err(|_| ResourceError::SizeOverflow)?,
@@ -90,13 +83,14 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
         let mut family_occurrences = vec![0_u32; publication_counts.len()];
         for sample in &emission.publication.samples {
             budget.charge_into_error(1)?;
-            let family_recipe = sample.family.fragment_recipe().ok_or_else(|| {
-                GeometryErrorKind::Invalid("Q publication sample has no fragment family".into())
-            })?;
+            let family_recipe = sample
+                .family
+                .fragment_recipe()
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             let parent = family_recipe.0 as usize;
-            let occurrence = family_occurrences.get_mut(parent).ok_or_else(|| {
-                GeometryErrorKind::Invalid("Q publication sample parent is unknown".into())
-            })?;
+            let occurrence = family_occurrences
+                .get_mut(parent)
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             let source_trace_valid = match &sample.source_trace {
                 None => true,
                 Some(TraceRequestLocation::Edge { .. } | TraceRequestLocation::Root { .. }) => {
@@ -107,11 +101,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
                         .publication
                         .fragments
                         .get(recipe.0 as usize)
-                        .ok_or_else(|| {
-                            GeometryErrorKind::Invalid(
-                                "Q publication sample source trace is unknown".into(),
-                            )
-                        })?;
+                        .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                     let trace_sample = fragment.trace.samples.get(row.index());
                     *recipe == family_recipe
                         && fragment.recipe == *recipe
@@ -133,10 +123,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
                 )?
                 || !source_trace_valid
             {
-                return Err(GeometryErrorKind::Invalid(
-                    "Q publication sample references an unknown producer or source ramp".into(),
-                )
-                .into());
+                return Err(GeometryErrorKind::NativeRefinementMismatch.into());
             }
             *occurrence = occurrence
                 .checked_add(1)
@@ -145,10 +132,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
         for (&occurrences, &count) in family_occurrences.iter().zip(&publication_counts) {
             budget.charge_into_error(1)?;
             if usize::try_from(occurrences).map_err(|_| ResourceError::SizeOverflow)? != count {
-                return Err(GeometryErrorKind::Invalid(
-                    "Q publication families do not cover their materialized samples".into(),
-                )
-                .into());
+                return Err(GeometryErrorKind::NativeRefinementMismatch.into());
             }
         }
         budget.charge_into_error(
@@ -160,49 +144,41 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             budget.charge_into_error(1)?;
             match walk.owner {
                 RecipeWalkOwner::Cycle(cycle) => {
-                    emission.plan.cycles.get(cycle).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "Q recipe walk references an unknown cycle".into(),
-                        )
-                    })?;
+                    emission
+                        .plan
+                        .cycles
+                        .get(cycle)
+                        .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                 },
                 RecipeWalkOwner::Line(line) => {
-                    emission.plan.line_paths.get(line).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "Q recipe walk references an unknown line".into(),
-                        )
-                    })?;
+                    emission
+                        .plan
+                        .line_paths
+                        .get(line)
+                        .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                 },
                 RecipeWalkOwner::SourceRing(ring, _) => {
-                    topology.sources.rings.get(ring).ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "Q recipe walk references an unknown source ring".into(),
-                        )
-                    })?;
+                    topology
+                        .sources
+                        .rings
+                        .get(ring)
+                        .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                 },
             }
             for &recipe_id in &walk.fragments {
                 budget.charge_into_error(1)?;
                 let seen = seen_fragments
                     .get_mut(recipe_id.0 as usize)
-                    .ok_or_else(|| {
-                        GeometryErrorKind::Invalid("Q recipe walk has an unknown fragment".into())
-                    })?;
+                    .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                 if std::mem::replace(seen, true) {
-                    return Err(GeometryErrorKind::Invalid(
-                        "Q fragment appears in more than one publication walk".into(),
-                    )
-                    .into());
+                    return Err(GeometryErrorKind::NativeRefinementMismatch.into());
                 }
             }
         }
         for &seen in &seen_fragments {
             budget.charge_into_error(1)?;
             if !seen {
-                return Err(GeometryErrorKind::Invalid(
-                    "Q fragment is missing its publication walk".into(),
-                )
-                .into());
+                return Err(GeometryErrorKind::NativeRefinementMismatch.into());
             }
         }
         budget.charge_into_error(
@@ -223,47 +199,38 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
                     budget.charge_into_error(1)?;
                     *selected_area_recipes
                         .get_mut(recipe.0 as usize)
-                        .ok_or_else(|| {
-                            GeometryErrorKind::Invalid(
-                                "selected Q cycle references an unknown source recipe".into(),
-                            )
-                        })? = true;
+                        .ok_or(GeometryErrorKind::NativeRefinementMismatch)? = true;
                 }
             }
         }
         for (index, recipe) in emission.fragment_recipes.iter().enumerate() {
             budget.charge_into_error(1)?;
             if recipe.id.0 as usize != index {
-                return Err(GeometryErrorKind::Invalid(
-                    "Q fragment recipes are not indexed by FragmentRecipeId".into(),
-                )
-                .into());
+                return Err(GeometryErrorKind::NativeRefinementMismatch.into());
             }
             let [from_id, to_id] = recipe.endpoints;
-            let from = q.ports.get(from_id.0 as usize).ok_or_else(|| {
-                GeometryErrorKind::Invalid("Q fragment recipe start is unknown".into())
-            })?;
-            let to = q.ports.get(to_id.0 as usize).ok_or_else(|| {
-                GeometryErrorKind::Invalid("Q fragment recipe end is unknown".into())
-            })?;
+            let from = q
+                .ports
+                .get(from_id.0 as usize)
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
+            let to = q
+                .ports
+                .get(to_id.0 as usize)
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             emission.source_nodes.source_node(from.node)?;
             emission.source_nodes.source_node(to.node)?;
             let reference_endpoints = recipe.reference_endpoints(topology, budget)?;
-            let publication_fragment =
-                emission.publication.fragments.get(index).ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "Q fragment has no frozen publication reference".into(),
-                    )
-                })?;
+            let publication_fragment = emission
+                .publication
+                .fragments
+                .get(index)
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             if !reference_endpoints[0]
                 .try_eq_with_work(&publication_fragment.exact_endpoints[0], budget)?
                 || !reference_endpoints[1]
                     .try_eq_with_work(&publication_fragment.exact_endpoints[1], budget)?
             {
-                return Err(GeometryErrorKind::Invalid(
-                    "Q publication reference differs from its exact recipe endpoints".into(),
-                )
-                .into());
+                return Err(GeometryErrorKind::NativeRefinementMismatch.into());
             }
             let mut has_areal_owner = false;
             for range in &recipe.ranges {
@@ -272,11 +239,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
                     .sources
                     .edges
                     .get(range.source_edge.0 as usize)
-                    .ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "Q fragment recipe source edge is unknown".into(),
-                        )
-                    })?;
+                    .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                 has_areal_owner |= matches!(edge.kind, SourceEdgeKind::Ring { .. });
                 if edge.id != range.source_edge
                     || !super::super::super::exact::in_unit_interval_with_work(
@@ -288,10 +251,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
                         budget,
                     )?
                 {
-                    return Err(GeometryErrorKind::Invalid(
-                        "Q fragment recipe has an invalid directed source range".into(),
-                    )
-                    .into());
+                    return Err(GeometryErrorKind::NativeRefinementMismatch.into());
                 }
                 for producer_parameter in [&range.producer_start, &range.producer_end] {
                     budget.charge_into_error(1)?;
@@ -299,10 +259,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
                         producer_parameter,
                         budget,
                     )? {
-                        return Err(GeometryErrorKind::Invalid(
-                            "Q source range has an invalid affine producer parameter".into(),
-                        )
-                        .into());
+                        return Err(GeometryErrorKind::NativeRefinementMismatch.into());
                     }
                 }
             }
@@ -316,10 +273,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             ) && !has_areal_owner
                 && !selected_linework_cycle
             {
-                return Err(GeometryErrorKind::Invalid(
-                    "areal Q recipe lost its source-face ownership".into(),
-                )
-                .into());
+                return Err(GeometryErrorKind::NativeRefinementMismatch.into());
             }
         }
         for planned in planned_area_rings(emission.plan) {
@@ -335,9 +289,10 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             while low < high {
                 budget.charge_into_error(1)?;
                 let middle = low.midpoint(high);
-                let fact = emission.selected_regions.get(middle).ok_or_else(|| {
-                    GeometryErrorKind::Invalid("Q selected region index is unknown".into())
-                })?;
+                let fact = emission
+                    .selected_regions
+                    .get(middle)
+                    .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                 match fact.root.cmp(&region) {
                     Ordering::Less => {
                         low = middle.wrapping_add(1);
@@ -350,10 +305,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
                 }
             }
             if !found {
-                return Err(GeometryErrorKind::Invalid(
-                    "Q area emission references a region without retained pole facts".into(),
-                )
-                .into());
+                return Err(GeometryErrorKind::NativeRefinementMismatch.into());
             }
         }
         budget.charge_into_error(
@@ -375,13 +327,13 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             .chain(&q.source_point_ports)
         {
             budget.charge_into_error(1)?;
-            let port = q.ports.get(port_id.0 as usize).ok_or_else(|| {
-                GeometryErrorKind::Invalid("Q stored-node port is unknown".into())
-            })?;
+            let port = q
+                .ports
+                .get(port_id.0 as usize)
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             *stored_nodes
                 .get_mut(port.node.0 as usize)
-                .ok_or_else(|| GeometryErrorKind::Invalid("Q stored node is unknown".into()))? =
-                true;
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)? = true;
         }
         for node in &q.nodes {
             budget.charge_into_error(1)?;
@@ -389,9 +341,7 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             let is_stored = stored_nodes
                 .get(node.id.0 as usize)
                 .copied()
-                .ok_or_else(|| {
-                    GeometryErrorKind::Invalid("Q node has no stored-node state".into())
-                })?;
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             let exact = if is_stored {
                 None
             } else {
@@ -430,12 +380,9 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             budget.charge_into_error(1)?;
             let slot = cut_index_by_node
                 .get_mut(cut.node.0 as usize)
-                .ok_or_else(|| GeometryErrorKind::Invalid("Q cut node is unknown".into()))?;
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             if slot.replace(cut_index).is_some() {
-                return Err(GeometryErrorKind::Invalid(
-                    "Q embedding emission repeats a cut node".into(),
-                )
-                .into());
+                return Err(GeometryErrorKind::NativeRefinementMismatch.into());
             }
         }
         let exact_faces = if emission.areal_spans.is_empty() {
@@ -461,16 +408,10 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             budget,
         )?;
         if publication_sample_nodes.len() != emission.publication.samples.len() {
-            return Err(GeometryErrorKind::Invalid(
-                "publication sample-to-node mapping is incomplete".into(),
-            )
-            .into());
+            return Err(GeometryErrorKind::NativeRefinementMismatch.into());
         }
         if publication_chord_offsets.last().copied() != Some(publication_chords.len()) {
-            return Err(GeometryErrorKind::Invalid(
-                "Q publication chord offsets do not cover their fragments".into(),
-            )
-            .into());
+            return Err(GeometryErrorKind::NativeRefinementMismatch.into());
         }
         budget.charge_into_error(
             u64::try_from(ordinates.len()).map_err(|_| ResourceError::SizeOverflow)?,
@@ -481,25 +422,17 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
             let node = publication_nodes
                 .nodes()
                 .get(node_id.0 as usize)
-                .ok_or_else(|| {
-                    GeometryErrorKind::Invalid("Q publication ordinate node is unknown".into())
-                })?;
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             if let NodeAuthority::Source(source_node) = &node.authority {
                 let sample_ordinates = emission
                     .publication
                     .ordinates
                     .get(sample_index)
                     .copied()
-                    .ok_or_else(|| {
-                        GeometryErrorKind::Invalid("Q publication ordinate row is unknown".into())
-                    })?;
+                    .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                 let source_ordinates = merged_ordinates
                     .get_mut(source_node.0 as usize)
-                    .ok_or_else(|| {
-                        GeometryErrorKind::Invalid(
-                            "Q publication source ordinate node is unknown".into(),
-                        )
-                    })?;
+                    .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                 source_ordinates.merge(sample_ordinates);
             }
         }
@@ -517,11 +450,10 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
                 else {
                     continue;
                 };
-                let candidates = published.domains.get(node.0 as usize).ok_or_else(|| {
-                    GeometryErrorKind::Invalid(
-                        "publication chord endpoint has no candidate domain".into(),
-                    )
-                })?;
+                let candidates = published
+                    .domains
+                    .get(node.0 as usize)
+                    .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
                 chord.radius = chord.radius.max(published_candidate_radius(
                     frame, exact, candidates, budget,
                 )?);
@@ -597,9 +529,9 @@ impl<'topology, 'emission, 'access, 'metric, M: ChartMetric>
         let mut source_constructed = 0_usize;
         for &node in &source_seeds {
             budget.charge_into_error(1)?;
-            let axes = movable_axes.get(node.0 as usize).ok_or_else(|| {
-                GeometryErrorKind::Invalid("prepared Q source node has no movability row".into())
-            })?;
+            let axes = movable_axes
+                .get(node.0 as usize)
+                .ok_or(GeometryErrorKind::NativeRefinementMismatch)?;
             if axes.iter().any(|&movable| movable) {
                 source_constructed = source_constructed
                     .checked_add(1)

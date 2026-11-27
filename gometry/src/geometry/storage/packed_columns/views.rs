@@ -382,6 +382,10 @@ impl PolygonColumns<'_> {
 }
 
 impl<'a> PolygonColumns<'a> {
+    pub(crate) const fn selection(&self) -> RowSelectionRef<'a> {
+        self.row_map
+    }
+
     pub(crate) const fn coords(&self) -> &CoordSeq {
         self.coords
     }

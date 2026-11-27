@@ -830,13 +830,19 @@ fn bounds_values_from_columns_impl<const MASKED: bool>(
             }
         },
         PackedColumns::Lines(line_columns) => {
-            for row in 0..line_columns.rows() {
-                if MASKED && missing.is_some_and(|mask| mask.is_missing(row)) {
-                    values.push([f64::NAN; 4]);
-                    continue;
+            if !MASKED && line_columns.selection().is_identity() {
+                for &[start, end] in line_columns.offsets().array_windows::<2>() {
+                    values.push(row_bounds_values(xs, ys, start as usize..end as usize));
                 }
-                let window = line_columns.row_window(row);
-                values.push(row_bounds_values(xs, ys, window));
+            } else {
+                for row in 0..line_columns.rows() {
+                    if MASKED && missing.is_some_and(|mask| mask.is_missing(row)) {
+                        values.push([f64::NAN; 4]);
+                        continue;
+                    }
+                    let window = line_columns.row_window(row);
+                    values.push(row_bounds_values(xs, ys, window));
+                }
             }
         },
         PackedColumns::Polygons(polygon_columns) => {
@@ -856,6 +862,26 @@ fn bounds_values_from_columns_impl<const MASKED: bool>(
                         ys,
                         row,
                     ));
+                }
+            } else if polygon_columns.selection().is_identity() {
+                for &[ring_start, ring_end] in
+                    polygon_columns.polygon_offsets().array_windows::<2>()
+                {
+                    let ring_start = ring_start as usize;
+                    let ring_end = ring_end as usize;
+                    if ring_start == ring_end {
+                        values.push([f64::NAN; 4]);
+                    } else {
+                        let start = *ring_offsets
+                            .get(ring_start)
+                            .expect("admitted polygon ring start fits ring offsets")
+                            as usize;
+                        let end = *ring_offsets
+                            .get(ring_end)
+                            .expect("admitted polygon ring end fits ring offsets")
+                            as usize;
+                        values.push(row_bounds_values(xs, ys, start..end));
+                    }
                 }
             } else {
                 for row in 0..rows {

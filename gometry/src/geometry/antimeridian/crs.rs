@@ -157,14 +157,14 @@ pub(crate) fn geographic_topology_route<'a>(
 }
 
 /// Resolve the complete topology domain from CRS metadata. WGS84 uses the
-/// constant native frame; other geographic CRSs use their cached native frame.
+/// constant native frame; other CRSs hit the lock-free generation-tagged
+/// thread-local cache before falling back to a runtime snapshot and PROJ.
 pub(crate) fn topology_domain(frame: &Frame) -> crate::error::Result<TopologyDomain> {
-    let state = frame
-        .crs_str()
-        .filter(|crs| !crate::crs::is_wgs84_lonlat(crs))
-        .map(|_| crate::crs::runtime_state_snapshot())
-        .transpose()?;
-    topology_domain_at(frame, state.as_deref())
+    if let Some(domain) = frame.cached_topology_domain() {
+        return Ok(domain);
+    }
+    let state = crate::crs::runtime_state_snapshot()?;
+    topology_domain_at(frame, Some(&state))
 }
 
 pub(crate) fn topology_domain_at(
@@ -183,9 +183,14 @@ pub(crate) fn topology_domain_at(
                     "a non-WGS84 topology frame requires its CRS runtime snapshot",
                 )
             })?;
-            crate::crs::info_with_state(crs, state)?
+            if let Some(domain) = crate::crs::cached_topology_domain(crs, state.generation) {
+                return Ok(domain);
+            }
+            let domain = crate::crs::info_with_state(crs, state)?
                 .geographic_frame()
-                .map_or(TopologyDomain::Cartesian, TopologyDomain::Geographic)
+                .map_or(TopologyDomain::Cartesian, TopologyDomain::Geographic);
+            crate::crs::cache_topology_domain(crs, domain, state);
+            domain
         },
         None => TopologyDomain::Cartesian,
     })

@@ -71,8 +71,8 @@ use cache::{
     with_proj_operation_at, with_proj_pipeline_at, with_proj_pipeline_indexed_at,
 };
 pub(crate) use cache::{
-    CrsExportKey, CrsExportKind, cache_info_with_state, lru_insert, lru_promote, lru_resolve,
-    thread_caches_are_current,
+    CrsExportKey, CrsExportKind, cache_info_with_state, cache_topology_domain,
+    cached_topology_domain, lru_insert, lru_promote, lru_resolve, thread_caches_are_current,
 };
 #[cfg(test)]
 pub(crate) use catalog::to_wkt_with_options;
@@ -146,7 +146,7 @@ pub(crate) use rhumb::distance_rhumb_crs;
 pub(crate) use rhumb::{distance_rhumb_crs_at, rhumb_bearing_crs_at, rhumb_destination_crs_at};
 pub(crate) use runtime::{
     ConfigUpdate, clear_cache, configure_runtime, coordinate_identity_crs, cstring, definition,
-    normalize, normalize_pair, reset_runtime_config, runtime_state_snapshot,
+    normalize, normalize_pair, reset_runtime_config, runtime_generation, runtime_state_snapshot,
 };
 pub(crate) use transform::{
     apply_operation, coordinates_are_finite, is_wgs84_lonlat, parse_epsg, proj_transform_error,

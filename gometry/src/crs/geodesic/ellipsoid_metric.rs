@@ -11,7 +11,14 @@ use crate::geometry::{
 };
 use crate::work::Work;
 
+#[expect(
+    clippy::float_cmp,
+    reason = "distinct strictly non-polar latitudes cannot map to the same geodetic quotient vertex"
+)]
 fn same_geodetic_position(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> bool {
+    if lat1.abs() < 90.0 && lat2.abs() < 90.0 && lat1 != lat2 {
+        return false;
+    }
     let frame = GeographicFrame::crs84();
     frame.quotient_vertex(lon1, lat1) == frame.quotient_vertex(lon2, lat2)
 }

@@ -39,6 +39,7 @@ fn record_line_merge_source_candidate() {
     LINE_MERGE_SOURCE_CANDIDATES.with(|count| count.set(count.get().saturating_add(1)));
 }
 
+#[cfg(test)]
 impl Shape {
     pub(crate) fn intersection(&self, other: &Self, strictness: Strictness) -> Result<Self> {
         self.overlay(other, OverlayOp::Intersection, strictness)
@@ -84,9 +85,11 @@ impl Shape {
         op: OverlayOp,
         strictness: Strictness,
     ) -> Result<Self> {
-        overlay_all(&[self, other], TopologyDomain::Cartesian, op, strictness)
+        super::overlay_binary_cartesian_with_bounds(self, None, other, None, op, strictness)
     }
+}
 
+impl Shape {
     /// Dissolve every geometry into one mixed-dimension union.
     ///
     /// Cartesian inputs use the exact partition except for binary puntal unions,

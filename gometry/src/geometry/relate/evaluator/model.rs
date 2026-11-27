@@ -56,35 +56,53 @@ impl<'a> Operand<'a> {
             .map_or_else(|| self.row.quick_bounds(), |plan| plan.bounds())
     }
 
-    pub(super) fn candidate_point(&self, bounds: crate::geometry::Bounds) -> Option<Point> {
+    pub(super) fn candidate_points(
+        &self,
+        bounds: crate::geometry::Bounds,
+        limit: usize,
+        mut visit: impl FnMut(Point) -> ControlFlow<()>,
+    ) {
+        let mut count = 0_usize;
+        let mut emit = |point: Point| -> ControlFlow<()> {
+            if !bounds.contains_point(point.xy()) {
+                return ControlFlow::Continue(());
+            }
+            count = count.wrapping_add(1);
+            if visit(point).is_break() || count >= limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
         if let Some(point) = self.row.point() {
-            return bounds.contains_point(point.xy()).then_some(point);
+            let (ControlFlow::Continue(()) | ControlFlow::Break(())) = emit(point);
+            return;
         }
         if let Some(line) = self.row.line_coords() {
-            return line
-                .iter_coords()
-                .find(|point| bounds.contains_point(point.xy()));
+            for point in line.iter_coords() {
+                if emit(point).is_break() {
+                    return;
+                }
+            }
+            return;
         }
-        if let Some(mut rings) = self.row.polygon_rings() {
-            return rings.find_map(|ring| {
-                ring.iter_coords()
-                    .find(|point| bounds.contains_point(point.xy()))
-            });
+        if let Some(rings) = self.row.polygon_rings() {
+            for ring in rings {
+                for point in ring.iter_coords() {
+                    if emit(point).is_break() {
+                        return;
+                    }
+                }
+            }
+            return;
         }
         let shape = match self.row {
             ShapeRow::Handle(plan) => plan.shape(),
             ShapeRow::Shape(shape) => shape,
-            ShapeRow::Point(_) | ShapeRow::Packed(_) => return None,
+            ShapeRow::Point(_) | ShapeRow::Packed(_) => return,
         };
-        shape
-            .try_for_each_first_xy_point_run(|point| {
-                if bounds.contains_point(point.xy()) {
-                    ControlFlow::Break(point)
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })
-            .break_value()
+        let (ControlFlow::Continue(()) | ControlFlow::Break(())) =
+            shape.try_for_each_first_xy_point_run(emit);
     }
 
     pub(super) fn compact_set(&self) -> Result<Option<crate::geometry::Shape>> {

@@ -2,7 +2,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use crate::geometry::{
     CoordinateAxes, HasM, HasZ, MOrdinate, MultiLineString, MultiMember, MultiPoint, MultiPolygon,
-    ZOrdinate, column_all_finite,
+    ZOrdinate,
 };
 use crate::io::wkb::{
     CoordSeq, EWKB_M_FLAG, EWKB_SRID_FLAG, EWKB_Z_FLAG, GeometryErrorKind, GeometryKind, IoError,
@@ -169,6 +169,7 @@ fn decode_coordseq_order<O: zerocopy::ByteOrder>(
     use zerocopy::FromBytes as _;
     use zerocopy::byteorder::F64;
 
+    let mut all_finite = true;
     let (xs, ys, zs, ms) = match axes {
         CoordinateAxes::XY => {
             let vertices = <[[F64<O>; 2]]>::ref_from_bytes(bytes)
@@ -176,8 +177,11 @@ fn decode_coordseq_order<O: zerocopy::ByteOrder>(
             let mut xs = Vec::with_capacity(vertices.len());
             let mut ys = Vec::with_capacity(vertices.len());
             for &[x, y] in vertices {
-                xs.push(x.get());
-                ys.push(y.get());
+                let x = x.get();
+                let y = y.get();
+                all_finite &= x.is_finite() & y.is_finite();
+                xs.push(x);
+                ys.push(y);
             }
             (xs, ys, None, None)
         },
@@ -188,9 +192,13 @@ fn decode_coordseq_order<O: zerocopy::ByteOrder>(
             let mut ys = Vec::with_capacity(vertices.len());
             let mut zs = Vec::with_capacity(vertices.len());
             for &[x, y, z] in vertices {
-                xs.push(x.get());
-                ys.push(y.get());
-                zs.push(z.get());
+                let x = x.get();
+                let y = y.get();
+                let z = z.get();
+                all_finite &= x.is_finite() & y.is_finite() & z.is_finite();
+                xs.push(x);
+                ys.push(y);
+                zs.push(z);
             }
             (xs, ys, Some(zs), None)
         },
@@ -201,9 +209,13 @@ fn decode_coordseq_order<O: zerocopy::ByteOrder>(
             let mut ys = Vec::with_capacity(vertices.len());
             let mut ms = Vec::with_capacity(vertices.len());
             for &[x, y, m] in vertices {
-                xs.push(x.get());
-                ys.push(y.get());
-                ms.push(m.get());
+                let x = x.get();
+                let y = y.get();
+                let m = m.get();
+                all_finite &= x.is_finite() & y.is_finite() & m.is_finite();
+                xs.push(x);
+                ys.push(y);
+                ms.push(m);
             }
             (xs, ys, None, Some(ms))
         },
@@ -215,23 +227,20 @@ fn decode_coordseq_order<O: zerocopy::ByteOrder>(
             let mut zs = Vec::with_capacity(vertices.len());
             let mut ms = Vec::with_capacity(vertices.len());
             for &[x, y, z, m] in vertices {
-                xs.push(x.get());
-                ys.push(y.get());
-                zs.push(z.get());
-                ms.push(m.get());
+                let x = x.get();
+                let y = y.get();
+                let z = z.get();
+                let m = m.get();
+                all_finite &= x.is_finite() & y.is_finite() & z.is_finite() & m.is_finite();
+                xs.push(x);
+                ys.push(y);
+                zs.push(z);
+                ms.push(m);
             }
             (xs, ys, Some(zs), Some(ms))
         },
     };
-    if !column_all_finite(&xs)
-        || !column_all_finite(&ys)
-        || zs
-            .as_deref()
-            .is_some_and(|column| !column_all_finite(column))
-        || ms
-            .as_deref()
-            .is_some_and(|column| !column_all_finite(column))
-    {
+    if !all_finite {
         return Err(GeometryErrorKind::NonFiniteCoordinate.into());
     }
     CoordSeq::try_from_vecs(xs, ys, zs, ms)

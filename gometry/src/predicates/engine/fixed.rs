@@ -105,8 +105,7 @@ impl<'a> FixedPredicate<'a> {
         if matches!(predicate, Predicate::Intersects | Predicate::Disjoint) {
             if self.gate.rectangle == Some(true)
                 && let Some(rect) = self.gate.bounds
-                && let Some(intersects) =
-                    crate::geometry::rectangle_intersects_row(rect, row)
+                && let Some(intersects) = crate::geometry::rectangle_intersects_row(rect, row)
             {
                 return Ok(intersects != (predicate == Predicate::Disjoint));
             }
@@ -127,6 +126,31 @@ impl<'a> FixedPredicate<'a> {
         let element = prepare()?;
         let (left, right) = self.ordered(self.scalar, &element);
         topology_pair_after_gates(self.spec, &PreparedTopologyPair::Cartesian { left, right })
+    }
+
+    /// Fast path for geographic predicates when both the fixed scalar operand's
+    /// bounds and the candidate element's bounds satisfy
+    /// [`crate::geographic::GeographicFrame::bounds_certify_ordinary_support`].
+    /// Both operands are then certified to lie in one open, non-polar chart, so
+    /// evaluation routes directly to Cartesian without materializing
+    /// [`GeographicPrepared`].
+    pub(crate) fn geographic_ordinary_fast<P: std::ops::Deref<Target = PreparedPlan>>(
+        &self,
+        frame: crate::geographic::GeographicFrame,
+        row: ShapeRow<'_>,
+        bounds: Option<Bounds>,
+        element_count: usize,
+        prepare: impl FnOnce() -> crate::error::Result<P>,
+    ) -> Option<crate::error::Result<bool>> {
+        let scalar_bounds = self.gate.bounds?;
+        if !frame.bounds_certify_ordinary_support(scalar_bounds) {
+            return None;
+        }
+        let element_bounds = bounds.or_else(|| row.quick_bounds())?;
+        if !frame.bounds_certify_ordinary_support(element_bounds) {
+            return None;
+        }
+        Some(self.cartesian(row, Some(element_bounds), element_count, prepare))
     }
 
     pub(crate) fn geographic(

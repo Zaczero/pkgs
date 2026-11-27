@@ -223,6 +223,34 @@ impl Frame {
         }
     }
 
+    /// Resolve this frame's `TopologyDomain` without acquiring the global
+    /// runtime `RwLock` when the CRS is absent, WGS84 lon/lat, or warm in the
+    /// current generation's thread-local domain cache.
+    pub(crate) fn cached_topology_domain(&self) -> Option<crate::geometry::TopologyDomain> {
+        match self.crs_str() {
+            None => Some(crate::geometry::TopologyDomain::Cartesian),
+            Some(crs) if crs::is_wgs84_lonlat(crs) => {
+                Some(crate::geometry::TopologyDomain::Geographic(
+                    crate::geographic::GeographicFrame::crs84(),
+                ))
+            },
+            Some(crs) => crs::cached_topology_domain(crs, crs::runtime_generation()),
+        }
+    }
+
+    /// Resolve this frame's complete `TopologyDomain`, hitting the lock-free
+    /// generation-tagged cache first and falling back to PROJ on miss.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "convenience Frame wrapper over cached topology_domain for Wave 2 callers"
+        )
+    )]
+    pub(crate) fn topology_domain(&self) -> Result<crate::geometry::TopologyDomain> {
+        crate::geometry::topology_domain(self)
+    }
+
     /// Resolve the common output frame for two operands.
     ///
     /// Presence must match (None/None ok; None/Some fails). Epochs keep the
@@ -721,5 +749,36 @@ mod tests {
             err.kind(),
             crate::error::ErrorKind::Frame(FrameError::EpochRequiresAdmittedCrs { .. })
         ));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn cached_topology_domain_tracks_runtime_generation() {
+        assert_eq!(
+            Frame::None.cached_topology_domain(),
+            Some(crate::geometry::TopologyDomain::Cartesian)
+        );
+        let wgs84 = Frame::Crs(crs_arc_static("EPSG:4326"));
+        assert!(matches!(
+            wgs84.cached_topology_domain(),
+            Some(crate::geometry::TopologyDomain::Geographic(_))
+        ));
+
+        let projected = Frame::Crs(crs_arc_static("EPSG:3857"));
+        crs::clear_cache();
+        let before_gen = crs::runtime_generation();
+        assert_eq!(projected.cached_topology_domain(), None);
+        assert_eq!(
+            projected.topology_domain().unwrap(),
+            crate::geometry::TopologyDomain::Cartesian
+        );
+        assert_eq!(
+            projected.cached_topology_domain(),
+            Some(crate::geometry::TopologyDomain::Cartesian)
+        );
+
+        crs::clear_cache();
+        assert!(crs::runtime_generation() > before_gen);
+        assert_eq!(projected.cached_topology_domain(), None);
     }
 }

@@ -592,11 +592,22 @@ pub(crate) fn xy_bounds_columns(xs: &[f64], ys: &[f64]) -> [f64; 4] {
     let mut miny = first_y;
     let mut maxx = first_x;
     let mut maxy = first_y;
+    // Plain ordered comparisons lower directly to single-instruction
+    // `minsd`/`maxsd` (or `minpd`/`maxpd`) without IEEE NaN-fixup blends,
+    // which is exact for finite packed `CoordSeq` columns.
     for (&x, &y) in std::iter::zip(xs_tail, ys_tail) {
-        minx = minx.min(x);
-        miny = miny.min(y);
-        maxx = maxx.max(x);
-        maxy = maxy.max(y);
+        if x < minx {
+            minx = x;
+        }
+        if x > maxx {
+            maxx = x;
+        }
+        if y < miny {
+            miny = y;
+        }
+        if y > maxy {
+            maxy = y;
+        }
     }
     [minx, miny, maxx, maxy]
 }

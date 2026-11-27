@@ -30,15 +30,193 @@ impl<C: HierarchicalCell> CanonicalCellSet<C> {
     /// Consume the set in the grid family's documented public identity order.
     /// The range-canonical storage is never exposed to callers.
     pub(crate) fn into_public_vec(mut self) -> Vec<C> {
-        self.cells.sort_unstable_by_key(|cell| cell.public_key());
+        if !self.cells.is_sorted_by_key(|cell| cell.public_key()) {
+            self.cells.sort_unstable_by_key(|cell| cell.public_key());
+        }
         self.cells
     }
+}
+
+/// Bit-level H3 resolution (`0..=15`) from a validated `CellIndex` bit pattern.
+#[inline]
+const fn h3_res(raw: u64) -> u8 {
+    ((raw >> 52) & 0xF) as u8
+}
+
+/// Bitmask covering unused H3 child digits below resolution `res`.
+#[inline]
+const fn h3_unused_mask(res: u8) -> u64 {
+    let shift = 45_u32.wrapping_sub(3_u32.wrapping_mul(res as u32));
+    (1_u64 << shift).wrapping_sub(1)
+}
+
+/// Packed `(range_min << 4) | res` sort key: orders ascending by descendant
+/// range start, with coarser ancestors first on ties.
+#[inline]
+const fn h3_sort_key(raw: u64) -> u64 {
+    let res = h3_res(raw);
+    let range_min = raw & !h3_unused_mask(res) & ((1_u64 << 52) - 1);
+    (range_min << 4) | (res as u64)
+}
+
+/// Immediate H3 parent raw bits for a valid cell with `res > 0`.
+#[inline]
+const fn h3_parent_raw(raw: u64, res: u8) -> u64 {
+    let parent_res = res.wrapping_sub(1);
+    let child_digit_shift = 45_u32.wrapping_sub(3_u32.wrapping_mul(res as u32));
+    (raw & !(0xF_u64 << 52)) | ((parent_res as u64) << 52) | (7_u64 << child_digit_shift)
+}
+
+/// Whether valid H3 cell `ancestor` contains `cell` (including equality).
+#[inline]
+const fn h3_contains(ancestor_raw: u64, ancestor_res: u8, cell_raw: u64, cell_res: u8) -> bool {
+    if cell_res < ancestor_res {
+        return false;
+    }
+    let prefix_mask = ((1_u64 << 52) - 1) & !h3_unused_mask(ancestor_res);
+    ((cell_raw ^ ancestor_raw) & prefix_mask) == 0
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "sibling compaction bounds tail_start against out.len() before indexing"
+)]
+fn compact_h3_tail<const FLOOR_ZERO: bool>(out: &mut Vec<h3o::CellIndex>, floor: u8) {
+    let mut raw = u64::from(*out.last().expect("pushed H3 cell is present"));
+    let mut res = h3_res(raw);
+    loop {
+        if FLOOR_ZERO {
+            if res == 0 {
+                break;
+            }
+        } else if res <= floor {
+            break;
+        }
+        // In H3, both hexagon children (digits 0..=6) and pentagon children
+        // (digits 0, 2..=6) end at digit 6. Skip 6/7 cells without touching
+        // the parent or scanning the output tail.
+        let digit_shift = 45_u32.wrapping_sub(3_u32.wrapping_mul(u32::from(res)));
+        if ((raw >> digit_shift) & 7) != 6 {
+            break;
+        }
+        let parent_raw = h3_parent_raw(raw, res);
+        let parent = h3o::CellIndex::try_from(parent_raw)
+            .expect("valid non-base H3 cell has a valid parent index");
+        let count = if parent.is_pentagon() { 6 } else { 7 };
+        if out.len() < count {
+            break;
+        }
+        let tail_start = out.len().wrapping_sub(count);
+        // Mask covering mode, resolution, base cell, and digits 1..(res - 1).
+        let parent_mask =
+            !((1_u64 << (48_u32.wrapping_sub(3_u32.wrapping_mul(u32::from(res))))).wrapping_sub(1));
+        let mut all_siblings = true;
+        for &sibling in &out[tail_start..out.len().wrapping_sub(1)] {
+            if (u64::from(sibling) ^ raw) & parent_mask != 0 {
+                all_siblings = false;
+                break;
+            }
+        }
+        if !all_siblings {
+            break;
+        }
+        out.truncate(tail_start);
+        out.push(parent);
+        raw = parent_raw;
+        res = res.wrapping_sub(1);
+    }
+}
+
+fn normalize_h3_with_floor_impl<const FLOOR_ZERO: bool>(
+    cells: &mut Vec<h3o::CellIndex>,
+    floor: u8,
+) {
+    if cells.len() <= 1 {
+        return;
+    }
+    let Some(&first) = cells.first() else {
+        return;
+    };
+    let first_res = h3_res(u64::from(first));
+    let uniform_res = cells
+        .iter()
+        .all(|&cell| h3_res(u64::from(cell)) == first_res);
+    if uniform_res {
+        // Same-resolution H3 cells share identical mode/resolution/unused bits,
+        // so raw `u64` order matches descendant-range order AND public order,
+        // and distinct cells never contain one another.
+        cells.sort_unstable_by_key(|&cell| u64::from(cell));
+        cells.dedup();
+        if (!FLOOR_ZERO && first_res <= floor) || first_res == 0 {
+            return;
+        }
+        let mut out: Vec<h3o::CellIndex> = Vec::with_capacity(cells.len());
+        for cell in cells.drain(..) {
+            out.push(cell);
+            compact_h3_tail::<FLOOR_ZERO>(&mut out, floor);
+        }
+        *cells = out;
+        return;
+    }
+
+    cells.sort_unstable_by_key(|&cell| h3_sort_key(u64::from(cell)));
+    cells.dedup();
+    let mut out: Vec<h3o::CellIndex> = Vec::with_capacity(cells.len());
+    for cell in cells.drain(..) {
+        let cell_raw = u64::from(cell);
+        let cell_res = h3_res(cell_raw);
+        if let Some(&last) = out.last() {
+            let last_raw = u64::from(last);
+            if h3_contains(last_raw, h3_res(last_raw), cell_raw, cell_res) {
+                continue;
+            }
+        }
+        out.push(cell);
+        compact_h3_tail::<FLOOR_ZERO>(&mut out, floor);
+    }
+    *cells = out;
+}
+
+/// Direct H3 compaction returning cells in documented public identity order.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "exposed as a pub(crate) direct H3 compaction entrypoint for grid/Python wiring"
+    )
+)]
+pub(crate) fn compact_h3_with_floor(
+    mut cells: Vec<h3o::CellIndex>,
+    floor: u8,
+) -> Vec<h3o::CellIndex> {
+    if floor == 0 {
+        normalize_h3_with_floor_impl::<true>(&mut cells, 0);
+    } else {
+        normalize_h3_with_floor_impl::<false>(&mut cells, floor);
+    }
+    if !cells.is_sorted_by_key(|&cell| u64::from(cell)) {
+        cells.sort_unstable_by_key(|&cell| u64::from(cell));
+    }
+    cells
 }
 
 /// Canonicalize with sibling groups never merging into parents coarser than
 /// `floor` (cells already coarser pass through unchanged). The returned set's
 /// public conversion follows the family's explicit identity order.
 fn normalize_with_floor<C: HierarchicalCell>(mut cells: Vec<C>, floor: u8) -> Vec<C> {
+    if cells.len() <= 1 {
+        return cells;
+    }
+    if let Some(h3_cells) =
+        (&mut cells as &mut dyn std::any::Any).downcast_mut::<Vec<h3o::CellIndex>>()
+    {
+        if floor == 0 {
+            normalize_h3_with_floor_impl::<true>(h3_cells, 0);
+        } else {
+            normalize_h3_with_floor_impl::<false>(h3_cells, floor);
+        }
+        return cells;
+    }
     // Ancestors first on equal range starts, so absorption is a single
     // forward pass.
     cells.sort_unstable_by(|a, b| {
@@ -56,8 +234,14 @@ fn normalize_with_floor<C: HierarchicalCell>(mut cells: Vec<C>, floor: u8) -> Ve
         // Merge complete sibling groups (cascading upward). `out` is sorted,
         // distinct, and free of containment, so `count` cells one level below
         // `parent` and inside its range are exactly its children.
-        while let Some(parent) = out.last().and_then(|&last| last.parent()) {
-            if parent.depth() < floor {
+        while let Some(&last) = out.last() {
+            let Some(parent) = last.parent() else {
+                break;
+            };
+            if floor > 0 && parent.depth() < floor {
+                break;
+            }
+            if last.range_max() != parent.range_max() {
                 break;
             }
             let count = parent.child_count();
@@ -75,9 +259,8 @@ fn normalize_with_floor<C: HierarchicalCell>(mut cells: Vec<C>, floor: u8) -> Ve
             let tail = out
                 .get(tail_start..)
                 .expect("the complete child group lies in the output prefix");
-            if !tail
-                .iter()
-                .all(|&cell| cell.depth() == child_depth && parent.contains(cell))
+            if !tail.first().is_some_and(|&first| parent.contains(first))
+                || !tail.iter().all(|&cell| cell.depth() == child_depth)
             {
                 break;
             }
@@ -425,5 +608,41 @@ mod tests {
             InstrumentedId(2)
         ]);
         assert_eq!(ROOT_CHILD_ENUMERATIONS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn compact_h3_fast_path_handles_hexagons_pentagons_mixed_res_and_floors() {
+        let hex_parent = h3o::CellIndex::try_from(0x0842_A107_FFFF_FFFF_u64).unwrap();
+        let hex_children: Vec<h3o::CellIndex> =
+            hex_parent.children(h3o::Resolution::Five).collect();
+        assert_eq!(hex_children.len(), 7);
+        assert_eq!(compact_h3_with_floor(hex_children.clone(), 0), vec![
+            hex_parent
+        ]);
+        assert_eq!(compact_h3_with_floor(hex_children.clone(), 4), vec![
+            hex_parent
+        ]);
+        assert_eq!(compact_h3_with_floor(hex_children, 5).len(), 7);
+
+        // Pentagon base cell (base cell 4 is a pentagon): 6 children compact to parent.
+        let pent_parent = h3o::CellIndex::base_cells()
+            .find(|cell| cell.is_pentagon())
+            .expect("H3 has pentagon base cells");
+        let pent_children: Vec<h3o::CellIndex> =
+            pent_parent.children(h3o::Resolution::Two).collect();
+        assert_eq!(compact_h3_with_floor(pent_children.clone(), 0), vec![
+            pent_parent
+        ]);
+        assert_eq!(compact_h3_with_floor(pent_children.clone(), 1).len(), 6);
+
+        // Mixed resolutions with redundant descendants + duplicates.
+        let mut mixed = pent_children;
+        mixed.push(pent_parent);
+        mixed.push(hex_parent);
+        mixed.extend(hex_parent.children(h3o::Resolution::Six).take(3));
+        let mut expected = vec![pent_parent, hex_parent];
+        expected.sort_unstable_by_key(|&cell| u64::from(cell));
+        assert_eq!(compact_h3_with_floor(mixed.clone(), 0), expected);
+        assert_eq!(CanonicalCellSet::new(mixed).into_public_vec(), expected);
     }
 }

@@ -171,21 +171,59 @@ fn evaluate_mode<Q: Query, const SATURATE: bool>(
     }
     if SATURATE && let Some(answer) = query.intersection_result(true) {
         let [left, right] = operands;
-        let [left_bounds, right_bounds] = bounds;
-        for (source, target, target_bounds) in
-            [(left, right, right_bounds), (right, left, left_bounds)]
+        if let [Some(lb), Some(rb)] = bounds
+            && let Some(overlap) = bounds_overlap(lb, rb)
         {
-            let Some(point) = target_bounds.and_then(|bounds| source.candidate_point(bounds))
-            else {
-                continue;
-            };
-            if target.point_membership(point, PointMembership::BoundaryInclusive)?
-                // A stored shell vertex can be cancelled by its own winding or holes.
-                && (!source.row.has_area_parts()
-                    || source
-                        .point_membership(point, PointMembership::BoundaryInclusive)?)
+            if rectangle::is_rectangle_matrix_operand(left.row, lb)
+                && let Some(intersects) = rectangle_intersects_row(lb, right.row)
+                && let Some(verdict) = query.intersection_result(intersects)
             {
-                return Ok(answer);
+                return Ok(verdict);
+            }
+            if rectangle::is_rectangle_matrix_operand(right.row, rb)
+                && let Some(intersects) = rectangle_intersects_row(rb, left.row)
+                && let Some(verdict) = query.intersection_result(intersects)
+            {
+                return Ok(verdict);
+            }
+            for (source, target) in [(left, right), (right, left)] {
+                let mut hit: Result<bool> = Ok(false);
+                source.candidate_points(overlap, 4, |point| {
+                    match target.point_membership(point, PointMembership::BoundaryInclusive) {
+                        Ok(true) => {
+                            // A stored shell vertex can be cancelled by its own winding or holes.
+                            if !source.row.has_area_parts() {
+                                hit = Ok(true);
+                                return ControlFlow::Break(());
+                            }
+                            match source.point_membership(point, PointMembership::BoundaryInclusive)
+                            {
+                                Ok(true) => {
+                                    hit = Ok(true);
+                                    ControlFlow::Break(())
+                                },
+                                Ok(false) => ControlFlow::Continue(()),
+                                Err(error) => {
+                                    hit = Err(error);
+                                    ControlFlow::Break(())
+                                },
+                            }
+                        },
+                        Ok(false) => ControlFlow::Continue(()),
+                        Err(error) => {
+                            hit = Err(error);
+                            ControlFlow::Break(())
+                        },
+                    }
+                });
+                if hit? {
+                    return Ok(answer);
+                }
+            }
+            if let Some(intersects) = pre_staging_overlap_edges_decide(left, right, overlap)?
+                && let Some(verdict) = query.intersection_result(intersects)
+            {
+                return Ok(verdict);
             }
         }
     }
@@ -298,4 +336,144 @@ fn evaluate_mode<Q: Query, const SATURATE: bool>(
         return Ok(answer);
     }
     query.finish(&interval)
+}
+
+fn bounds_overlap(left: Bounds, right: Bounds) -> Option<Bounds> {
+    let minx = left.minx().max(right.minx());
+    let maxx = left.maxx().min(right.maxx());
+    let miny = left.miny().max(right.miny());
+    let maxy = left.maxy().min(right.maxy());
+    (minx <= maxx && miny <= maxy).then(|| Bounds::new_raw(minx, miny, maxx, maxy))
+}
+
+const OVERLAP_EDGE_CAP: usize = 16;
+
+fn collect_coords_edges_in_overlap(
+    coords: &impl crate::geometry::Coordinates,
+    overlap: Bounds,
+    out: &mut Vec<Segment>,
+) -> bool {
+    let count = coords.coord_count();
+    if count < 2 {
+        return true;
+    }
+    let mut prev = coords.nth_coord(0).xy();
+    for index in 1..count {
+        let next = coords.nth_coord(index).xy();
+        let (minx, maxx) = if prev.x <= next.x {
+            (prev.x, next.x)
+        } else {
+            (next.x, prev.x)
+        };
+        let (miny, maxy) = if prev.y <= next.y {
+            (prev.y, next.y)
+        } else {
+            (next.y, prev.y)
+        };
+        if maxx >= overlap.minx()
+            && minx <= overlap.maxx()
+            && maxy >= overlap.miny()
+            && miny <= overlap.maxy()
+        {
+            if out.len() >= OVERLAP_EDGE_CAP {
+                return false;
+            }
+            out.push(Segment {
+                start: prev,
+                end: next,
+            });
+        }
+        prev = next;
+    }
+    true
+}
+
+fn segments_have_contact(left: &[Segment], right: &[Segment]) -> bool {
+    for &a in left {
+        let (ax0, ax1) = if a.start.x <= a.end.x {
+            (a.start.x, a.end.x)
+        } else {
+            (a.end.x, a.start.x)
+        };
+        let (ay0, ay1) = if a.start.y <= a.end.y {
+            (a.start.y, a.end.y)
+        } else {
+            (a.end.y, a.start.y)
+        };
+        for &b in right {
+            let (bx0, bx1) = if b.start.x <= b.end.x {
+                (b.start.x, b.end.x)
+            } else {
+                (b.end.x, b.start.x)
+            };
+            if ax1 < bx0 || bx1 < ax0 {
+                continue;
+            }
+            let (by0, by1) = if b.start.y <= b.end.y {
+                (b.start.y, b.end.y)
+            } else {
+                (b.end.y, b.start.y)
+            };
+            if ay1 < by0 || by1 < ay0 {
+                continue;
+            }
+            if segment_contact_exact(a, b) != Contact::Disjoint {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Lightweight exact intersection check over edges intersecting `overlap`
+/// before allocating `StagedExactSources`. Handles line-vs-line pairs directly
+/// and settles disjoint/contained hole-free single-ring polygon pairs when
+/// neither ring's edges touch the other inside `overlap`.
+fn pre_staging_overlap_edges_decide(
+    left: &Operand<'_>,
+    right: &Operand<'_>,
+    overlap: Bounds,
+) -> Result<Option<bool>> {
+    if let (Some(left_line), Some(right_line)) = (left.row.line_coords(), right.row.line_coords()) {
+        let mut left_edges = Vec::new();
+        let mut right_edges = Vec::new();
+        if collect_coords_edges_in_overlap(&left_line, overlap, &mut left_edges)
+            && collect_coords_edges_in_overlap(&right_line, overlap, &mut right_edges)
+        {
+            return Ok(Some(segments_have_contact(&left_edges, &right_edges)));
+        }
+        return Ok(None);
+    }
+
+    if let (Some(mut left_rings), Some(mut right_rings)) =
+        (left.row.polygon_rings(), right.row.polygon_rings())
+        && let (Some(left_shell), Some(right_shell)) = (left_rings.next(), right_rings.next())
+        && left_rings.next().is_none()
+        && right_rings.next().is_none()
+        && left_shell.coord_count() >= 4
+        && right_shell.coord_count() >= 4
+    {
+        let mut left_edges = Vec::new();
+        let mut right_edges = Vec::new();
+        if !collect_coords_edges_in_overlap(&left_shell, overlap, &mut left_edges)
+            || !collect_coords_edges_in_overlap(&right_shell, overlap, &mut right_edges)
+        {
+            return Ok(None);
+        }
+        if segments_have_contact(&left_edges, &right_edges) {
+            return Ok(None);
+        }
+        // Neither ring touches the other: each connected closed curve lies in a
+        // single complementary component of the other's ring.
+        let left_seed = left_shell.nth_coord(0);
+        if right.point_membership(left_seed, PointMembership::BoundaryInclusive)? {
+            return Ok((!ring_winding(&left_shell).is_degenerate()).then_some(true));
+        }
+        let right_seed = right_shell.nth_coord(0);
+        if left.point_membership(right_seed, PointMembership::BoundaryInclusive)? {
+            return Ok((!ring_winding(&right_shell).is_degenerate()).then_some(true));
+        }
+        return Ok(Some(false));
+    }
+    Ok(None)
 }

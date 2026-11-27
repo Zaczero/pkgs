@@ -1366,11 +1366,16 @@ pub(crate) fn binary_overlay(
     strictness: crate::geometry::Strictness,
 ) -> Result<GeometryOutput> {
     match ctx.domain {
-        TopologyDomain::Cartesian => Ok(GeometryOutput::Shape(op.apply(
-            left.shape(),
-            right.shape(),
-            strictness,
-        )?)),
+        TopologyDomain::Cartesian => Ok(GeometryOutput::Shape(
+            crate::geometry::overlay_binary_cartesian_with_bounds(
+                left.shape(),
+                left.bounds(),
+                right.shape(),
+                right.bounds(),
+                op,
+                strictness,
+            )?,
+        )),
         TopologyDomain::Geographic(frame) => {
             let metric_access = || {
                 ctx.metric.geographic_chart_metric()?.ok_or_else(|| {

@@ -776,6 +776,14 @@ pub(crate) use geojson::{
     validate_geojson_bbox_member, validate_geojson_feature_id, validate_geojson_feature_members,
     validate_geojson_feature_properties,
 };
+#[expect(
+    unused_imports,
+    reason = "streaming GeoJSON entrypoints exposed for Wave 2 py/geometry_io wiring"
+)]
+pub(crate) use geojson::{
+    parse_geojson_bytes_streaming, parse_geojson_bytes_streaming_with_legacy_crs,
+    parse_geojson_str_streaming,
+};
 pub(crate) use wkb::{parse_wkb, to_wkb, wkb_len, write_wkb_to_srid};
 pub(crate) use wkt::{
     WktNumberFormat, classify_wkt_type_token, parse_wkt, to_wkt, to_wkt_display, to_wkt_preview,
