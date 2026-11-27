@@ -72,10 +72,14 @@ pub(crate) fn build_point(
                     | Shape::MultiPolygon(_)
                     | Shape::GeometryCollection(_)
                     | Shape::Empty(..)) => {
-                        return Err(geometry_type_err(format!(
-                            "Point coordinate input must be a Point, got {}",
-                            shape.geometry_type()
-                        )));
+                        return Err(geometry_type_err_with(
+                            format!(
+                                "Point coordinate input must be a Point, got {}",
+                                shape.geometry_type()
+                            ),
+                            "Point",
+                            Some(shape.geometry_type()),
+                        ));
                     },
                 }
             } else {

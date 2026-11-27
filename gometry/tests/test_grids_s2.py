@@ -396,7 +396,7 @@ def test_s2_bbox_uses_the_same_atomic_union_and_global_budget() -> None:
             aggregate, level=4, cell_rule='bbox', max_cells=len(expected)
         )
         assert {cell.token for cell in covered} == expected
-        with pytest.raises(gm.GeometryError, match='max_cells'):
+        with pytest.raises(gm.ResourceLimitError, match='max_cells'):
             gm.s2_cover(
                 aggregate, level=4, cell_rule='bbox', max_cells=len(expected) - 1
             )
@@ -405,7 +405,7 @@ def test_s2_bbox_uses_the_same_atomic_union_and_global_budget() -> None:
 def test_s2_adaptive_bbox_budget_is_global_and_exact_duplicates_are_free() -> None:
     """Adaptive bbox windows share one finite deduplicated output budget."""
     separated = gm.MultiPoint([(0.0, 0.0), (120.0, 0.0)], crs=4326)
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.s2_cover(
             separated,
             cell_rule='bbox',
@@ -1092,7 +1092,7 @@ def test_s2_within_nonpolygon_still_validates_coordinates_and_level() -> None:
             cell_rule='within',
             max_cells=1,
         )
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.s2_cover(
             gm.GeometryArray(
                 [line, gm.box(-10.0, -10.0, 10.0, 10.0, crs=4326), invalid_latitude],
@@ -1115,7 +1115,7 @@ def test_s2_within_keeps_scalar_empty_rejection_and_array_rows() -> None:
     groups = gm.s2_cover(
         gm.GeometryArray([empty, None], crs=4326), level=8, cell_rule='within'
     )
-    assert isinstance(groups, gm.Groups)
+    assert isinstance(groups, gm.ListArray)
     assert len(groups) == 2
     assert len(groups[0]) == 0
     assert groups[1] is None
@@ -1157,12 +1157,16 @@ def test_s2_set_utilities_mirror_h3() -> None:
 def test_s2_cell_set_algebra_is_hierarchy_aware() -> None:
     cell = gm.S2Cell(13.4, 52.5, level=10)
     children = cell.children()
-    assert list(gm.s2_union([cell], children[:2])) == [cell]
-    assert list(gm.s2_union(children[:2], children[2:])) == [cell]
-    assert [c.level for c in gm.s2_intersection([cell], children[:2])] == [11, 11]
-    difference = gm.s2_difference([cell], children[:1])
+    singleton = gm.CellArray([cell])
+    assert list(singleton.union(children[:2])) == [cell]
+    assert list(singleton | children[:2]) == [cell]
+    assert list(children[:2].union(children[2:])) == [cell]
+    assert [c.level for c in singleton.intersection(children[:2])] == [11, 11]
+    assert [c.level for c in (singleton & children[:2])] == [11, 11]
+    difference = singleton.difference(children[:1])
     assert sorted(int(c) for c in difference) == sorted(int(c) for c in children[1:])
-    assert list(gm.s2_difference(children[:1], children[1:])) == [children[0]]
+    assert list(singleton - children[:1]) == list(difference)
+    assert list(children[:1].difference(children[1:])) == [children[0]]
 
 
 def test_s2_to_polygon_handles_the_antimeridian() -> None:
@@ -1228,7 +1232,7 @@ def test_mixed_depth_s2_and_rect_outlines_keep_the_parent_cell() -> None:
     parents = [
         (gm.S2Cell(21.0, 52.0, level=5), gm.S2Cell),
         (gm.GeohashCell(21.0, 52.0, precision=3), gm.GeohashCell),
-        (gm.Tile(lon=21.0, lat=52.0, zoom=5), gm.Tile),
+        (gm.Tile(21.0, 52.0, zoom=5), gm.Tile),
     ]
     for parent, cell_type in parents:
         child = parent.children()[0]
@@ -1289,9 +1293,9 @@ def test_s2_to_polygon_pole_cap_matches_chart_edge_area_reference() -> None:
             gm.Tile,
             [
                 gm.Tile(x=0, y=0, zoom=0),
-                gm.Tile(lon=13.4, lat=52.5, zoom=8),
-                gm.Tile(lon=180.0, lat=0.0, zoom=8),
-                gm.Tile(lon=179.99999, lat=80.0, zoom=8),
+                gm.Tile(13.4, 52.5, zoom=8),
+                gm.Tile(180.0, 0.0, zoom=8),
+                gm.Tile(179.99999, 80.0, zoom=8),
             ],
             id='tile',
         ),
@@ -1317,7 +1321,7 @@ def test_rectangular_cell_areas_match_wgs84_polygon_areas(cell_type, cells) -> N
 
 def test_max_resolution_polar_cell_areas_remain_positive() -> None:
     geohash = gm.GeohashCell(179.99999, 89.9999999, precision=12)
-    tile = gm.Tile(lon=179.99999, lat=85.0511287, zoom=29)
+    tile = gm.Tile(179.99999, 85.0511287, zoom=29)
 
     for cell in (geohash, tile):
         assert math.isfinite(cell.area)
@@ -1326,7 +1330,7 @@ def test_max_resolution_polar_cell_areas_remain_positive() -> None:
 
 def test_max_resolution_cell_polygons_match_original_endpoint_area_integrals() -> None:
     geohash = gm.GeohashCell(13.4, 52.5, precision=12).polygon
-    tile = gm.Tile(lon=179.99999, lat=85.0511287, zoom=29).polygon
+    tile = gm.Tile(179.99999, 85.0511287, zoom=29).polygon
     cases = [
         (
             geohash,

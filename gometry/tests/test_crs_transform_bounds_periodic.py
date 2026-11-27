@@ -521,14 +521,22 @@ def test_in_core_prime_meridian_covers_scalar_shape_coordinate_and_bounds_lanes(
         [50.0, 51.0],
         force_over=True,
     )
-    assert coordinate == pytest.approx(expected_coordinate, abs=1e-6)
+    assert coordinate[0] == pytest.approx(expected_coordinate[0], abs=1e-6)
+    assert coordinate[1] == pytest.approx(expected_coordinate[1], abs=1e-6)
+    expected_pairs = list(
+        zip(
+            expected_coordinate[0].tolist(),
+            expected_coordinate[1].tolist(),
+            strict=True,
+        )
+    )
 
     gm.crs_clear_cache()
     shape = gm.LineString([(10.0, 50.0), (11.0, 51.0)], crs=source).to_crs(3857)
     assert all(
         actual == pytest.approx(expected, abs=1e-6)
         for actual, expected in zip(
-            shape.coords.to_nested(), expected_coordinate.tolist(), strict=True
+            shape.coords.to_nested(), expected_pairs, strict=True
         )
     )
     assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
@@ -574,19 +582,15 @@ def test_in_core_prime_meridian_covers_scalar_shape_coordinate_and_bounds_lanes(
     reverse_coordinate = gm.crs_transform(
         3857,
         source,
-        expected_coordinate[:, 0],
-        expected_coordinate[:, 1],
+        expected_coordinate[0],
+        expected_coordinate[1],
     )
-    assert all(
-        actual == pytest.approx(expected, abs=1e-12)
-        for actual, expected in zip(
-            reverse_coordinate.tolist(), ((10.0, 50.0), (11.0, 51.0)), strict=True
-        )
-    )
+    assert reverse_coordinate[0] == pytest.approx([10.0, 11.0], abs=1e-12)
+    assert reverse_coordinate[1] == pytest.approx([50.0, 51.0], abs=1e-12)
     assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
 
     gm.crs_clear_cache()
-    reverse_shape = gm.LineString(expected_coordinate.tolist(), crs=3857).to_crs(source)
+    reverse_shape = gm.LineString(expected_pairs, crs=3857).to_crs(source)
     assert all(
         actual == pytest.approx(expected, abs=1e-12)
         for actual, expected in zip(

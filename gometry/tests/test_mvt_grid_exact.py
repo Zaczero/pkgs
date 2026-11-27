@@ -16,7 +16,7 @@ def test_point_clip_uses_half_open_rounding_edges() -> None:
     ]
     result = gm.mvt_prepare(
         gm.Features(gm.points(xs, -2), ids=range(6)),
-        frame=gm.TileFrame((0, -4, 4, 0), crs=None),
+        frame=gm.TileBounds((0, -4, 4, 0), crs=None),
         extent=4,
         buffer=1,
     )
@@ -37,7 +37,7 @@ def test_excluded_extreme_component_does_not_hide_surviving_polygon() -> None:
     features = gm.Features([gm.MultiPolygon([inside, outside])], ids=[9])
     result = gm.mvt_prepare(
         features,
-        frame=gm.TileFrame((0, -1, 1, 0), crs=None),
+        frame=gm.TileBounds((0, -1, 1, 0), crs=None),
         extent=1,
         buffer=boundary,
     )
@@ -50,7 +50,7 @@ def test_buffer_larger_than_machine_integer_preserves_nearby_polygon() -> None:
     polygon = gm.Polygon([(0, -1), (2, -1), (2, -3), (0, -3), (0, -1)])
     result = gm.mvt_prepare(
         gm.Features([polygon]),
-        frame=gm.TileFrame((0, -1, 1, 0), crs=None),
+        frame=gm.TileBounds((0, -1, 1, 0), crs=None),
         extent=1,
         buffer=1 << 100,
     )
@@ -70,7 +70,7 @@ def test_excluded_component_can_cross_machine_integer_grid_range() -> None:
     inside = gm.Polygon([(0, 0), (step, 0), (step, -step), (0, -step), (0, 0)])
     result = gm.mvt_prepare(
         gm.Features([gm.MultiPolygon([inside, outside])], ids=[9]),
-        frame=gm.TileFrame((0, -step, step, 0), crs=None),
+        frame=gm.TileBounds((0, -step, step, 0), crs=None),
         extent=1,
         buffer=1 << 64,
     )

@@ -111,6 +111,7 @@ from gometry._types import (
     NavigationPath,
     NestedCoordinates,
     Origin,
+    PandasIndex,
     PandasSeries,
     ParseFormat,
     PolarsSeries,
@@ -161,7 +162,7 @@ _GeometryT_co = TypeVar(
 _CircleT_co = TypeVar(
     '_CircleT_co', bound=Circle | None, covariant=True, default=Circle
 )
-# One row of a `Groups` sequence may be a flat payload or a missing source row.
+# One row of a `ListArray` sequence may be a flat payload or a missing source row.
 _GroupRowT_co = TypeVar(
     '_GroupRowT_co',
     bound=np.ndarray[Any, Any] | GeometryArray[Any] | CellArray[Any] | None,
@@ -203,8 +204,6 @@ __all__ = [
     'GeometryParts',
     'GeometryPartsIterator',
     'GeometryTypeError',
-    'Groups',
-    'GroupsIterator',
     'H3Cell',
     'H3Edge',
     'H3EdgeArray',
@@ -214,12 +213,15 @@ __all__ = [
     'H3VertexArrayIterator',
     'InvalidGeometryError',
     'LineString',
+    'ListArray',
+    'ListArrayIterator',
     'MultiLineString',
     'MultiPoint',
     'MultiPolygon',
     'ParseError',
     'Point',
     'Polygon',
+    'RepresentabilityError',
     'ResourceLimitError',
     'S2Cell',
     'SpatialIndex',
@@ -279,17 +281,11 @@ __all__ = [
     'geohash_bounding_cell',
     'geohash_cells',
     'geohash_cover',
-    'geohash_difference',
-    'geohash_intersection',
-    'geohash_union',
     'h3_base_cells',
     'h3_bounding_cell',
     'h3_cells',
     'h3_cover',
-    'h3_difference',
-    'h3_intersection',
     'h3_pentagons',
-    'h3_union',
     'hausdorff_distance',
     'intersection',
     'intersection_all',
@@ -320,9 +316,6 @@ __all__ = [
     's2_bounding_cell',
     's2_cells',
     's2_cover',
-    's2_difference',
-    's2_intersection',
-    's2_union',
     'shared_paths',
     'shortest_line',
     'snap',
@@ -332,11 +325,6 @@ __all__ = [
     'tile_bounding_cell',
     'tile_cells',
     'tile_cover',
-    'tile_difference',
-    'tile_intersection',
-    'tile_union',
-    'to_feature',
-    'to_feature_collection',
     'touches',
     'union',
     'union_all',
@@ -380,16 +368,6 @@ _CoordinateMatrix: TypeAlias = (
         ],
     ]
 )
-_H3SetInput: TypeAlias = (
-    H3Cell | _IntScalarInput | str | Iterable[H3Cell | _IntScalarInput | str | None]
-)
-_S2SetInput: TypeAlias = (
-    S2Cell | _IntScalarInput | str | Iterable[S2Cell | _IntScalarInput | str | None]
-)
-_GeohashSetInput: TypeAlias = GeohashCell | str | Iterable[GeohashCell | str | None]
-_TileSetInput: TypeAlias = (
-    Tile | _IntScalarInput | str | Iterable[Tile | _IntScalarInput | str | None]
-)
 _AffineMatrix: TypeAlias = (
     tuple[float, float, float, float, float, float] | Iterable[float]
 )
@@ -426,8 +404,6 @@ class AccuracyWarning(UserWarning):
 class GeometryError(ValueError):
     """A geometry, parameter value, or metadata value is invalid."""
 
-    category: Literal['layout', 'metadata'] | None
-    """GeoParquet admission category, or ``None`` for other geometry errors."""
     code: str | None
     """Stable machine-readable reason code when the error has one (else ``None``)."""
     param: str | None
@@ -463,6 +439,14 @@ class GeometryTypeError(TypeError):
     got: str | None
     """The received geometry kind when known (else ``None``)."""
 
+class RepresentabilityError(OverflowError):
+    """An exact geometric result cannot be represented in binary64."""
+
+    code: str | None
+    """Stable machine-readable reason code when the error has one (else ``None``)."""
+    operation: str | None
+    """The operation whose result could not be represented (else ``None``)."""
+
 class ResourceLimitError(RuntimeError):
     """An operation exceeded its output or computation budget."""
 
@@ -481,7 +465,7 @@ class CRSError(GeometryError):
     """A CRS could not be created, identified, exported, or used."""
 
     crs: str | None
-    """The offending CRS, for axis-unit-mismatch errors (else ``None``)."""
+    """The offending CRS when known (else ``None``)."""
 
 class CRSMismatchError(CRSError):
     """Operands carry incompatible CRS or coordinate-epoch metadata."""
@@ -509,7 +493,7 @@ class ParseError(GeometryError):
     format: ParseFormat | None
     """Which codec rejected the input."""
     position: int | None
-    """Zero-based UTF-8 byte offset where WKT/EWKT parsing detected the error; WKB reports a binary byte offset; otherwise None when unavailable."""
+    """Zero-based byte offset where WKT/EWKT, WKB, or polyline parsing detected the error; otherwise None when unavailable."""
     path: str | None
     """JSONPath-like location of the malformed value, when available."""
 
@@ -744,6 +728,11 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         -------
         Coordinates
             The same coordinates with the selected view layout.
+
+        Raises
+        ------
+        GeometryError
+            If ``axes`` is not one of ``'XY'``, ``'XYZ'``, ``'XYM'``, or ``'XYZM'``.
 
         Examples
         --------
@@ -1755,6 +1744,17 @@ class Geometry:
         -------
         object
 
+        Raises
+        ------
+        ModuleNotFoundError
+            If PyArrow is not installed.
+        GeometryError
+            If ``encoding`` is invalid.
+        CRSError
+            If CRS metadata cannot be serialized for Arrow export.
+        InvalidGeometryError
+            If a geographic geometry has coordinates outside its CRS domain.
+
         Examples
         --------
         >>> import gometry as gm
@@ -1773,6 +1773,51 @@ class Geometry:
         self, requested_schema: PyArrowSchemaCapsule | None = None
     ) -> PyArrowCapsule:
         """Export the geometry as a one-batch Arrow C stream capsule."""
+    def to_geoparquet(
+        self,
+        path: str | PathLike[str] | BinaryIO | PyArrowNativeFile,
+        *,
+        attributes: PyArrowTable | Mapping[str, Any] | None = None,
+        encoding: Literal['wkb', 'geoarrow', 'geometry'] = 'wkb',
+        **kwargs: Any,
+    ) -> None:
+        """Write this geometry as a single-row GeoParquet file.
+
+        Parameters
+        ----------
+        path : str, path-like, or binary stream
+            Output Parquet path or caller-owned binary writable stream. Text
+            streams are not supported; the writer leaves streams open.
+        attributes : pyarrow.Table or mapping, optional
+            Single-row attribute columns written beside the geometry column.
+        encoding : str, default "wkb"
+            ``'wkb'`` (portable default), ``'geoarrow'`` (separated coordinates),
+            or ``'geometry'`` (native Parquet GEOMETRY with GeoParquet 2.0
+            metadata, including M ordinates).
+        kwargs : mapping, optional
+            Additional options forwarded to ``pyarrow.parquet.write_table``.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        GeometryError
+            If the encoding is unknown, attributes clash with the geometry column
+            or mismatch the row count, or a GeoParquet 1.1 encoding carries M.
+        ModuleNotFoundError
+            If PyArrow is not installed.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> import tempfile, os
+        >>> path = tempfile.mktemp(suffix='.parquet')
+        >>> gm.Point(1, 2, crs=4326).to_geoparquet(path)
+        >>> os.path.getsize(path) > 0
+        True
+        """
     def to_polyline(self, *, precision: int = 5, drop_epoch: bool = False) -> str:
         """Encode the ``LineString`` or ``Point`` as Google polyline text (see
         `from_polyline`).
@@ -2073,7 +2118,7 @@ class Geometry:
             If a geographic coordinate read by boundary is outside its CRS domain.
         ResourceLimitError
             If exact work exceeds the generated-item or embedding-search budget.
-        OverflowError
+        RepresentabilityError
             If emitted cells cannot preserve the exact topology in binary64.
 
         Examples
@@ -2087,15 +2132,7 @@ class Geometry:
     def triangulate(
         self,
         *,
-        method: Literal['earcut'],
-        min_angle: None = None,
-        max_area: None = None,
-    ) -> GeometryArray[Polygon]: ...
-    @overload
-    def triangulate(
-        self,
-        *,
-        method: Literal['delaunay'],
+        method: Literal['earcut', 'delaunay'],
         min_angle: None = None,
         max_area: None = None,
     ) -> GeometryArray[Polygon]: ...
@@ -2161,7 +2198,7 @@ class Geometry:
         GeometryError
             If a quality constraint is invalid or method-specific options are used
             with the wrong algorithm.
-        OverflowError
+        RepresentabilityError
             If a boundary Steiner point cannot be represented at float resolution;
             ``operation`` is ``'triangulate'``.
         ResourceLimitError
@@ -2610,7 +2647,7 @@ class Geometry:
         'LINESTRING (0 0, 3 0)'
         """
 
-    def repair(
+    def make_valid(
         self,
         *,
         method: RepairMethod = 'linework',
@@ -2644,7 +2681,7 @@ class Geometry:
 
         Raises
         ------
-        OverflowError
+        RepresentabilityError
             If no adjacent binary64 assignment preserves the exact repaired geometry.
         ResourceLimitError
             If the bounded embedding search is exhausted.
@@ -2660,7 +2697,7 @@ class Geometry:
         --------
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
-        >>> fixed = bowtie.repair()
+        >>> fixed = bowtie.make_valid()
         >>> (fixed.is_valid, fixed.geometry_type)
         (True, 'MultiPolygon')
         """
@@ -2840,6 +2877,13 @@ class Geometry:
         Geometry
             The transformed geometry (same kind as the input).
 
+        Raises
+        ------
+        GeometryError
+            If ``x_offset`` or ``y_offset`` is non-finite.
+        InvalidGeometryError
+            If transformed coordinates overflow to non-finite values.
+
         Examples
         --------
         >>> import gometry as gm
@@ -2915,23 +2959,23 @@ class Geometry:
     @overload
     def line_interpolate(
         self,
-        at: _FloatColumn1D,
-        *,
-        basis: Literal['m'],
-        count: None = None,
-        normalized: Literal[False] = False,
-        unit: None = None,
-    ) -> GeometryArray[Point]: ...
-    @overload
-    def line_interpolate(
-        self,
         at: _FloatScalarInput,
         *,
         count: None = None,
         basis: Literal['m'],
         normalized: Literal[False] = False,
         unit: None = None,
-    ) -> Point:
+    ) -> Point: ...
+    @overload
+    def line_interpolate(
+        self,
+        at: _FloatColumn1D,
+        *,
+        basis: Literal['m'],
+        count: None = None,
+        normalized: Literal[False] = False,
+        unit: None = None,
+    ) -> GeometryArray[Point]:
         """Interpolate point locations along linework. Empty linework yields
         ``POINT EMPTY`` at every location.
 
@@ -2954,13 +2998,13 @@ class Geometry:
             ``basis='m'``, pass one stored M value for a scalar result or a sequence of
             stored M values for one line; an array accepts one M value per row.
 
-            For an array, numeric ``Groups`` supplies a separate sequence of explicit
+            For an array, numeric ``ListArray`` supplies a separate sequence of explicit
             locations per route, for either basis. Group count must match array length.
 
             Empty station groups produce empty point groups; missing routes or station
             groups produce missing groups. Empty routes yield one empty point per station.
             A plain numeric sequence stays flat, including an empty sequence; only
-            ``Groups`` selects per-route groups.
+            ``ListArray`` selects per-route groups.
 
 
         count : int, optional
@@ -3096,7 +3140,7 @@ class Geometry:
             If invalid polygonal topology prevents the circle calculation.
         GeometryError
             If tolerance is not positive and finite, or meters are requested without a CRS.
-        OverflowError
+        RepresentabilityError
             If the requested inradius accuracy has no representable center/radius result.
         CRSError
             If a geographic working frame cannot be prepared.
@@ -3174,7 +3218,7 @@ class Geometry:
         CRSError
             If a geographic local-projection solution cannot fit its accuracy domain.
             One-/two-point ellipsoidal solutions do not require a local frame.
-        OverflowError
+        RepresentabilityError
             If input coordinates cannot support a finite-coordinate circle calculation.
 
         Examples
@@ -3225,7 +3269,7 @@ class Geometry:
             If meters are requested without a CRS.
         CRSError
             If a geographic working frame cannot fit its accuracy domain.
-        OverflowError
+        RepresentabilityError
             If non-finite coordinates prevent the support calculation.
 
         Examples
@@ -3363,7 +3407,7 @@ class Geometry:
         ------
         GeometryError
             If ``max_vertices`` is below ``8``.
-        OverflowError
+        RepresentabilityError
             If exact partitioning cannot produce parts within the requested bound,
             or no adjacent binary64 assignment preserves the exact subdivision.
         ResourceLimitError
@@ -3399,6 +3443,13 @@ class Geometry:
         -------
         Geometry
             The transformed geometry (same kind as the input).
+
+        Raises
+        ------
+        GeometryError
+            If ``x_factor``/``y_factor`` is non-finite or ``origin`` is invalid.
+        InvalidGeometryError
+            If transformed coordinates overflow to non-finite values.
 
         Examples
         --------
@@ -3523,7 +3574,7 @@ class Geometry:
             positive finite number, ``fraction`` is outside ``(0, 1]``, ``unit`` is
             combined with ``fraction``, ``path`` is combined with ``unit``,
             ``unit='meters'`` is requested for a CRS-free geometry.
-        OverflowError
+        RepresentabilityError
             If endpoint-preserving binary64 output cannot satisfy ``max_length``.
         ResourceLimitError
             If generated coordinates exceed the output budget.
@@ -3590,7 +3641,7 @@ class Geometry:
 
         Raises
         ------
-        OverflowError
+        RepresentabilityError
             If the output cannot be represented in binary64. ``operation`` is
             ``'voronoi_cells'`` for polygon output and ``'voronoi_edge_lines'`` for edges.
         ResourceLimitError
@@ -3625,7 +3676,7 @@ class Geometry:
 
         Geometries that do not cross are returned unchanged. A split
         ``LineString`` becomes a ``MultiLineString`` and a split ``Polygon`` a
-        ``MultiPolygon``, like repair. On a geographic CRS, the split subdivides
+        ``MultiPolygon``, like ``make_valid``. On a geographic CRS, the split subdivides
         existing chart edges, so ellipsoidal area and perimeter are conserved to
         rounding.
 
@@ -3712,7 +3763,13 @@ class Geometry:
         Raises
         ------
         GeometryError
-            If ``distance``/``quadrant_segments``/style parameters are invalid.
+            If ``distance``/``quadrant_segments``/style parameters are invalid, or
+            ``unit='meters'`` is requested for a CRS-free geometry.
+        GeometryTypeError
+            If the geometry is not lineal.
+        InvalidGeometryError
+            If coordinates are non-finite or offset arithmetic produces a non-finite
+            derived coordinate.
         ResourceLimitError
             If generated output exceeds its budget.
 
@@ -3893,6 +3950,13 @@ class Geometry:
         -------
         Geometry
             The transformed geometry (same kind as the input).
+
+        Raises
+        ------
+        GeometryError
+            If ``angle`` is non-finite or ``origin`` is invalid.
+        InvalidGeometryError
+            If transformed coordinates overflow to non-finite values.
 
         Examples
         --------
@@ -4123,7 +4187,7 @@ class Geometry:
 
         Raises
         ------
-        OverflowError
+        RepresentabilityError
             If no adjacent binary64 assignment preserves the exact polygonized output.
         ResourceLimitError
             If the bounded embedding search is exhausted.
@@ -4190,17 +4254,22 @@ class Geometry:
         ValidationReport
             Truthy when valid.
 
+        Raises
+        ------
+        CRSError
+            If the declared CRS cannot be resolved to a topology frame.
+
         See Also
         --------
         is_valid : Boolean-only test.
-        repair : Fix what the report diagnoses.
+        make_valid : Fix what the report diagnoses.
 
         Examples
         --------
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
         >>> report = bowtie.validate()
-        >>> (report.valid, report.reason)
+        >>> (report.is_valid, report.reason)
         (False, 'exterior ring has a self-intersection')
         """
 
@@ -4216,7 +4285,7 @@ class Geometry:
 
         Raises
         ------
-        OverflowError
+        RepresentabilityError
             If no adjacent binary64 assignment preserves the exact noded linework.
         ResourceLimitError
             If the bounded embedding search is exhausted.
@@ -4396,6 +4465,13 @@ class Geometry:
         -------
         Geometry
             The transformed geometry (same kind as the input).
+
+        Raises
+        ------
+        GeometryError
+            If ``x_angle``/``y_angle`` is non-finite or ``origin`` is invalid.
+        InvalidGeometryError
+            If transformed coordinates overflow to non-finite values.
 
         Examples
         --------
@@ -4812,7 +4888,7 @@ class Point(Geometry):
         side: BufferSide = 'both',
         unit: DistanceUnit | None = None,
     ) -> Polygon: ...
-    def repair(
+    def make_valid(
         self,
         *,
         method: RepairMethod = 'linework',
@@ -5170,7 +5246,7 @@ class MultiPoint(Geometry, Sequence[Point]):
     def boundary(
         self,
     ) -> GeometryCollection: ...
-    def repair(
+    def make_valid(
         self,
         *,
         method: RepairMethod = 'linework',
@@ -5438,7 +5514,7 @@ class LineString(Geometry):
     def boundary(
         self,
     ) -> MultiPoint: ...
-    def repair(
+    def make_valid(
         self,
         *,
         method: RepairMethod = 'linework',
@@ -5645,7 +5721,7 @@ class MultiLineString(Geometry, Sequence[LineString]):
     def boundary(
         self,
     ) -> MultiPoint: ...
-    def repair(
+    def make_valid(
         self,
         *,
         method: RepairMethod = 'linework',
@@ -5816,7 +5892,7 @@ class Polygon(Geometry):
     def boundary(
         self,
     ) -> MultiPoint | LineString | MultiLineString | GeometryCollection: ...
-    def repair(
+    def make_valid(
         self,
         *,
         method: RepairMethod = 'linework',
@@ -6009,7 +6085,7 @@ class MultiPolygon(Geometry, Sequence[Polygon]):
     def boundary(
         self,
     ) -> MultiPoint | LineString | MultiLineString | GeometryCollection: ...
-    def repair(
+    def make_valid(
         self,
         *,
         method: RepairMethod = 'linework',
@@ -6202,7 +6278,7 @@ class GeometryCollection(Geometry, Sequence[Geometry]):
     def boundary(
         self,
     ) -> GeometryCollection: ...
-    def repair(
+    def make_valid(
         self,
         *,
         method: RepairMethod = 'linework',
@@ -6399,97 +6475,97 @@ class _GeometryArrayPartsProjection(Protocol):
         self,
         instance: GeometryArray[Point],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Point]]: ...
+    ) -> ListArray[GeometryArray[Point]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiPoint],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Point]]: ...
+    ) -> ListArray[GeometryArray[Point]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[LineString],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[LineString]]: ...
+    ) -> ListArray[GeometryArray[LineString]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiLineString],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[LineString]]: ...
+    ) -> ListArray[GeometryArray[LineString]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Polygon],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Polygon]]: ...
+    ) -> ListArray[GeometryArray[Polygon]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiPolygon],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Polygon]]: ...
+    ) -> ListArray[GeometryArray[Polygon]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[GeometryCollection],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Geometry]]: ...
+    ) -> ListArray[GeometryArray[Geometry]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Point | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Point] | None]: ...
+    ) -> ListArray[GeometryArray[Point] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiPoint | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Point] | None]: ...
+    ) -> ListArray[GeometryArray[Point] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[LineString | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[LineString] | None]: ...
+    ) -> ListArray[GeometryArray[LineString] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiLineString | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[LineString] | None]: ...
+    ) -> ListArray[GeometryArray[LineString] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Polygon | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Polygon] | None]: ...
+    ) -> ListArray[GeometryArray[Polygon] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[MultiPolygon | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Polygon] | None]: ...
+    ) -> ListArray[GeometryArray[Polygon] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[GeometryCollection | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Geometry] | None]: ...
+    ) -> ListArray[GeometryArray[Geometry] | None]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Geometry],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Geometry]]: ...
+    ) -> ListArray[GeometryArray[Geometry]]: ...
     @overload
     def __get__(
         self,
         instance: GeometryArray[Geometry | None],
         owner: type[GeometryArray[Geometry | None]] | None = None,
-    ) -> Groups[GeometryArray[Geometry] | None]: ...
+    ) -> ListArray[GeometryArray[Geometry] | None]: ...
     @overload
     def __get__(
         self,
@@ -7220,6 +7296,12 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         CRS
 
+        Raises
+        ------
+        CRSError
+            If the array is CRS-free, has no present non-empty geometries, or
+            cannot be covered by a local conformal CRS within the scale ceiling.
+
         Examples
         --------
         >>> import gometry as gm
@@ -7329,7 +7411,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
     Returns
     -------
-    Groups
+    ListArray
         One group per input row; missing rows yield `None`.
     """
     @property
@@ -7398,6 +7480,14 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         GeometryArray
 
+        Raises
+        ------
+        GeometryError
+            If matrix and column arguments are mixed, dimensions or lengths do
+            not match, or X/Y removal is requested.
+        InvalidGeometryError
+            If replacement coordinates are non-finite or violate ring closure.
+
         Examples
         --------
         >>> import gometry as gm
@@ -7408,11 +7498,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def segments(
         self: GeometryArray[Geometry],
-    ) -> Groups[GeometryArray[LineString]]: ...
+    ) -> ListArray[GeometryArray[LineString]]: ...
     @overload
     def segments(
         self: GeometryArray[Geometry | None],
-    ) -> Groups[GeometryArray[LineString] | None]:
+    ) -> ListArray[GeometryArray[LineString] | None]:
         """Consecutive vertex pairs per source geometry.
 
         Each group contains that row's line and ring segments, including closing
@@ -7421,7 +7511,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        Groups[GeometryArray[LineString] | None]
+        ListArray[GeometryArray[LineString] | None]
         """
     def map_coordinate_sequences(
         self, func: Callable[[npt.NDArray[np.float64]], npt.ArrayLike]
@@ -7462,6 +7552,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         GeometryArray
+
+        Raises
+        ------
+        GeometryError
+            If ``func`` does not return a matrix with matching shape.
+        InvalidGeometryError
+            If transformed coordinates are non-finite or violate ring closure.
 
         Examples
         --------
@@ -7703,6 +7800,17 @@ class GeometryArray(Sequence[_GeometryT_co]):
         object
             A GeoArrow-compatible array.
 
+        Raises
+        ------
+        ModuleNotFoundError
+            If PyArrow is not installed.
+        GeometryError
+            If ``encoding`` is invalid.
+        CRSError
+            If CRS metadata cannot be serialized for Arrow export.
+        InvalidGeometryError
+            If a geographic geometry has coordinates outside its CRS domain.
+
         See Also
         --------
         from_arrow : Decode a GeoArrow array into a ``GeometryArray``.
@@ -7724,7 +7832,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
     ) -> PyArrowCapsule:
         """Export the array as a one-batch Arrow C stream capsule."""
     def to_pandas(
-        self, *, index: Any | None = None, name: Hashable | None = None
+        self,
+        *,
+        index: PandasIndex | Sequence[Hashable] | None = None,
+        name: Hashable | None = None,
     ) -> PandasSeries:
         """Build a pandas Series backed by gometry's concrete extension dtype.
 
@@ -7739,6 +7850,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         object
             A pandas Series sharing this geometry array.
+
+        Raises
+        ------
+        ModuleNotFoundError
+            If pandas is not installed.
 
         Examples
         --------
@@ -8071,6 +8187,14 @@ class GeometryArray(Sequence[_GeometryT_co]):
             A new array with the same rows in curve-key order; empty and
             missing rows sort last.
 
+        Raises
+        ------
+        GeometryError
+            If ``curve`` is unknown, ``level`` is outside ``1``-``32``, or
+            ``bounds`` is not a valid four-value finite rectangle.
+        TypeError
+            If ``level`` is not an integer or ``bounds`` is not iterable.
+
         Examples
         --------
         >>> import gometry as gm
@@ -8105,6 +8229,19 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         tuple of (GeometryArray, list)
             One union per distinct key plus the parallel keys in first-occurrence order.
+
+        Raises
+        ------
+        GeometryError
+            If ``by`` does not provide one key per row.
+        CRSError
+            If the CRS cannot be resolved to a topology frame.
+        InvalidGeometryError
+            If a geometry has coordinates outside its geographic CRS domain.
+        RepresentabilityError
+            If no adjacent binary64 assignment preserves the exact union topology.
+        ResourceLimitError
+            If the bounded embedding search is exhausted.
 
         Examples
         --------
@@ -8155,6 +8292,14 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         GeometryArray
+
+        Raises
+        ------
+        TypeError
+            If any argument is not a ``GeometryArray``.
+        CRSMismatchError
+            If any array's CRS or coordinate-epoch metadata differs from this
+            array's.
 
         Examples
         --------
@@ -8267,8 +8412,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         CRSMismatchError
             If ``value``'s CRS or coordinate-epoch metadata conflicts with the
             array's.
-        ValueError
-            If an array fill value has a different length.
+        GeometryError
+            If an array fill value has a different length or contains missing
+            geometries at rows this array needs.
 
         Examples
         --------
@@ -8624,7 +8770,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
             If a geographic coordinate read by boundary is outside its CRS domain.
         ResourceLimitError
             If exact work exceeds the generated-item or embedding-search budget.
-        OverflowError
+        RepresentabilityError
             If emitted cells cannot preserve the exact topology in binary64.
 
         Examples
@@ -8638,34 +8784,18 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def triangulate(
         self: GeometryArray[Geometry],
         *,
-        method: Literal['earcut'],
+        method: Literal['earcut', 'delaunay'],
         min_angle: None = None,
         max_area: None = None,
-    ) -> Groups[GeometryArray[Polygon]]: ...
+    ) -> ListArray[GeometryArray[Polygon]]: ...
     @overload
     def triangulate(
         self: GeometryArray[Geometry | None],
         *,
-        method: Literal['earcut'],
+        method: Literal['earcut', 'delaunay'],
         min_angle: None = None,
         max_area: None = None,
-    ) -> Groups[GeometryArray[Polygon] | None]: ...
-    @overload
-    def triangulate(
-        self: GeometryArray[Geometry],
-        *,
-        method: Literal['delaunay'],
-        min_angle: None = None,
-        max_area: None = None,
-    ) -> Groups[GeometryArray[Polygon]]: ...
-    @overload
-    def triangulate(
-        self: GeometryArray[Geometry | None],
-        *,
-        method: Literal['delaunay'],
-        min_angle: None = None,
-        max_area: None = None,
-    ) -> Groups[GeometryArray[Polygon] | None]: ...
+    ) -> ListArray[GeometryArray[Polygon] | None]: ...
     @overload
     def triangulate(
         self: GeometryArray[Geometry],
@@ -8673,7 +8803,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         method: Literal['constrained'],
         min_angle: FloatInput | None = None,
         max_area: FloatInput | None = None,
-    ) -> Groups[GeometryArray[Polygon]]: ...
+    ) -> ListArray[GeometryArray[Polygon]]: ...
     @overload
     def triangulate(
         self: GeometryArray[Geometry | None],
@@ -8681,7 +8811,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         method: Literal['constrained'],
         min_angle: FloatInput | None = None,
         max_area: FloatInput | None = None,
-    ) -> Groups[GeometryArray[Polygon] | None]:
+    ) -> ListArray[GeometryArray[Polygon] | None]:
         """Triangulate each geometry with an explicit algorithm.
 
         Geographic Delaunay and constrained triangulation use a CRS-native chart
@@ -8726,7 +8856,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        Groups of GeometryArray[Polygon]
+        ListArray of GeometryArray[Polygon]
             One ragged triangle group per input geometry. Delaunay methods return
             counter-clockwise triangles starting at their smallest XY corner,
             sorted by corner coordinates within each group.
@@ -8736,7 +8866,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         GeometryError
             If a quality constraint is invalid or method-specific options are used
             with the wrong algorithm.
-        OverflowError
+        RepresentabilityError
             If a boundary Steiner point cannot be represented at float resolution;
             ``operation`` is ``'triangulate'``.
         ResourceLimitError
@@ -9322,19 +9452,19 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """
 
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[Point],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Point]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[MultiPoint],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[MultiPoint]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[MultiLineString],
         *,
         method: RepairMethod = 'linework',
@@ -9342,37 +9472,37 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Point | MultiPoint | LineString | MultiLineString | GeometryCollection
     ]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[GeometryCollection],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[GeometryCollection]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[LineString],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Point | LineString | MultiLineString]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[Polygon | MultiPolygon],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Polygon | MultiPolygon]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[Point | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Point | None]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[MultiPoint | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[MultiPoint | None]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[MultiLineString | None],
         *,
         method: RepairMethod = 'linework',
@@ -9380,31 +9510,31 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Point | MultiPoint | LineString | MultiLineString | GeometryCollection | None
     ]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[GeometryCollection | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[GeometryCollection | None]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[LineString | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Point | LineString | MultiLineString | None]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[Polygon | MultiPolygon | None],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Polygon | MultiPolygon | None]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[Geometry],
         *,
         method: RepairMethod = 'linework',
     ) -> GeometryArray[Geometry]: ...
     @overload
-    def repair(
+    def make_valid(
         self: GeometryArray[Geometry | None],
         *,
         method: RepairMethod = 'linework',
@@ -9438,7 +9568,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Raises
         ------
-        OverflowError
+        RepresentabilityError
             If no adjacent binary64 assignment preserves the exact repaired geometry.
         ResourceLimitError
             If the bounded embedding search is exhausted.
@@ -9454,7 +9584,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         --------
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
-        >>> fixed = bowtie.repair()
+        >>> fixed = bowtie.make_valid()
         >>> (fixed.is_valid, fixed.geometry_type)
         (True, 'MultiPolygon')
         """
@@ -9580,11 +9710,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def self_intersections(
         self: GeometryArray[Geometry],
-    ) -> Groups[GeometryArray[Point]]: ...
+    ) -> ListArray[GeometryArray[Point]]: ...
     @overload
     def self_intersections(
         self: GeometryArray[Geometry | None],
-    ) -> Groups[GeometryArray[Point] | None]:
+    ) -> ListArray[GeometryArray[Point] | None]:
         """Return points where the geometry coincides with itself. Reports proper linework
         self-crossings, non-adjacent touches, the endpoints of collinear overlaps
         (spikes and backtracks), contact between distinct parts, and duplicate point
@@ -9597,7 +9727,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        Groups
+        ListArray
             One ``GeometryArray`` of distinct self-intersection points per
             element; missing rows yield ``None`` groups.
 
@@ -9621,6 +9751,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         GeometryArray
             One transformed geometry per row (kinds preserved).
+
+        Raises
+        ------
+        GeometryError
+            If ``x_offset`` or ``y_offset`` is non-finite.
+        InvalidGeometryError
+            If transformed coordinates overflow to non-finite values.
 
         Examples
         --------
@@ -9669,43 +9806,43 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry],
-        at: Groups[npt.NDArray[np.float64] | npt.NDArray[np.int64]],
+        at: ListArray[npt.NDArray[np.float64] | npt.NDArray[np.int64]],
         *,
         basis: Literal['distance'] = 'distance',
         count: None = None,
         normalized: bool = False,
         unit: DistanceUnit | None = None,
-    ) -> Groups[GeometryArray[Point]]: ...
+    ) -> ListArray[GeometryArray[Point]]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry | None],
-        at: Groups[npt.NDArray[np.float64] | npt.NDArray[np.int64] | None],
+        at: ListArray[npt.NDArray[np.float64] | npt.NDArray[np.int64] | None],
         *,
         basis: Literal['distance'] = 'distance',
         count: None = None,
         normalized: bool = False,
         unit: DistanceUnit | None = None,
-    ) -> Groups[GeometryArray[Point] | None]: ...
+    ) -> ListArray[GeometryArray[Point] | None]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry],
-        at: Groups[npt.NDArray[np.float64] | npt.NDArray[np.int64]],
+        at: ListArray[npt.NDArray[np.float64] | npt.NDArray[np.int64]],
         *,
         basis: Literal['m'],
         count: None = None,
         normalized: Literal[False] = False,
         unit: None = None,
-    ) -> Groups[GeometryArray[Point]]: ...
+    ) -> ListArray[GeometryArray[Point]]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry | None],
-        at: Groups[npt.NDArray[np.float64] | npt.NDArray[np.int64] | None],
+        at: ListArray[npt.NDArray[np.float64] | npt.NDArray[np.int64] | None],
         *,
         basis: Literal['m'],
         count: None = None,
         normalized: Literal[False] = False,
         unit: None = None,
-    ) -> Groups[GeometryArray[Point] | None]: ...
+    ) -> ListArray[GeometryArray[Point] | None]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry],
@@ -9735,7 +9872,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['distance'] = 'distance',
         normalized: Literal[False] = False,
         unit: DistanceUnit | None = None,
-    ) -> Groups[GeometryArray[Point]]: ...
+    ) -> ListArray[GeometryArray[Point]]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry | None],
@@ -9745,7 +9882,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         basis: Literal['distance'] = 'distance',
         normalized: Literal[False] = False,
         unit: DistanceUnit | None = None,
-    ) -> Groups[GeometryArray[Point] | None]: ...
+    ) -> ListArray[GeometryArray[Point] | None]: ...
     @overload
     def line_interpolate(
         self: GeometryArray[Geometry],
@@ -9788,13 +9925,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
             ``basis='m'``, pass one stored M value for a scalar result or a sequence of
             stored M values for one line; an array accepts one M value per row.
 
-            For an array, numeric ``Groups`` supplies a separate sequence of explicit
+            For an array, numeric ``ListArray`` supplies a separate sequence of explicit
             locations per route, for either basis. Group count must match array length.
 
             Empty station groups produce empty point groups; missing routes or station
             groups produce missing groups. Empty routes yield one empty point per station.
             A plain numeric sequence stays flat, including an empty sequence; only
-            ``Groups`` selects per-route groups.
+            ``ListArray`` selects per-route groups.
 
 
         count : int or iterable of int, optional
@@ -9829,9 +9966,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        GeometryArray[Point] or Groups[GeometryArray[Point]]
+        GeometryArray[Point] or ListArray[GeometryArray[Point]]
             One point per row for scalar or row-aligned ``at``; one point group per
-            row for ``count`` samples or numeric ``Groups`` of explicit stations.
+            row for ``count`` samples or numeric ``ListArray`` of explicit stations.
 
 
         Raises
@@ -9940,7 +10077,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
             If invalid polygonal topology prevents the circle calculation.
         GeometryError
             If tolerance is not positive and finite, or meters are requested without a CRS.
-        OverflowError
+        RepresentabilityError
             If the requested inradius accuracy has no representable center/radius result.
         CRSError
             If a geographic working frame cannot be prepared.
@@ -10026,7 +10163,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         CRSError
             If a geographic local-projection solution cannot fit its accuracy domain.
             One-/two-point ellipsoidal solutions do not require a local frame.
-        OverflowError
+        RepresentabilityError
             If input coordinates cannot support a finite-coordinate circle calculation.
 
         Examples
@@ -10077,7 +10214,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
             If meters are requested without a CRS.
         CRSError
             If a geographic working frame cannot fit its accuracy domain.
-        OverflowError
+        RepresentabilityError
             If non-finite coordinates prevent the support calculation.
 
         Examples
@@ -10207,11 +10344,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def subdivide(
         self: GeometryArray[Geometry], *, max_vertices: int = 256
-    ) -> Groups[GeometryArray[Geometry]]: ...
+    ) -> ListArray[GeometryArray[Geometry]]: ...
     @overload
     def subdivide(
         self: GeometryArray[Geometry | None], *, max_vertices: int = 256
-    ) -> Groups[GeometryArray[Geometry] | None]:
+    ) -> ListArray[GeometryArray[Geometry] | None]:
         """Split geometry into parts of bounded complexity. Recursively clips
         across the longer axis until every part has at most ``max_vertices``
         coordinates (the PostGIS ``ST_Subdivide`` shape). Linework with no
@@ -10230,7 +10367,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        Groups of GeometryArray
+        ListArray of GeometryArray
             One ragged group of parts per input geometry, in input order (row ``i``
             is ``self[i].subdivide(...)``).
 
@@ -10239,7 +10376,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         ------
         GeometryError
             If ``max_vertices`` is below ``8``.
-        OverflowError
+        RepresentabilityError
             If exact partitioning cannot produce parts within the requested bound,
             or no adjacent binary64 assignment preserves the exact subdivision.
         ResourceLimitError
@@ -10275,6 +10412,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         GeometryArray
             One transformed geometry per row (kinds preserved).
+
+        Raises
+        ------
+        GeometryError
+            If ``x_factor``/``y_factor`` is non-finite or ``origin`` is invalid.
+        InvalidGeometryError
+            If transformed coordinates overflow to non-finite values.
 
         Examples
         --------
@@ -10404,7 +10548,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
             positive finite number, ``fraction`` is outside ``(0, 1]``, ``unit`` is
             combined with ``fraction``, ``path`` is combined with ``unit``,
             ``unit='meters'`` is requested for a CRS-free geometry.
-        OverflowError
+        RepresentabilityError
             If endpoint-preserving binary64 output cannot satisfy ``max_length``.
         ResourceLimitError
             If generated coordinates exceed the output budget.
@@ -10427,7 +10571,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         output: Literal['polygons'] = 'polygons',
         tolerance: float = 0.0,
         clip: VoronoiClip | Polygon = 'padded',
-    ) -> Groups[GeometryArray[Polygon]]: ...
+    ) -> ListArray[GeometryArray[Polygon]]: ...
     @overload
     def voronoi(
         self: GeometryArray[Geometry | None],
@@ -10435,7 +10579,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         output: Literal['polygons'] = 'polygons',
         tolerance: float = 0.0,
         clip: VoronoiClip | Polygon = 'padded',
-    ) -> Groups[GeometryArray[Polygon] | None]: ...
+    ) -> ListArray[GeometryArray[Polygon] | None]: ...
     @overload
     def voronoi(
         self: GeometryArray[Geometry],
@@ -10443,7 +10587,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         output: Literal['edges'],
         tolerance: float = 0.0,
         clip: VoronoiClip | Polygon = 'padded',
-    ) -> Groups[GeometryArray[LineString]]: ...
+    ) -> ListArray[GeometryArray[LineString]]: ...
     @overload
     def voronoi(
         self: GeometryArray[Geometry | None],
@@ -10451,7 +10595,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         output: Literal['edges'],
         tolerance: float = 0.0,
         clip: VoronoiClip | Polygon = 'padded',
-    ) -> Groups[GeometryArray[LineString] | None]:
+    ) -> ListArray[GeometryArray[LineString] | None]:
         """Construct a Voronoi diagram from the geometry's vertices. Geographic
         sites and a supplied clip polygon use a CRS-native chart for seam crossings;
         publication retains chart cuts and polar-cap edge roles without a preliminary
@@ -10482,12 +10626,12 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        Groups[GeometryArray[Polygon]] or Groups[GeometryArray[LineString]]
+        ListArray[GeometryArray[Polygon]] or ListArray[GeometryArray[LineString]]
             One ragged group of the selected output per input geometry, in input order.
 
         Raises
         ------
-        OverflowError
+        RepresentabilityError
             If the output cannot be represented in binary64. ``operation`` is
             ``'voronoi_cells'`` for polygon output and ``'voronoi_edge_lines'`` for edges.
         ResourceLimitError
@@ -10585,7 +10729,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Geometries that do not cross are returned unchanged. A split
         ``LineString`` becomes a ``MultiLineString`` and a split ``Polygon`` a
-        ``MultiPolygon``, like repair. On a geographic CRS, the split subdivides
+        ``MultiPolygon``, like ``make_valid``. On a geographic CRS, the split subdivides
         existing chart edges, so ellipsoidal area and perimeter are conserved to
         rounding.
 
@@ -10744,7 +10888,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         GeometryError
-            If ``distance``/``quadrant_segments``/style parameters are invalid.
+            If ``distance``/``quadrant_segments``/style parameters are invalid, or
+            ``unit='meters'`` is requested for a CRS-free geometry.
+        GeometryTypeError
+            If the geometry is not lineal.
+        InvalidGeometryError
+            If coordinates are non-finite or offset arithmetic produces a non-finite
+            derived coordinate.
         ResourceLimitError
             If generated output exceeds its budget.
 
@@ -10821,7 +10971,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         seed: _IntInput | np.random.Generator | None = None,
         unit: DistanceUnit | None = None,
-    ) -> Groups[GeometryArray[Point]]: ...
+    ) -> ListArray[GeometryArray[Point]]: ...
     @overload
     def sample_points(
         self: GeometryArray[Geometry | None],
@@ -10829,7 +10979,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         *,
         seed: _IntInput | np.random.Generator | None = None,
         unit: DistanceUnit | None = None,
-    ) -> Groups[GeometryArray[Point] | None]:
+    ) -> ListArray[GeometryArray[Point] | None]:
         """Random points on the geometry. The sample space is its highest
         dimension: area weighted for areal input, length
         weighted for lineal input, and equal weight across point atoms.
@@ -10877,7 +11027,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        Groups
+        ListArray
             One ``GeometryArray`` of ``count`` sampled points per row.
 
 
@@ -10993,6 +11143,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         GeometryArray
             One transformed geometry per row (kinds preserved).
+
+        Raises
+        ------
+        GeometryError
+            If ``angle`` is non-finite or ``origin`` is invalid.
+        InvalidGeometryError
+            If transformed coordinates overflow to non-finite values.
 
         Examples
         --------
@@ -11341,11 +11498,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """
 
     @overload
-    def polygonize(self: GeometryArray[Geometry]) -> Groups[GeometryArray[Polygon]]: ...
+    def polygonize(
+        self: GeometryArray[Geometry],
+    ) -> ListArray[GeometryArray[Polygon]]: ...
     @overload
     def polygonize(
         self: GeometryArray[Geometry | None],
-    ) -> Groups[GeometryArray[Polygon] | None]:
+    ) -> ListArray[GeometryArray[Polygon] | None]:
         """Build polygons from a geometry's own linework, automatically noding
         crossings and overlaps. Each geometry is polygonized in isolation; to reconstruct
         polygons from a pile of edges pooled across many geometries, use free function
@@ -11355,7 +11514,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Returns
         -------
-        Groups of GeometryArray
+        ListArray of GeometryArray
             One ragged group of polygons per input geometry, in input order; missing
             rows yield ``None`` groups and present empty rows yield empty groups. Each
             input's OWN linework is polygonized independently (row ``i`` is
@@ -11369,7 +11528,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Raises
         ------
-        OverflowError
+        RepresentabilityError
             If no adjacent binary64 assignment preserves the exact polygonized output.
         ResourceLimitError
             If the bounded embedding search is exhausted.
@@ -11446,17 +11605,22 @@ class GeometryArray(Sequence[_GeometryT_co]):
         list of ValidationReport
             One report per row; missing rows are ``None``.
 
+        Raises
+        ------
+        CRSError
+            If the declared CRS cannot be resolved to a topology frame.
+
         See Also
         --------
         is_valid : Boolean-only test.
-        repair : Fix what the report diagnoses.
+        make_valid : Fix what the report diagnoses.
 
         Examples
         --------
         >>> import gometry as gm
         >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
         >>> report = bowtie.validate()
-        >>> (report.valid, report.reason)
+        >>> (report.is_valid, report.reason)
         (False, 'exterior ring has a self-intersection')
         """
 
@@ -11477,7 +11641,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Raises
         ------
-        OverflowError
+        RepresentabilityError
             If no adjacent binary64 assignment preserves the exact noded linework.
         ResourceLimitError
             If the bounded embedding search is exhausted.
@@ -11677,6 +11841,13 @@ class GeometryArray(Sequence[_GeometryT_co]):
         GeometryArray
             One transformed geometry per row (kinds preserved).
 
+        Raises
+        ------
+        GeometryError
+            If ``x_angle``/``y_angle`` is non-finite or ``origin`` is invalid.
+        InvalidGeometryError
+            If transformed coordinates overflow to non-finite values.
+
         Examples
         --------
         >>> import gometry as gm
@@ -11741,7 +11912,7 @@ class Circle:
         approximation as geographic Point.buffer. Geographic output is in the source CRS.
         Empty circles return POLYGON EMPTY. Finite numeric solutions can exist
         even when polygon coordinates cannot be represented, in which case this
-        method raises OverflowError without invalidating the numerical solution.
+        method raises RepresentabilityError without invalidating the numerical solution.
 
         Parameters
         ----------
@@ -11758,7 +11929,7 @@ class Circle:
         ------
         GeometryError
             If the segment count is not positive or cannot be represented.
-        OverflowError
+        RepresentabilityError
             If the certified polygon cannot be represented with finite coordinates.
         CRSError
             If a geographic polygon cannot fit the local projection's accuracy domain.
@@ -11867,7 +12038,7 @@ class CircleArray(Sequence[_CircleT_co], Generic[_CircleT_co]):
         ------
         GeometryError
             If the segment count is not positive or cannot be represented.
-        OverflowError
+        RepresentabilityError
             If a certified polygon cannot be represented with finite coordinates.
         CRSError
             If a geographic realization exceeds the local-projection accuracy domain.
@@ -11981,7 +12152,7 @@ class _CircleArrayCenterProjection(Protocol):
     def __set__(self, instance: CircleArray[Circle | None], value: Never) -> None: ...
 
 @final
-class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
+class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
     """Shared CSR ragged container: one flat `values` payload plus row `offsets`.
     The values payload keeps its actual type (int64, float64, geometry array, or cell
     array). A contiguous values window may share backing; offsets for a window
@@ -11994,7 +12165,7 @@ class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         offsets: _IntArray1D | Iterable[_IntScalar],
         *,
         missing: None = None,
-    ) -> Groups[_GroupValuesT]: ...
+    ) -> ListArray[_GroupValuesT]: ...
     @overload
     def __new__(
         cls,
@@ -12002,7 +12173,7 @@ class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         offsets: _IntArray1D | Iterable[_IntScalar],
         *,
         missing: _BoolArray1D | Iterable[bool] | None,
-    ) -> Groups[_GroupValuesT | None]:
+    ) -> ListArray[_GroupValuesT | None]:
         """Group a flat typed values array using CSR row boundaries.
 
         The values kind is explicit even when empty. Numeric values are copied,
@@ -12020,8 +12191,17 @@ class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
 
         Returns
         -------
-        Groups
+        ListArray
             A row-grouped view over the supplied values and offsets.
+
+        Raises
+        ------
+        TypeError
+            If ``values`` is not an int64 or float64 ndarray, ``GeometryArray``,
+            or ``CellArray``, or if ``offsets`` / ``missing`` has the wrong type.
+        GeometryError
+            If ``offsets`` are not valid CSR boundaries or a missing row has a
+            non-empty values window.
         """
     values: _GroupsValuesProjection
     """The logical flat payload window (numeric ndarray, `GeometryArray`, or
@@ -12099,8 +12279,8 @@ class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
     def __reduce__(self) -> tuple[Any, tuple[Any, ...]]: ...
     def __len__(self) -> int: ...
     def __bool__(self) -> bool: ...
-    def __iter__(self) -> GroupsIterator[_GroupRowT_co]: ...
-    def __reversed__(self) -> GroupsIterator[_GroupRowT_co]:
+    def __iter__(self) -> ListArrayIterator[_GroupRowT_co]: ...
+    def __reversed__(self) -> ListArrayIterator[_GroupRowT_co]:
         """Iterate row groups in reverse order.
 
         Returns
@@ -12112,7 +12292,7 @@ class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
     @overload
     def __getitem__(self, index: slice, /) -> Self: ...
     def to_pairs(
-        self: Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        self: ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12121,7 +12301,7 @@ class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
 
         The right column is a zero-copy read-only view of the flat CSR values;
         only the repeated row-id column is materialized. Row ids are positions
-        in this logical ``Groups`` object, so sliced groups start again at zero.
+        in this logical ``ListArray`` object, so sliced groups start again at zero.
 
         Returns
         -------
@@ -12146,25 +12326,25 @@ class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         """
     @overload
     def to_list(
-        self: Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+        self: ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
     ) -> list[list[int]]: ...
     @overload
     def to_list(
-        self: Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        self: ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
     ) -> list[list[int] | None]: ...
     @overload
     def to_list(
-        self: Groups[GeometryArray[_GeometryT_co]],
+        self: ListArray[GeometryArray[_GeometryT_co]],
     ) -> list[list[_GeometryT_co]]: ...
     @overload
     def to_list(
-        self: Groups[GeometryArray[_GeometryT_co] | None],
+        self: ListArray[GeometryArray[_GeometryT_co] | None],
     ) -> list[list[_GeometryT_co] | None]: ...
     @overload
-    def to_list(self: Groups[CellArray[_CellT_co]]) -> list[list[_CellT_co]]: ...
+    def to_list(self: ListArray[CellArray[_CellT_co]]) -> list[list[_CellT_co]]: ...
     @overload
     def to_list(
-        self: Groups[CellArray[_CellT_co] | None],
+        self: ListArray[CellArray[_CellT_co] | None],
     ) -> list[list[_CellT_co] | None]:
         """Copy into a plain nested Python list.
 
@@ -12216,8 +12396,8 @@ class Groups(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         """
 
 @final
-class GroupsIterator(Iterator[_GroupRowT_co]):
-    """Lazy row iterator for [`Groups`]."""
+class ListArrayIterator(Iterator[_GroupRowT_co]):
+    """Lazy row iterator for [`ListArray`]."""
     def __iter__(self) -> Self: ...
     def __next__(self) -> _GroupRowT_co: ...
     def __length_hint__(self) -> int:
@@ -12236,18 +12416,18 @@ class _GroupsValuesProjection(Protocol):
     @overload
     def __get__(
         self,
-        instance: Groups[_GroupPayloadT],
-        owner: type[Groups[Any]] | None = None,
+        instance: ListArray[_GroupPayloadT],
+        owner: type[ListArray[Any]] | None = None,
     ) -> _GroupPayloadT: ...
     @overload
     def __get__(
         self,
-        instance: Groups[_GroupPayloadT | None],
-        owner: type[Groups[Any]] | None = None,
+        instance: ListArray[_GroupPayloadT | None],
+        owner: type[ListArray[Any]] | None = None,
     ) -> _GroupPayloadT: ...
     @overload
-    def __get__(self, instance: None, owner: type[Groups[Any]]) -> Self: ...
-    def __set__(self, instance: Groups[Any], value: Never) -> None: ...
+    def __get__(self, instance: None, owner: type[ListArray[Any]]) -> Self: ...
+    def __set__(self, instance: ListArray[Any], value: Never) -> None: ...
 
 @final
 class SpatialIndexIterator(Iterator[int]):
@@ -12487,7 +12667,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         geom: Geometry,
         *,
         predicate: Literal['dwithin'],
-        distance: float,
+        distance: _FloatScalarInput,
         unit: DistanceUnit | None = None,
     ) -> np.ndarray[tuple[int], np.dtype[np.int64]]: ...
     @overload
@@ -12496,18 +12676,18 @@ class SpatialIndex(Mapping[int, Geometry]):
         geom: _GeometryBatch[Geometry],
         *,
         predicate: Literal['dwithin'],
-        distance: float,
+        distance: _FloatScalarInput,
         unit: DistanceUnit | None = None,
-    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
     @overload
     def query(
         self,
         geom: _GeometryBatch[Geometry | None],
         *,
         predicate: Literal['dwithin'],
-        distance: float,
+        distance: _FloatScalarInput,
         unit: DistanceUnit | None = None,
-    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
+    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
     @overload
     def query(
         self,
@@ -12515,7 +12695,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: TopologicalPredicate = 'intersects',
         distance: None = None,
-        unit: DistanceUnit | None = None,
+        unit: None = None,
     ) -> np.ndarray[tuple[int], np.dtype[np.int64]]: ...
     @overload
     def query(
@@ -12524,8 +12704,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: TopologicalPredicate = 'intersects',
         distance: None = None,
-        unit: DistanceUnit | None = None,
-    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+        unit: None = None,
+    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
     @overload
     def query(
         self,
@@ -12533,15 +12713,15 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: TopologicalPredicate = 'intersects',
         distance: None = None,
-        unit: DistanceUnit | None = None,
-    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]:
+        unit: None = None,
+    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]:
         """Return exact predicate-refined matches for a query geometry, array, or
         iterable of geometry rows.
 
         Topological predicates use `'intersects'` when `predicate` is omitted;
         `'dwithin'` requires an explicit predicate and distance. Use
         candidates for a bounding-box-only prefilter. A single geometry
-        returns an int64 ndarray; arrays and iterables return Groups, with one
+        returns an int64 ndarray; arrays and iterables return ListArray, with one
         id row per input row.
 
         Parameters
@@ -12573,9 +12753,9 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Returns
         -------
-        int64 numpy.ndarray or Groups
+        int64 numpy.ndarray or ListArray
             Matching index handles (row ids). A scalar query returns a read-only
-            ``int64`` ndarray of handles; an array query returns ``Groups`` of
+            ``int64`` ndarray of handles; an array query returns ``ListArray`` of
             handles, one row per query row. Missing queries yield ``None`` rows,
             while present queries with no matches yield empty groups. Each result
             is in ascending source-row order.
@@ -12606,7 +12786,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         | Iterable[_GeometryLike | None],
         *,
         predicate: Literal['dwithin'],
-        distance: float,
+        distance: _FloatScalarInput,
         unit: DistanceUnit | None = None,
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12621,7 +12801,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: TopologicalPredicate = 'intersects',
         distance: None = None,
-        unit: DistanceUnit | None = None,
+        unit: None = None,
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12685,7 +12865,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         self,
         *,
         predicate: Literal['dwithin'],
-        distance: float,
+        distance: _FloatScalarInput,
         unit: DistanceUnit | None = None,
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12697,7 +12877,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         predicate: SymmetricTopologicalPredicate = 'intersects',
         distance: None = None,
-        unit: DistanceUnit | None = None,
+        unit: None = None,
     ) -> tuple[
         np.ndarray[tuple[int], np.dtype[np.int64]],
         np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -12768,7 +12948,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         distance: float | None = None,
         unit: DistanceUnit | None = None,
-    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
     @overload
     def candidates(
         self,
@@ -12776,7 +12956,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         *,
         distance: float | None = None,
         unit: DistanceUnit | None = None,
-    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
+    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
     @overload
     def candidates(
         self,
@@ -12786,14 +12966,14 @@ class SpatialIndex(Mapping[int, Geometry]):
         unit: DistanceUnit | None = None,
     ) -> (
         np.ndarray[tuple[int], np.dtype[np.int64]]
-        | Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
+        | ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
     ):
         """Bounding-box candidate matches for a query geometry, array, or iterable (not
         exact). If you refine these candidates with a directional predicate,
         evaluate it as ``predicate(query_geometry, indexed_geometry)``.
 
         A single geometry returns an `int64` ndarray; arrays and iterables
-        return `Groups` — one candidate row per input row.
+        return `ListArray` — one candidate row per input row.
 
         Parameters
         ----------
@@ -12818,7 +12998,7 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Returns
         -------
-        int64 numpy.ndarray or Groups
+        int64 numpy.ndarray or ListArray
             Source-row handles in ascending order.
 
         Raises
@@ -12871,7 +13051,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         unit: DistanceUnit | None = None,
         exclusive: bool = False,
         ties: bool = False,
-    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
     @overload
     def nearest(
         self,
@@ -12883,7 +13063,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         unit: DistanceUnit | None = None,
         exclusive: bool = False,
         ties: bool = False,
-    ) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
+    ) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
     @overload
     def nearest(
         self,
@@ -12896,7 +13076,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         exclusive: bool = False,
         ties: bool = False,
     ) -> tuple[
-        Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
         npt.NDArray[np.float64],
     ]: ...
     @overload
@@ -12911,7 +13091,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         exclusive: bool = False,
         ties: bool = False,
     ) -> tuple[
-        Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
         npt.NDArray[np.float64],
     ]: ...
     @overload
@@ -12940,9 +13120,9 @@ class SpatialIndex(Mapping[int, Geometry]):
         exclusive: bool = False,
         ties: bool = False,
     ) -> (
-        Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]
+        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]
         | tuple[
-            Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+            ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
             npt.NDArray[np.float64],
         ]
     ): ...
@@ -12958,8 +13138,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         exclusive: bool = False,
         ties: bool = False,
     ) -> (
-        Groups[npt.NDArray[np.int64] | None]
-        | tuple[Groups[npt.NDArray[np.int64] | None], npt.NDArray[np.float64]]
+        ListArray[npt.NDArray[np.int64] | None]
+        | tuple[ListArray[npt.NDArray[np.int64] | None], npt.NDArray[np.float64]]
     ): ...
     @overload
     def nearest(
@@ -12974,10 +13154,10 @@ class SpatialIndex(Mapping[int, Geometry]):
         ties: bool = False,
     ) -> (
         np.ndarray[tuple[int], np.dtype[np.int64]]
-        | Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
+        | ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
         | tuple[np.ndarray[tuple[int], np.dtype[np.int64]], npt.NDArray[np.float64]]
         | tuple[
-            Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+            ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
             npt.NDArray[np.float64],
         ]
     ):
@@ -13016,9 +13196,9 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Returns
         -------
-        int64 numpy.ndarray, Groups, or tuple
+        int64 numpy.ndarray, ListArray, or tuple
             The nearest handles — an `int64` ndarray for a scalar query,
-            CSR `Groups` for an array query. With ``return_distance=True``,
+            CSR `ListArray` for an array query. With ``return_distance=True``,
             plain tuple field order is ``(indices, distances)`` for a scalar
             query or ``(matches, distances)`` for an array query (distances
             parallel to ``matches.values``).
@@ -13103,6 +13283,13 @@ class SpatialIndex(Mapping[int, Geometry]):
         -------
         bool
             Whether a live geometry was removed.
+
+        Raises
+        ------
+        TypeError
+            If ``handle`` is not an integer (or is ``bool``).
+        GeometryError
+            If ``handle`` is negative or overflows the handle range.
 
         Examples
         --------
@@ -13611,6 +13798,11 @@ class CRS:
         -------
         CRS
 
+        Raises
+        ------
+        CRSError
+            If the CRS cannot be converted to a 2D form.
+
         Examples
         --------
         >>> import gometry as gm
@@ -13632,6 +13824,11 @@ class CRS:
         Returns
         -------
         CRS
+
+        Raises
+        ------
+        CRSError
+            If the CRS cannot be converted to a 3D form.
 
         Examples
         --------
@@ -13655,6 +13852,13 @@ class CRS:
         Returns
         -------
         bool
+
+        Raises
+        ------
+        CRSError
+            If ``other`` is not a recognized CRS.
+        GeometryError
+            If ``mode`` is not ``'ignore_axis_order'`` or ``'exact'``.
 
         Examples
         --------
@@ -13836,7 +14040,12 @@ class CRS:
         Raises
         ------
         CRSError
-            If the CRS arguments are unrecognized.
+            If the CRS arguments or operation-selection options are invalid.
+        TransformError
+            If no coordinate operation exists (or ``only_best=True`` requires an
+            unavailable grid).
+        GeometryError
+            If ``at`` is not a 2-, 3-, or 4-tuple of finite coordinates.
 
         Examples
         --------
@@ -13899,6 +14108,14 @@ class CRS:
             faithfully by an executable PROJ string. Method, parameters, steps,
             grids, source, target, and epoch metadata remain available.
 
+        Raises
+        ------
+        CRSError
+            If the CRS arguments or operation-selection options are invalid.
+        TransformError
+            If candidate operations cannot be queried (or ``only_best=True``
+            requires an unavailable grid).
+
         Examples
         --------
         >>> import gometry as gm
@@ -13909,7 +14126,7 @@ class CRS:
 # Element type of a `CellArray`, including `None` when the array is nullable.
 # Covariant + PEP 696 default so a bare `CellArray` means `CellArray[Cell]`
 # (the public cell protocol, non-nullable). `_CellT` is its invariant twin for
-# self annotations (dense vs nullable, `Groups[CellArray[...]]`), since a
+# self annotations (dense vs nullable, `ListArray[CellArray[...]]`), since a
 # covariant variable cannot appear in an input position. Neither is
 # `bound=Cell`: the recursive `Cell` protocol (`neighbors`/`children` ->
 # `CellArray[Self]`) cannot prove `Self <: Cell` while `CellArray` demands it.
@@ -13947,13 +14164,13 @@ class _CellGroupsProjection(Protocol):
         self,
         instance: CellArray[_CellT],
         owner: type[CellArray[Cell | None]] | None = None,
-    ) -> Groups[CellArray[_CellT]]: ...
+    ) -> ListArray[CellArray[_CellT]]: ...
     @overload
     def __get__(
         self,
         instance: CellArray[_CellT | None],
         owner: type[CellArray[Cell | None]] | None = None,
-    ) -> Groups[CellArray[_CellT] | None]: ...
+    ) -> ListArray[CellArray[_CellT] | None]: ...
     @overload
     def __get__(
         self,
@@ -14178,6 +14395,13 @@ class CellArray(Sequence[_CellT_co]):
         numpy.ndarray
             One read-only boolean per row.
 
+        Raises
+        ------
+        GeometryError
+            If ``other`` has a different grid family or mismatched array length.
+        ParseError
+            If a scalar token or cell id is malformed.
+
         Examples
         --------
         >>> import gometry as gm
@@ -14222,6 +14446,13 @@ class CellArray(Sequence[_CellT_co]):
         -------
         numpy.ndarray
             One read-only boolean per row.
+
+        Raises
+        ------
+        GeometryError
+            If ``other`` has a different grid family or mismatched array length.
+        ParseError
+            If a scalar token or cell id is malformed.
 
         Examples
         --------
@@ -14338,14 +14569,14 @@ class CellArray(Sequence[_CellT_co]):
         Dense cells yield one polygon per row. Missing rows in a nullable
         ``CellArray`` remain ``None``.
     """
-    def children_count(self, depth: int | None = None, /) -> npt.NDArray[np.float64]:
+    def children_count(self, depth: int | None = None, /) -> npt.NDArray[np.int64]:
         """Number of descendant cells each cell has at ``depth``.
 
         The columnar mirror of the scalar ``children_count`` — the count only,
         without materializing the children (which ``children`` does, as ragged
-        rows). Present-row counts are integer-valued but are represented as
-        ``float64``; they are exact only when within float64's integer precision.
-        Missing rows are represented by ``NaN`` to preserve row alignment.
+        rows). Present-row counts are exact 64-bit signed integers; missing rows
+        are represented by ``-1`` to preserve row alignment and stay distinct
+        from max-depth cells with ``0`` children.
 
         Parameters
         ----------
@@ -14356,13 +14587,14 @@ class CellArray(Sequence[_CellT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``;
-            missing rows are ``NaN``.
+            Read-only ``int64`` ``numpy.ndarray`` of shape ``(n,)``;
+            missing rows are ``-1``.
 
         Raises
         ------
         GeometryError
-            If ``depth`` is out of range for the grid.
+            If ``depth`` is out of range for the grid or coarser than any
+            present cell.
 
         See Also
         --------
@@ -14378,7 +14610,7 @@ class CellArray(Sequence[_CellT_co]):
         >>> assert neighbor is not None
         >>> cells = gm.CellArray([cell, neighbor])
         >>> cells.children_count(9).tolist()
-        [49.0, 49.0]
+        [49, 49]
         """
     def parent(self, depth: int | None = None, /) -> CellArray[_CellT_co]:
         """Parent cell of every input cell.
@@ -14391,6 +14623,11 @@ class CellArray(Sequence[_CellT_co]):
         Returns
         -------
         CellArray
+
+        Raises
+        ------
+        GeometryError
+            If ``depth`` is out of range or finer than any present cell.
 
         Examples
         --------
@@ -14411,19 +14648,19 @@ class CellArray(Sequence[_CellT_co]):
 
     Returns
     -------
-    Groups of CellArray
+    ListArray of CellArray
         One row of neighbors per input cell, in input order. Neighbor
-        counts vary, so the result is a Groups, not a rectangular
+        counts vary, so the result is a ListArray, not a rectangular
         CellArray. Missing input rows yield ``None`` groups.
     """
     @overload
     def children(
         self: CellArray[_CellT], depth: int | None = None, /
-    ) -> Groups[CellArray[_CellT]]: ...
+    ) -> ListArray[CellArray[_CellT]]: ...
     @overload
     def children(
         self: CellArray[_CellT | None], depth: int | None = None, /
-    ) -> Groups[CellArray[_CellT] | None]:
+    ) -> ListArray[CellArray[_CellT] | None]:
         """Return the child cells of every cell at a finer depth, as ragged rows.
 
         Parameters
@@ -14434,9 +14671,20 @@ class CellArray(Sequence[_CellT_co]):
 
         Returns
         -------
-        Groups of CellArray
+        ListArray of CellArray
             One row of children per input cell, in input order. Missing input
             rows yield ``None`` groups.
+
+        Raises
+        ------
+        GeometryError
+            If ``depth`` is out of range for the grid or coarser than any
+            present cell.
+        TypeError
+            If ``depth`` is not an integer or ``None``.
+        ResourceLimitError
+            If the total number of generated child cells exceeds the output
+            budget.
 
         Examples
         --------
@@ -14466,6 +14714,11 @@ class CellArray(Sequence[_CellT_co]):
         -------
         CellArray
 
+        Raises
+        ------
+        GeometryError
+            If ``depth`` is out of range for the grid.
+
         Examples
         --------
         >>> import gometry as gm
@@ -14493,6 +14746,13 @@ class CellArray(Sequence[_CellT_co]):
         -------
         CellArray
 
+        Raises
+        ------
+        GeometryError
+            If ``depth`` is out of range or coarser than any present cell.
+        OverflowError
+            If the uncompacted output size exceeds capacity.
+
         Examples
         --------
         >>> import gometry as gm
@@ -14502,6 +14762,129 @@ class CellArray(Sequence[_CellT_co]):
         >>> len(gm.CellArray([cell]).uncompact(8))
         7
         """
+    def union(
+        self: CellArray[_CellT | None], other: CellArray[_CellT | None]
+    ) -> CellArray[_CellT]:
+        """Hierarchy-aware set union with another same-grid ``CellArray``.
+
+        Contained cells are absorbed by their ancestors and complete sibling
+        groups merge into parents. Missing rows are skipped; the result is
+        returned in the grid's public identity order.
+
+        Parameters
+        ----------
+        other : CellArray
+            Same-grid cell array to union with.
+
+        Returns
+        -------
+        CellArray
+
+        Raises
+        ------
+        TypeError
+            If ``other`` is not a ``CellArray``.
+        GeometryError
+            If ``other`` belongs to a different grid system.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> a = gm.CellArray([gm.Tile(x=0, y=0, zoom=1)])
+        >>> b = gm.CellArray([gm.Tile(x=1, y=0, zoom=1)])
+        >>> len(a.union(b))
+        2
+        """
+    def intersection(
+        self: CellArray[_CellT | None], other: CellArray[_CellT | None]
+    ) -> CellArray[_CellT]:
+        """Hierarchy-aware set intersection with another same-grid ``CellArray``.
+
+        Cells survive where the two sets overlap; ancestor/descendant overlap
+        keeps the finer cell. Missing rows are skipped; the result is returned
+        in the grid's public identity order.
+
+        Parameters
+        ----------
+        other : CellArray
+            Same-grid cell array to intersect with.
+
+        Returns
+        -------
+        CellArray
+
+        Raises
+        ------
+        TypeError
+            If ``other`` is not a ``CellArray``.
+        GeometryError
+            If ``other`` belongs to a different grid system.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> a = gm.CellArray([gm.Tile(x=0, y=0, zoom=0)])
+        >>> b = gm.CellArray([gm.Tile(x=0, y=0, zoom=1)])
+        >>> a.intersection(b) == b
+        True
+        """
+    def difference(
+        self: CellArray[_CellT | None], other: CellArray[_CellT | None]
+    ) -> CellArray[_CellT]:
+        """Hierarchy-aware set difference removing ``other`` from this ``CellArray``.
+
+        Cells partially covered by ``other`` split into children until the
+        remainder is exact. Missing rows are skipped; the result is returned
+        in the grid's public identity order.
+
+        Parameters
+        ----------
+        other : CellArray
+            Same-grid cell array to subtract.
+
+        Returns
+        -------
+        CellArray
+
+        Raises
+        ------
+        TypeError
+            If ``other`` is not a ``CellArray``.
+        GeometryError
+            If ``other`` belongs to a different grid system.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> parent = gm.CellArray([gm.Tile(x=0, y=0, zoom=0)])
+        >>> child = gm.CellArray([gm.Tile(x=0, y=0, zoom=1)])
+        >>> len(parent.difference(child))
+        3
+        """
+    def __or__(
+        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
+    ) -> CellArray[_CellT]:
+        """Return self|value."""
+    def __ror__(
+        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
+    ) -> CellArray[_CellT]:
+        """Return value|self."""
+    def __and__(
+        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
+    ) -> CellArray[_CellT]:
+        """Return self&value."""
+    def __rand__(
+        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
+    ) -> CellArray[_CellT]:
+        """Return value&self."""
+    def __sub__(
+        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
+    ) -> CellArray[_CellT]:
+        """Return self-value."""
+    def __rsub__(
+        self: CellArray[_CellT | None], other: CellArray[_CellT | None], /
+    ) -> CellArray[_CellT]:
+        """Return value-self."""
     def to_polygon(self) -> Polygon | MultiPolygon:
         """Dissolve this cell set into one WGS 84 longitude/latitude outline.
         Missing rows are skipped; this is a set operation over present cells.
@@ -14947,6 +15330,11 @@ class H3VertexArray(Sequence[H3Vertex]):
         Returns
         -------
         int
+
+        Raises
+        ------
+        ValueError
+            If ``value`` is not found in ``[start, stop)``.
         """
     def to_numpy(self) -> npt.NDArray[np.uint64]:
         """Return a read-only ``uint64`` ndarray view of the id column.
@@ -15059,6 +15447,11 @@ class H3VertexArray(Sequence[H3Vertex]):
         Returns
         -------
         int
+
+        Raises
+        ------
+        ValueError
+            If ``value`` is not found in ``[start, stop)``.
         """
     def count(self, value: object) -> int:
         """Number of elements with the same id.
@@ -15071,6 +15464,11 @@ class H3VertexArray(Sequence[H3Vertex]):
         Returns
         -------
         int
+
+        Raises
+        ------
+        ValueError
+            If ``value`` is not found in ``[start, stop)``.
         """
     def __sizeof__(self) -> int: ...
     def __repr__(self) -> str: ...
@@ -15308,6 +15706,11 @@ class H3EdgeArray(Sequence[H3Edge]):
         Returns
         -------
         int
+
+        Raises
+        ------
+        ValueError
+            If ``value`` is not found in ``[start, stop)``.
         """
     def to_numpy(self) -> npt.NDArray[np.uint64]:
         """Return a read-only ``uint64`` ndarray view of the id column.
@@ -15420,6 +15823,11 @@ class H3EdgeArray(Sequence[H3Edge]):
         Returns
         -------
         int
+
+        Raises
+        ------
+        ValueError
+            If ``value`` is not found in ``[start, stop)``.
         """
     def count(self, value: object) -> int:
         """Number of elements with the same id.
@@ -15432,6 +15840,11 @@ class H3EdgeArray(Sequence[H3Edge]):
         Returns
         -------
         int
+
+        Raises
+        ------
+        ValueError
+            If ``value`` is not found in ``[start, stop)``.
         """
     def __sizeof__(self) -> int: ...
     def __repr__(self) -> str: ...
@@ -15529,6 +15942,9 @@ class _Cell:
     def __sizeof__(self) -> int:
         """``sys.getsizeof`` support: scalar cells are heap-free value ids."""
     @property
+    def depth(self) -> int:
+        """Uniform hierarchy depth of this cell (resolution, level, precision, or zoom)."""
+    @property
     def token(self) -> str:
         """Cell token.
 
@@ -15608,9 +16024,9 @@ class _NumericCell(_Cell):
         -------
         int
         """
-    def contains(self, other: Self | int | str) -> bool:
+    def contains(self, other: Self | _IntScalarInput | str) -> bool:
         """Whether this cell contains another cell."""
-    def intersects(self, other: Self | int | str) -> bool:
+    def intersects(self, other: Self | _IntScalarInput | str) -> bool:
         """Whether this cell intersects another cell."""
     def __reduce__(self) -> tuple[object, tuple[int]]:
         """Pickle support: a cell is its identity value."""
@@ -16208,7 +16624,7 @@ class H3Cell(_NumericCell):
         -------
         int
         """
-    def is_neighbor(self, other: H3Cell | int | str) -> bool:
+    def is_neighbor(self, other: H3Cell | _IntScalarInput | str) -> bool:
         """Test whether ``other`` is an edge-adjacent neighbor of this cell.
 
         Parameters
@@ -16237,7 +16653,7 @@ class H3Cell(_NumericCell):
         >>> cell.is_neighbor(neighbor)
         True
         """
-    def local_ij(self, origin: H3Cell | int | str) -> tuple[int, int]:
+    def local_ij(self, origin: H3Cell | _IntScalarInput | str) -> tuple[int, int]:
         """Local ``(i, j)`` coordinates of this cell relative to ``origin``
         (the H3 local-IJ indexing space, for grid algebra around an anchor).
 
@@ -16279,6 +16695,14 @@ class H3Cell(_NumericCell):
         -------
         H3Cell
 
+        Raises
+        ------
+        GeometryError
+            If ``(i, j)`` cannot be mapped back to a valid H3 cell from this
+            origin.
+        TypeError
+            If ``i`` or ``j`` is not an integer.
+
         Examples
         --------
         >>> import gometry as gm
@@ -16300,6 +16724,13 @@ class H3Cell(_NumericCell):
         Returns
         -------
         int or None
+
+        Raises
+        ------
+        GeometryError
+            If ``resolution`` is out of range (``0``-``15``).
+        TypeError
+            If ``resolution`` is not an integer.
 
         Examples
         --------
@@ -16421,7 +16852,7 @@ class H3Cell(_NumericCell):
         H3VertexArray
             Five vertices for a pentagon, six for a hexagon.
         """
-    def edge(self, destination: H3Cell | int | str) -> H3Edge:
+    def edge(self, destination: H3Cell | _IntScalarInput | str) -> H3Edge:
         """Return the directed edge from this cell to a neighboring cell.
 
         Parameters
@@ -16477,7 +16908,9 @@ class H3Cell(_NumericCell):
         Raises
         ------
         GeometryError
-            If ``k`` is negative or too large, or the result exceeds ``max_cells``.
+            If ``k`` or ``max_cells`` is negative or out of range.
+        ResourceLimitError
+            If the result exceeds ``max_cells``.
 
         Examples
         --------
@@ -16506,7 +16939,9 @@ class H3Cell(_NumericCell):
         Raises
         ------
         GeometryError
-            If ``k`` is negative or too large, or the result exceeds ``max_cells``.
+            If ``k`` or ``max_cells`` is negative or out of range.
+        ResourceLimitError
+            If the result exceeds ``max_cells``.
 
         Examples
         --------
@@ -16516,7 +16951,7 @@ class H3Cell(_NumericCell):
         >>> len(cell.grid_ring(1))
         6
         """
-    def grid_distance(self, other: H3Cell | int | str) -> int:
+    def grid_distance(self, other: H3Cell | _IntScalarInput | str) -> int:
         """Grid-step distance to another cell.
 
         Parameters
@@ -16546,7 +16981,7 @@ class H3Cell(_NumericCell):
         1
         """
     def grid_path(
-        self, other: H3Cell | int | str, *, max_cells: int | None = 1000000
+        self, other: H3Cell | _IntScalarInput | str, *, max_cells: int | None = 1000000
     ) -> CellArray[H3Cell]:
         """Grid path of cells to another cell.
 
@@ -16564,7 +16999,9 @@ class H3Cell(_NumericCell):
         Raises
         ------
         GeometryError
-            If the cells cannot be connected or the result exceeds ``max_cells``.
+            If the cells cannot be connected or ``max_cells`` is invalid.
+        ResourceLimitError
+            If the path exceeds ``max_cells``.
         ParseError
             If ``other`` is not a valid H3 cell.
 
@@ -16732,8 +17169,8 @@ class Tile(_NumericCell):
     moves (``parent``/``children``/``neighbors``). The token is the Bing
     quadkey (empty at ``z0``); the 64-bit id packs ``(zoom, Morton x/y)``
     so sorted ids group spatial neighbors. Convert via ``Tile(value)``,
-    ``Tile(Point(...), zoom=...)``, ``Tile(lon=..., lat=..., zoom=...)``, or
-    ``Tile(x=..., y=..., zoom=...)``. Coordinate frames are always named.
+    ``Tile(Point(...), zoom=...)``, ``Tile(lon, lat, zoom=...)``, or
+    ``Tile(x=..., y=..., zoom=...)``. Explicit tile coordinates are keyword-only.
     Geographic point ownership follows the emitted binary64 tile boundaries,
     with longitude west-inclusive/east-exclusive and latitude
     north-inclusive/south-exclusive ties. This is a representational boundary
@@ -16757,10 +17194,10 @@ class Tile(_NumericCell):
     @overload
     def __new__(
         cls,
+        value: _FloatScalarInput,
         /,
-        *,
-        lon: _FloatScalarInput,
         lat: _FloatScalarInput,
+        *,
         zoom: _IntScalar,
     ) -> Tile: ...
     @overload
@@ -16772,18 +17209,17 @@ class Tile(_NumericCell):
         y: _IntScalar,
         zoom: _IntScalar,
     ) -> Tile:
-        """One XYZ tile from a packed id, quadkey, lon/lat keywords, point geometry,
+        """One XYZ tile from a packed id, quadkey, lon/lat pair, point geometry,
         or explicit ``x=``/``y=`` tile coordinates.
 
         Parameters
         ----------
-        value : Tile, int, str, or Point, optional
-            A tile id/quadkey, or a point geometry when paired with ``zoom``.
+        value : Tile, int, str, float, or Point, optional
+            An existing tile, id, quadkey, longitude of a ``lon, lat`` pair, or
+            a point geometry when paired with ``zoom``.
 
-        lon, lat : float, optional
-            Geographic coordinates, supplied together with ``zoom``. They are
-            keyword-only because two bare numbers do not select a coordinate
-            frame.
+        lat : float, optional
+            Latitude when ``value`` is a scalar longitude.
 
         zoom : int, optional
             Zoom level (``0``-``29``); keyword-only, required for every
@@ -16805,8 +17241,16 @@ class Tile(_NumericCell):
         GeometryError
             If ``zoom`` is out of range, or ``x``/``y`` is outside
             ``[0, 2**zoom)``.
+        OverflowError
+            If ``x`` or ``y`` does not fit in a 64-bit signed integer.
         InvalidGeometryError
             If a scalar coordinate is non-finite or out of range.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> gm.Tile(13.4, 52.5, zoom=10).zoom
+        10
         """
     def parent(self, zoom: int | None = None) -> Tile:
         """Parent cell at a coarser zoom.
@@ -16959,11 +17403,11 @@ class ValidationReport:
         """Pickle support: serialize the geometry only; the verdict is recomputed
         on unpickle (never trusts derived state in the payload).
         """
-    __match_args__: Final = ('valid', 'reason', 'location', 'path', 'code', 'detail')
+    __match_args__: Final = ('is_valid', 'reason', 'location', 'path', 'code', 'detail')
     def __bool__(self) -> bool:
         """True if self else False"""
     @property
-    def valid(self) -> bool:
+    def is_valid(self) -> bool:
         """Whether the geometry is valid (also the report's truth value).
 
         Returns
@@ -19817,28 +20261,28 @@ def split(
     splitter: Point | MultiPoint | GeometryArray[Point | MultiPoint],
     *,
     tolerance: float = 0.0,
-) -> Groups[GeometryArray[LineString]]: ...
+) -> ListArray[GeometryArray[LineString]]: ...
 @overload
 def split(
     geom: GeometryArray[LineString | MultiLineString | None],
     splitter: Point | MultiPoint | GeometryArray[Point | MultiPoint],
     *,
     tolerance: float = 0.0,
-) -> Groups[GeometryArray[LineString] | None]: ...
+) -> ListArray[GeometryArray[LineString] | None]: ...
 @overload
 def split(
     geom: GeometryArray[LineString | MultiLineString],
     splitter: GeometryArray[Point | MultiPoint | None],
     *,
     tolerance: float = 0.0,
-) -> Groups[GeometryArray[LineString] | None]: ...
+) -> ListArray[GeometryArray[LineString] | None]: ...
 @overload
 def split(
     geom: GeometryArray[LineString | MultiLineString | None],
     splitter: GeometryArray[Point | MultiPoint | None],
     *,
     tolerance: float = 0.0,
-) -> Groups[GeometryArray[LineString] | None]: ...
+) -> ListArray[GeometryArray[LineString] | None]: ...
 @overload
 def split(
     geom: Geometry,
@@ -19852,14 +20296,14 @@ def split(
     splitter: Geometry | GeometryArray[Geometry],
     *,
     tolerance: float = 0.0,
-) -> Groups[GeometryArray[LineString]]: ...
+) -> ListArray[GeometryArray[LineString]]: ...
 @overload
 def split(
     geom: GeometryArray[Geometry | None],
     splitter: Geometry | GeometryArray[Geometry | None],
     *,
     tolerance: float = 0.0,
-) -> Groups[GeometryArray[LineString] | None]:
+) -> ListArray[GeometryArray[LineString] | None]:
     """Split lineal geometry by point splitter(s).
 
     Each piece retains source vertices, including consecutive equal-X/Y
@@ -20043,7 +20487,7 @@ def nearest(
     unit: DistanceUnit | None = None,
     exclusive: bool = False,
     ties: bool = False,
-) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
+) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]: ...
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry | None],
@@ -20055,7 +20499,7 @@ def nearest(
     unit: DistanceUnit | None = None,
     exclusive: bool = False,
     ties: bool = False,
-) -> Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
+) -> ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]: ...
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry],
@@ -20068,7 +20512,7 @@ def nearest(
     exclusive: bool = False,
     ties: bool = False,
 ) -> tuple[
-    Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
     npt.NDArray[np.float64],
 ]: ...
 @overload
@@ -20083,7 +20527,7 @@ def nearest(
     exclusive: bool = False,
     ties: bool = False,
 ) -> tuple[
-    Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+    ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
     npt.NDArray[np.float64],
 ]: ...
 @overload
@@ -20110,9 +20554,9 @@ def nearest(
     exclusive: bool = False,
     ties: bool = False,
 ) -> (
-    Groups[np.ndarray[tuple[int], np.dtype[np.int64]]]
+    ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]]
     | tuple[
-        Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
         npt.NDArray[np.float64],
     ]
 ): ...
@@ -20128,8 +20572,8 @@ def nearest(
     exclusive: bool = False,
     ties: bool = False,
 ) -> (
-    Groups[npt.NDArray[np.int64] | None]
-    | tuple[Groups[npt.NDArray[np.int64] | None], npt.NDArray[np.float64]]
+    ListArray[npt.NDArray[np.int64] | None]
+    | tuple[ListArray[npt.NDArray[np.int64] | None], npt.NDArray[np.float64]]
 ): ...
 @overload
 def nearest(
@@ -20144,10 +20588,10 @@ def nearest(
     ties: bool = False,
 ) -> (
     np.ndarray[tuple[int], np.dtype[np.int64]]
-    | Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
+    | ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None]
     | tuple[np.ndarray[tuple[int], np.dtype[np.int64]], npt.NDArray[np.float64]]
     | tuple[
-        Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
         npt.NDArray[np.float64],
     ]
 ):
@@ -20190,9 +20634,9 @@ def nearest(
 
     Returns
     -------
-    int64 numpy.ndarray, Groups, or tuple
+    int64 numpy.ndarray, ListArray, or tuple
         Indices into `values` of the nearest geometries — an ``int64`` ndarray
-        for a scalar query, CSR ``Groups`` for an array or iterable query. With
+        for a scalar query, CSR ``ListArray`` for an array or iterable query. With
         ``return_distance=True``, plain tuple field order is ``(indices,
         distances)`` for a scalar query or ``(matches, distances)`` for an
         array or iterable query (distances parallel to ``matches.values``).
@@ -20220,7 +20664,7 @@ def join(
     right: Geometry | _GeometryBatch[Geometry | None] | Iterable[_GeometryLike | None],
     *,
     predicate: Literal['dwithin'],
-    distance: float,
+    distance: _FloatScalarInput,
     unit: DistanceUnit | None = None,
 ) -> tuple[
     np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -20233,7 +20677,7 @@ def join(
     *,
     predicate: TopologicalPredicate = 'intersects',
     distance: None = None,
-    unit: DistanceUnit | None = None,
+    unit: None = None,
 ) -> tuple[
     np.ndarray[tuple[int], np.dtype[np.int64]],
     np.ndarray[tuple[int], np.dtype[np.int64]],
@@ -20462,7 +20906,7 @@ def intersection(
         If the operands' CRS or coordinate-epoch metadata differ.
     InvalidGeometryError
         If either operand has coordinates outside its geographic CRS domain.
-    OverflowError
+    RepresentabilityError
         If no adjacent binary64 assignment preserves the exact result topology.
     ResourceLimitError
         If the bounded embedding search is exhausted.
@@ -20563,7 +21007,7 @@ def union(
         If the operands' CRS or coordinate-epoch metadata differ.
     InvalidGeometryError
         If either operand has coordinates outside its geographic CRS domain.
-    OverflowError
+    RepresentabilityError
         If no adjacent binary64 assignment preserves the exact result topology.
     ResourceLimitError
         If the bounded embedding search is exhausted.
@@ -20693,7 +21137,7 @@ def difference(
         If the operands' CRS or coordinate-epoch metadata differ.
     InvalidGeometryError
         If either operand has coordinates outside its geographic CRS domain.
-    OverflowError
+    RepresentabilityError
         If no adjacent binary64 assignment preserves the exact result topology.
     ResourceLimitError
         If the bounded embedding search is exhausted.
@@ -20795,7 +21239,7 @@ def symmetric_difference(
         If the operands' CRS or coordinate-epoch metadata differ.
     InvalidGeometryError
         If either operand has coordinates outside its geographic CRS domain.
-    OverflowError
+    RepresentabilityError
         If no adjacent binary64 assignment preserves the exact result topology.
     ResourceLimitError
         If the bounded embedding search is exhausted.
@@ -21059,7 +21503,7 @@ def polygonize_all(
         pooled linework.
     diagnostics : bool
         Return a `PolygonizeResult` containing the pooled polygons and
-        source-row `Groups` for cut edges, dangles, and invalid rings.
+        source-row `ListArray` for cut edges, dangles, and invalid rings.
 
     Returns
     -------
@@ -21070,7 +21514,7 @@ def polygonize_all(
 
     Raises
     ------
-    OverflowError
+    RepresentabilityError
         If no adjacent binary64 assignment preserves the exact polygonized output.
     ResourceLimitError
         If the bounded embedding search is exhausted.
@@ -21215,7 +21659,7 @@ def coverage_clean(
         If a row is not a `Polygon` or `MultiPolygon`.
     GeometryError
         If ``grid_size`` or ``gap_width`` is negative or non-finite.
-    OverflowError
+    RepresentabilityError
         If no adjacent binary64 assignment preserves the exact cleaned coverage.
     ResourceLimitError
         If the bounded embedding search is exhausted.
@@ -21271,7 +21715,7 @@ def union_all(
     ------
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
-    OverflowError
+    RepresentabilityError
         If no adjacent binary64 assignment preserves the exact result topology.
     ResourceLimitError
         If the bounded embedding search is exhausted.
@@ -21327,7 +21771,7 @@ def intersection_all(
     ------
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
-    OverflowError
+    RepresentabilityError
         If no adjacent binary64 assignment preserves the exact result topology.
     ResourceLimitError
         If the bounded embedding search is exhausted.
@@ -21381,7 +21825,7 @@ def symmetric_difference_all(
     ------
     CRSMismatchError
         If the operands' CRS or coordinate-epoch metadata differ.
-    OverflowError
+    RepresentabilityError
         If no adjacent binary64 assignment preserves the exact result topology.
     ResourceLimitError
         If the bounded embedding search is exhausted.
@@ -22005,6 +22449,121 @@ def _select_feature_rows(
 def _materialize_feature_geometries(
     geometries: GeometryArray[Geometry | None],
 ) -> GeometryArray[Geometry | None]: ...
+def _to_feature(
+    geom: Any,
+    *,
+    properties: Any = None,
+    id: Any = None,
+    drop_epoch: bool = False,
+) -> GeoJsonFeature:
+    """Build a GeoJSON Feature mapping from a geometry and side data.
+    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
+
+    Parameters
+    ----------
+    geom : Geometry, optional
+        Geometry to encode. ``None`` emits a null GeoJSON geometry. A geometry
+        with a CRS must use WGS84 longitude/latitude coordinates. A CRS-free
+        geometry is explicitly assumed to already use those coordinates too.
+    properties : Mapping[str, Any], optional
+        Feature properties. The mapping is copied and all keys must be strings.
+    id : str or finite number, optional
+        Feature identifier.
+    drop_epoch : bool, default False
+        GeoJSON Feature mappings cannot encode coordinate epoch metadata. If
+        ``False``, an epoch-bearing geometry raises ``GeometryError``; pass
+        ``True`` to acknowledge and explicitly lose the epoch metadata.
+
+    Returns
+    -------
+    GeoJsonFeature
+        A new ``{"type": "Feature", ...}`` mapping.
+
+    Raises
+    ------
+    TypeError
+        If ``geom`` is not a Geometry or ``None``.
+    GeometryError
+        If properties are not a string-keyed mapping, the id is invalid, or
+        coordinate epoch metadata is present without ``drop_epoch=True``.
+    InvalidGeometryError
+        If the geometry has an M ordinate or coordinates outside the WGS84
+        longitude/latitude domain. GeoJSON Feature mappings have no
+        representation for M; drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
+    CRSError
+        If a CRS-tagged geometry is not in the WGS84 lon/lat family.
+
+    Notes
+    -----
+    Coordinate epoch metadata is not representable in GeoJSON Feature mappings.
+    It is rejected unless ``drop_epoch=True``; that option explicitly
+    acknowledges and loses the epoch metadata.
+
+    Examples
+    --------
+    >>> import gometry as gm
+    >>> feature = gm.to_feature(gm.Point(1, 2), properties={"name": "A"})
+    >>> feature.get("properties")
+    {'name': 'A'}
+    """
+
+def _to_feature_collection(
+    values: Any,
+    *,
+    properties: Any = None,
+    ids: Any = None,
+    drop_epoch: bool = False,
+) -> GeoJsonFeatureCollection:
+    """Build a GeoJSON FeatureCollection from geometries and aligned side data.
+    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
+
+    Parameters
+    ----------
+    values : Features, Geometry, None, GeometryArray, or iterable of Geometry or None
+        A `Features` record reuses its aligned geometries, properties, and ids.
+        Features already owns aligned properties and ids, so properties and ids
+        must be omitted; supplying them raises ``TypeError``.
+        Otherwise, one geometry or geometry rows to encode. CRS-tagged rows must
+        use WGS84 longitude/latitude coordinates; CRS-free rows are explicitly
+        assumed to already use those coordinates.
+    properties : Mapping or iterable of Mapping or None, optional
+        One mapping broadcasts to every geometry. An iterable supplies one
+        mapping or explicit ``None`` per row. Omit for independent empty mappings.
+    ids : iterable of str, finite number, or None, optional
+        One optional feature identifier per geometry.
+    drop_epoch : bool, default False
+        GeoJSON Feature mappings cannot encode coordinate epoch metadata. If
+        ``False``, an epoch-bearing geometry raises ``GeometryError``; pass
+        ``True`` to acknowledge and explicitly lose the epoch metadata.
+
+    Returns
+    -------
+    GeoJsonFeatureCollection
+        A new ``{"type": "FeatureCollection", "features": [...]}`` mapping.
+
+    Raises
+    ------
+    TypeError
+        If a geometry row is not a Geometry or ``None``, or if properties or ids
+        are supplied when values is a Features record.
+    GeometryError
+        If properties or ids are invalid or are not aligned with geometries, or
+        coordinate epoch metadata is present without ``drop_epoch=True``.
+    InvalidGeometryError
+        If a geometry has an M ordinate or coordinates outside the WGS84
+        longitude/latitude domain. GeoJSON Feature mappings cannot represent M;
+        drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
+    CRSError
+        If a CRS-tagged geometry is not EPSG:4326 longitude/latitude.
+
+    Examples
+    --------
+    >>> import gometry as gm
+    >>> fc = gm.to_feature_collection(gm.GeometryArray([gm.Point(1, 2)]))
+    >>> fc["type"], len(fc["features"])
+    ('FeatureCollection', 1)
+    """
+
 def _is_arrow_geometry(value: object, field: object | None = None) -> bool: ...
 def from_arrow(
     data: _ArrowInput, *, crs: CrsInput | None = None, epoch: _EpochInput | None = None
@@ -22088,142 +22647,6 @@ def from_arrow(
     >>> restored = gm.from_arrow(source.to_arrow())
     >>> restored.to_wkt()
     ['POINT (1 2)']
-    """
-
-@overload
-def to_feature(
-    geom: Feature,
-    *,
-    properties: None = None,
-    id: None = None,
-    drop_epoch: bool = False,
-) -> GeoJsonFeature: ...
-@overload
-def to_feature(
-    geom: Geometry | None,
-    *,
-    properties: Mapping[str, Any] | None = None,
-    id: FeatureId = None,
-    drop_epoch: bool = False,
-) -> GeoJsonFeature:
-    """Build a GeoJSON Feature mapping from a geometry and side data.
-    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
-
-    Parameters
-    ----------
-    geom : Geometry, optional
-        Geometry to encode. ``None`` emits a null GeoJSON geometry. A geometry
-        with a CRS must use WGS84 longitude/latitude coordinates. A CRS-free
-        geometry is explicitly assumed to already use those coordinates too.
-    properties : Mapping[str, Any], optional
-        Feature properties. The mapping is copied and all keys must be strings.
-    id : str or finite number, optional
-        Feature identifier.
-    drop_epoch : bool, default False
-        GeoJSON Feature mappings cannot encode coordinate epoch metadata. If
-        ``False``, an epoch-bearing geometry raises ``GeometryError``; pass
-        ``True`` to acknowledge and explicitly lose the epoch metadata.
-
-    Returns
-    -------
-    GeoJsonFeature
-        A new ``{"type": "Feature", ...}`` mapping.
-
-    Raises
-    ------
-    TypeError
-        If ``geom`` is not a Geometry or ``None``.
-    GeometryError
-        If properties are not a string-keyed mapping, the id is invalid, or
-        coordinate epoch metadata is present without ``drop_epoch=True``.
-    InvalidGeometryError
-        If the geometry has an M ordinate or coordinates outside the WGS84
-        longitude/latitude domain. GeoJSON Feature mappings have no
-        representation for M; drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
-    CRSError
-        If a CRS-tagged geometry is not in the WGS84 lon/lat family.
-
-    Notes
-    -----
-    Coordinate epoch metadata is not representable in GeoJSON Feature mappings.
-    It is rejected unless ``drop_epoch=True``; that option explicitly
-    acknowledges and loses the epoch metadata.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> feature = gm.to_feature(gm.Point(1, 2), properties={"name": "A"})
-    >>> feature.get("properties")
-    {'name': 'A'}
-    """
-
-@overload
-def to_feature_collection(
-    values: Features,
-    *,
-    properties: None = None,
-    ids: None = None,
-    drop_epoch: bool = False,
-) -> GeoJsonFeatureCollection: ...
-@overload
-def to_feature_collection(
-    values: Geometry
-    | GeometryArray[Geometry | None]
-    | Iterable[Geometry | None]
-    | None,
-    *,
-    properties: Mapping[str, Any] | Iterable[Mapping[str, Any] | None] | None = None,
-    ids: Iterable[FeatureId] | None = None,
-    drop_epoch: bool = False,
-) -> GeoJsonFeatureCollection:
-    """Build a GeoJSON FeatureCollection from geometries and aligned side data.
-    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
-
-    Parameters
-    ----------
-    values : Features, Geometry, None, GeometryArray, or iterable of Geometry or None
-        A `Features` record reuses its aligned geometries, properties, and ids.
-        Features already owns aligned properties and ids, so properties and ids
-        must be omitted; supplying them raises ``TypeError``.
-        Otherwise, one geometry or geometry rows to encode. CRS-tagged rows must
-        use WGS84 longitude/latitude coordinates; CRS-free rows are explicitly
-        assumed to already use those coordinates.
-    properties : Mapping or iterable of Mapping or None, optional
-        One mapping broadcasts to every geometry. An iterable supplies one
-        mapping or explicit ``None`` per row. Omit for independent empty mappings.
-    ids : iterable of str, finite number, or None, optional
-        One optional feature identifier per geometry.
-    drop_epoch : bool, default False
-        GeoJSON Feature mappings cannot encode coordinate epoch metadata. If
-        ``False``, an epoch-bearing geometry raises ``GeometryError``; pass
-        ``True`` to acknowledge and explicitly lose the epoch metadata.
-
-    Returns
-    -------
-    GeoJsonFeatureCollection
-        A new ``{"type": "FeatureCollection", "features": [...]}`` mapping.
-
-    Raises
-    ------
-    TypeError
-        If a geometry row is not a Geometry or ``None``, or if properties or ids
-        are supplied when values is a Features record.
-    GeometryError
-        If properties or ids are invalid or are not aligned with geometries, or
-        coordinate epoch metadata is present without ``drop_epoch=True``.
-    InvalidGeometryError
-        If a geometry has an M ordinate or coordinates outside the WGS84
-        longitude/latitude domain. GeoJSON Feature mappings cannot represent M;
-        drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
-    CRSError
-        If a CRS-tagged geometry is not EPSG:4326 longitude/latitude.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> fc = gm.to_feature_collection(gm.GeometryArray([gm.Point(1, 2)]))
-    >>> fc["type"], len(fc["features"])
-    ('FeatureCollection', 1)
     """
 
 @overload
@@ -22420,14 +22843,14 @@ def require(
 ) -> GeometryArray[_GeometryRowT]: ...
 @overload
 def require(
-    value: Groups[GeometryArray[_GeometryRowT]],
+    value: ListArray[GeometryArray[_GeometryRowT]],
     *,
     crs: CrsInput | None = None,
     axes: CoordinateAxes | None = None,
 ) -> GeometryArray[_GeometryRowT]: ...
 @overload
 def require(
-    value: Groups[GeometryArray[_GeometryRowT] | None],
+    value: ListArray[GeometryArray[_GeometryRowT] | None],
     *,
     crs: CrsInput | None = None,
     axes: CoordinateAxes | None = None,
@@ -22460,7 +22883,7 @@ def require(
     Parameters
     ----------
     value : geometry-like or iterable of geometry-like
-        One geometry, a `GeometryArray`, a geometry-valued `Groups`, or an
+        One geometry, a `GeometryArray`, a geometry-valued `ListArray`, or an
         iterable. Foreign scalar inputs may be WKT, WKB, GeoJSON mappings/text,
         or ``__geo_interface__`` objects. Geometry-valued groups are flattened
         in group order and return a `GeometryArray`.
@@ -22503,7 +22926,7 @@ def require(
     See Also
     --------
     Geometry.validate : Structured validity report.
-    Geometry.repair : Fix the geometry.
+    Geometry.make_valid : Fix the geometry.
 
     Examples
     --------
@@ -22675,6 +23098,12 @@ def crs_catalog(
     -------
     list of CrsCatalogInfo
 
+    Raises
+    ------
+    CRSError
+        If ``name``, ``authority``, ``kind``, ``area_of_interest``, or
+        ``limit`` is invalid.
+
     Examples
     --------
     >>> import gometry as gm
@@ -22717,6 +23146,11 @@ def crs_codes(
     -------
     list of str
 
+    Raises
+    ------
+    CRSError
+        If ``authority`` or ``kind`` is invalid.
+
     Examples
     --------
     >>> import gometry as gm
@@ -22755,6 +23189,11 @@ def crs_utm_zones(
     Returns
     -------
     list of CrsCatalogInfo
+
+    Raises
+    ------
+    CRSError
+        If ``area_of_interest`` is invalid.
 
     Examples
     --------
@@ -23390,7 +23829,7 @@ def crs_transform(
     target: CrsInput,
     x: _FloatColumn1D,
     y: FloatInput,
-    z: FloatInput | None = None,
+    z: None = None,
     *,
     t: FloatInput | None = None,
     area_of_interest: CrsAreaInput | None = None,
@@ -23401,14 +23840,14 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> npt.NDArray[np.float64]: ...
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
     x: FloatInput,
     y: _FloatColumn1D,
-    z: FloatInput | None = None,
+    z: None = None,
     *,
     t: FloatInput | None = None,
     area_of_interest: CrsAreaInput | None = None,
@@ -23419,7 +23858,65 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> npt.NDArray[np.float64]: ...
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: FloatInput,
+    y: FloatInput,
+    z: None = None,
+    *,
+    t: _FloatColumn1D,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _FloatColumn1D,
+    y: FloatInput,
+    z: FloatInput,
+    *,
+    t: FloatInput | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+) -> tuple[
+    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: FloatInput,
+    y: _FloatColumn1D,
+    z: FloatInput,
+    *,
+    t: FloatInput | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+) -> tuple[
+    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+]: ...
 @overload
 def crs_transform(
     source: CrsInput,
@@ -23437,14 +23934,16 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> npt.NDArray[np.float64]: ...
+) -> tuple[
+    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
     x: FloatInput,
     y: FloatInput,
-    z: FloatInput | None = None,
+    z: FloatInput,
     *,
     t: _FloatColumn1D,
     area_of_interest: CrsAreaInput | None = None,
@@ -23455,7 +23954,9 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> npt.NDArray[np.float64]: ...
+) -> tuple[
+    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+]: ...
 @overload
 def crs_transform(
     source: CrsInput,
@@ -23473,7 +23974,12 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[float, float] | tuple[float, float, float] | npt.NDArray[np.float64]:
+) -> (
+    tuple[float, float]
+    | tuple[float, float, float]
+    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]
+    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]
+):
     """Reproject raw coordinates from one CRS to another.
 
     For geometries use ``to_crs``; this is
@@ -23516,14 +24022,12 @@ def crs_transform(
 
     Returns
     -------
-    tuple or numpy.ndarray
-        Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Lane input returns
-        a read-only ``(N, 2)``/``(N, 3)`` ``float64`` matrix (interleaved, the
-        same shape as a NumPy matrix exported from ``geometry.coords``), so
-        ``result[:, 0]`` / ``result[:, 1]``
-        read the transformed columns directly. The input epoch ``t`` is not a
-        transformed spatial ordinate and is not returned (use `apply` if you
-        need the raw columns echoed back).
+    tuple
+        Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Sequence or array
+        inputs return a tuple of read-only 1D ``float64`` ``numpy.ndarray``
+        columns ``(xs, ys)`` or ``(xs, ys, zs)``, matching ``crs_apply``. The
+        input epoch ``t`` is not a transformed spatial ordinate and is not
+        returned (use ``crs_apply`` if you need the raw columns echoed back).
 
     Raises
     ------
@@ -23539,6 +24043,7 @@ def crs_transform(
     See Also
     --------
     Geometry.to_crs : Reproject a geometry.
+    crs_apply : Apply an explicit PROJ operation or pipeline.
 
     Examples
     --------
@@ -23584,7 +24089,28 @@ def crs_transform_bounds(
 def crs_transform_bounds(
     source: CrsInput,
     target: CrsInput,
-    bounds: npt.NDArray[np.floating[Any]],
+    bounds: np.ndarray[
+        tuple[int, int],
+        np.dtype[np.floating[Any] | np.signedinteger[Any] | np.unsignedinteger[Any]],
+    ],
+    *,
+    densify: int = 21,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+) -> npt.NDArray[np.float64]: ...
+@overload
+def crs_transform_bounds(
+    source: CrsInput,
+    target: CrsInput,
+    bounds: npt.NDArray[
+        np.floating[Any] | np.signedinteger[Any] | np.unsignedinteger[Any]
+    ],
     *,
     densify: int = 21,
     area_of_interest: CrsAreaInput | None = None,
@@ -23724,7 +24250,7 @@ def geohash_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> Groups[CellArray[GeohashCell]]: ...
+) -> ListArray[CellArray[GeohashCell]]: ...
 @overload
 def geohash_cover(
     geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
@@ -23732,7 +24258,7 @@ def geohash_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> Groups[CellArray[GeohashCell] | None]: ...
+) -> ListArray[CellArray[GeohashCell] | None]: ...
 @overload
 def geohash_cover(
     geom: Geometry,
@@ -23743,7 +24269,7 @@ def geohash_cover(
 ) -> CellArray[GeohashCell]:
     """Cover a geometry with geohash cells at a fixed precision.
 
-    The result is a ``CellArray`` for scalar input or ``Groups[CellArray]`` for
+    The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
     array input, with geohash cells selected by ``cell_rule``.
     Keep the source geometry separately and use the free ``gm.*`` predicates
     for exact geometry questions.
@@ -23773,7 +24299,7 @@ def geohash_cover(
 
     Returns
     -------
-    CellArray or Groups[CellArray]
+    CellArray or ListArray[CellArray]
         A scalar returns a ``CellArray``; an array returns one ``CellArray``
         group per input geometry.
 
@@ -23887,108 +24413,6 @@ def geohash_bounding_cell(
     'u33'
     """
 
-def geohash_union(
-    left: _GeohashSetInput,
-    right: _GeohashSetInput,
-) -> CellArray[GeohashCell]:
-    """Hierarchy-aware union of two geohash cell sets.
-
-    Returns the normalized cell union in the grid's public identity
-    order: contained cells are absorbed by their ancestors and complete
-    sibling groups are merged into parents.
-
-
-    Parameters
-    ----------
-    left, right : GeohashCell, str, or iterable of those with missing values skipped
-        A single cell identity or a collection on either side (any
-        accepted mix of cell objects and identity values for this grid).
-
-    Returns
-    -------
-    CellArray of GeohashCell
-
-    Raises
-    ------
-    ParseError
-        If a cell or token is not a valid geohash cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cells = [cell for cell in gm.geohash_cover(p, precision=6) if cell is not None]
-    >>> len(gm.geohash_union(cells, cells))
-    1
-    """
-
-def geohash_intersection(
-    left: _GeohashSetInput,
-    right: _GeohashSetInput,
-) -> CellArray[GeohashCell]:
-    """Hierarchy-aware intersection of two geohash cell sets.
-
-    A cell survives where the two sets overlap; ancestor/descendant overlap
-    keeps the finer cell.
-
-
-    Parameters
-    ----------
-    left, right : GeohashCell, str, or iterable of those with missing values skipped
-        The two cell sets (any mix of cell objects or tokens).
-
-    Returns
-    -------
-    CellArray of GeohashCell
-
-    Raises
-    ------
-    ParseError
-        If a cell or token is not a valid geohash cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cells = [cell for cell in gm.geohash_cover(p, precision=6) if cell is not None]
-    >>> len(gm.geohash_intersection(cells, cells))
-    1
-    """
-
-def geohash_difference(
-    left: _GeohashSetInput,
-    right: _GeohashSetInput,
-) -> CellArray[GeohashCell]:
-    """Hierarchy-aware difference of two geohash cell sets.
-
-    Cells of ``left`` partially covered by ``right`` split into children
-    until the remainder is exact; the result is normalized in the grid's
-    public identity order.
-
-
-    Parameters
-    ----------
-    left, right : GeohashCell, str, or iterable of those with missing values skipped
-        The two cell sets (any mix of cell objects or tokens).
-
-    Returns
-    -------
-    CellArray of GeohashCell
-
-    Raises
-    ------
-    ParseError
-        If a cell or token is not a valid geohash cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cells = [cell for cell in gm.geohash_cover(p, precision=6) if cell is not None]
-    >>> len(gm.geohash_difference(cells, []))
-    1
-    """
-
 @overload
 def tile_cover(
     geom: GeometryArray[Geometry] | Iterable[Geometry],
@@ -23996,7 +24420,7 @@ def tile_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> Groups[CellArray[Tile]]: ...
+) -> ListArray[CellArray[Tile]]: ...
 @overload
 def tile_cover(
     geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
@@ -24004,7 +24428,7 @@ def tile_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> Groups[CellArray[Tile] | None]: ...
+) -> ListArray[CellArray[Tile] | None]: ...
 @overload
 def tile_cover(
     geom: Geometry,
@@ -24015,7 +24439,7 @@ def tile_cover(
 ) -> CellArray[Tile]:
     """Cover a geometry with Web Mercator tiles at a fixed zoom.
 
-    The result is a ``CellArray`` for scalar input or ``Groups[CellArray]`` for
+    The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
     array input, with tiles selected by ``cell_rule``. Keep the source geometry
     separately and use the free ``gm.*`` predicates for exact geometry
     questions.
@@ -24048,7 +24472,7 @@ def tile_cover(
 
     Returns
     -------
-    CellArray or Groups[CellArray]
+    CellArray or ListArray[CellArray]
         A scalar returns a ``CellArray``; an array returns one ``CellArray``
         group per input geometry.
 
@@ -24168,108 +24592,6 @@ def tile_bounding_cell(
     >>> tile = gm.tile_bounding_cell(berlin)
     >>> (tile.zoom, tile.x, tile.y)
     (5, 17, 10)
-    """
-
-def tile_union(
-    left: _TileSetInput,
-    right: _TileSetInput,
-) -> CellArray[Tile]:
-    """Hierarchy-aware union of two tile cell sets.
-
-    Returns the normalized cell union in the grid's public identity
-    order: contained cells are absorbed by their ancestors and complete
-    sibling groups are merged into parents.
-
-
-    Parameters
-    ----------
-    left, right : Tile, int, str, or iterable of those with missing values skipped
-        A single cell identity or a collection on either side (any
-        accepted mix of cell objects and identity values for this grid).
-
-    Returns
-    -------
-    CellArray of Tile
-
-    Raises
-    ------
-    ParseError
-        If an id or token is not a valid tile cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cells = [cell for cell in gm.tile_cover(p, zoom=10) if cell is not None]
-    >>> len(gm.tile_union(cells, cells))
-    1
-    """
-
-def tile_intersection(
-    left: _TileSetInput,
-    right: _TileSetInput,
-) -> CellArray[Tile]:
-    """Hierarchy-aware intersection of two tile cell sets.
-
-    A cell survives where the two sets overlap; ancestor/descendant overlap
-    keeps the finer cell.
-
-
-    Parameters
-    ----------
-    left, right : Tile, int, str, or iterable of those with missing values skipped
-        The two cell sets (any mix of cell objects, ids, or tokens).
-
-    Returns
-    -------
-    CellArray of Tile
-
-    Raises
-    ------
-    ParseError
-        If an id or token is not a valid tile cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cells = [cell for cell in gm.tile_cover(p, zoom=10) if cell is not None]
-    >>> len(gm.tile_intersection(cells, cells))
-    1
-    """
-
-def tile_difference(
-    left: _TileSetInput,
-    right: _TileSetInput,
-) -> CellArray[Tile]:
-    """Hierarchy-aware difference of two tile cell sets.
-
-    Cells of ``left`` partially covered by ``right`` split into children
-    until the remainder is exact; the result is normalized in the grid's
-    public identity order.
-
-
-    Parameters
-    ----------
-    left, right : Tile, int, str, or iterable of those with missing values skipped
-        The two cell sets (any mix of cell objects, ids, or tokens).
-
-    Returns
-    -------
-    CellArray of Tile
-
-    Raises
-    ------
-    ParseError
-        If an id or token is not a valid tile cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cells = [cell for cell in gm.tile_cover(p, zoom=10) if cell is not None]
-    >>> len(gm.tile_difference(cells, []))
-    1
     """
 
 @overload
@@ -24712,7 +25034,7 @@ def h3_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> Groups[CellArray[H3Cell]]: ...
+) -> ListArray[CellArray[H3Cell]]: ...
 @overload
 def h3_cover(
     geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
@@ -24720,7 +25042,7 @@ def h3_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> Groups[CellArray[H3Cell] | None]: ...
+) -> ListArray[CellArray[H3Cell] | None]: ...
 @overload
 def h3_cover(
     geom: Geometry,
@@ -24762,7 +25084,7 @@ def h3_cover(
 
     Returns
     -------
-    CellArray or Groups of CellArray
+    CellArray or ListArray of CellArray
         A scalar returns its coverage; an array returns one cell group per row.
 
     Raises
@@ -24884,126 +25206,6 @@ def h3_bounding_cell(
     2
     """
 
-def h3_union(
-    left: _H3SetInput,
-    right: _H3SetInput,
-) -> CellArray[H3Cell]:
-    """Hierarchy-aware union of two H3 cell sets.
-
-    Returns the normalized cell union in the grid's public identity
-    order: contained cells are absorbed by their ancestors and complete
-    sibling groups are merged into parents.
-    This is cell-ID algebra (the ``compact`` contract): an H3 child's *geometry* does not nest exactly inside its parent, but its id does.
-
-    Parameters
-    ----------
-    left, right : H3Cell, int, str, or iterable of those with missing values skipped
-        A single cell identity or a collection on either side (any
-        accepted mix of cell objects and identity values for this grid).
-
-    Returns
-    -------
-    CellArray of H3Cell
-
-    Raises
-    ------
-    ParseError
-        If an id or token is not a valid H3 cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cover = gm.h3_cover(p, resolution=7)
-    >>> cell = cover[0]
-    >>> assert cell is not None
-    >>> neighbors = cell.neighbors
-    >>> nbr = neighbors[0]
-    >>> assert nbr is not None
-    >>> cells = [item for item in cover if item is not None]
-    >>> len(gm.h3_union(cells, [item for item in neighbors if item is not None][:1]))
-    2
-    """
-
-def h3_intersection(
-    left: _H3SetInput,
-    right: _H3SetInput,
-) -> CellArray[H3Cell]:
-    """Hierarchy-aware intersection of two H3 cell sets.
-
-    A cell survives where the two sets overlap; ancestor/descendant overlap
-    keeps the finer cell.
-    This is cell-ID algebra (the ``compact`` contract): an H3 child's *geometry* does not nest exactly inside its parent, but its id does.
-
-    Parameters
-    ----------
-    left, right : H3Cell, int, str, or iterable of those with missing values skipped
-        The two cell sets (any mix of cell objects, ids, or tokens).
-
-    Returns
-    -------
-    CellArray of H3Cell
-
-    Raises
-    ------
-    ParseError
-        If an id or token is not a valid H3 cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cover = gm.h3_cover(p, resolution=7)
-    >>> cell = cover[0]
-    >>> assert cell is not None
-    >>> neighbors = cell.neighbors
-    >>> nbr = neighbors[0]
-    >>> assert nbr is not None
-    >>> cells = [item for item in cover if item is not None]
-    >>> len(gm.h3_intersection(cells + [nbr], [item for item in neighbors if item is not None][:1]))
-    1
-    """
-
-def h3_difference(
-    left: _H3SetInput,
-    right: _H3SetInput,
-) -> CellArray[H3Cell]:
-    """Hierarchy-aware difference of two H3 cell sets.
-
-    Cells of ``left`` partially covered by ``right`` split into children
-    until the remainder is exact; the result is normalized in the grid's
-    public identity order.
-    This is cell-ID algebra (the ``compact`` contract): an H3 child's *geometry* does not nest exactly inside its parent, but its id does.
-
-    Parameters
-    ----------
-    left, right : H3Cell, int, str, or iterable of those with missing values skipped
-        The two cell sets (any mix of cell objects, ids, or tokens).
-
-    Returns
-    -------
-    CellArray of H3Cell
-
-    Raises
-    ------
-    ParseError
-        If an id or token is not a valid H3 cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cover = gm.h3_cover(p, resolution=7)
-    >>> cell = cover[0]
-    >>> assert cell is not None
-    >>> neighbors = cell.neighbors
-    >>> nbr = neighbors[0]
-    >>> assert nbr is not None
-    >>> cells = [item for item in cover if item is not None]
-    >>> len(gm.h3_difference(cells + [nbr], [item for item in neighbors if item is not None][:1]))
-    1
-    """
-
 def h3_pentagons(resolution: int) -> CellArray[H3Cell]:
     """All pentagon cells at an H3 resolution (twelve per resolution).
 
@@ -25053,7 +25255,7 @@ def s2_cover(
     level_mod: Literal[1, 2, 3] = 1,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> Groups[CellArray[S2Cell]]: ...
+) -> ListArray[CellArray[S2Cell]]: ...
 @overload
 def s2_cover(
     geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
@@ -25065,7 +25267,7 @@ def s2_cover(
     level_mod: Literal[1, 2, 3] = 1,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> Groups[CellArray[S2Cell] | None]: ...
+) -> ListArray[CellArray[S2Cell] | None]: ...
 @overload
 def s2_cover(
     geom: Geometry,
@@ -25128,7 +25330,7 @@ def s2_cover(
 
     Returns
     -------
-    CellArray or Groups of CellArray
+    CellArray or ListArray of CellArray
         A scalar returns its coverage; an array returns one cell group per row.
 
     Raises
@@ -25252,106 +25454,4 @@ def s2_bounding_cell(
     >>> berlin = gm.box(13.3, 52.4, 13.5, 52.6, crs=4326)
     >>> gm.s2_bounding_cell(berlin).level
     8
-    """
-
-def s2_union(
-    left: _S2SetInput,
-    right: _S2SetInput,
-) -> CellArray[S2Cell]:
-    """Hierarchy-aware union of two S2 cell sets.
-
-    Returns the normalized cell union in the grid's public identity
-    order: contained cells are absorbed by their ancestors and complete
-    sibling groups are merged into parents.
-
-
-    Parameters
-    ----------
-    left, right : S2Cell, int, str, or iterable of those with missing values skipped
-        A single cell identity or a collection on either side (any
-        accepted mix of cell objects and identity values for this grid).
-
-    Returns
-    -------
-    CellArray of S2Cell
-
-    Raises
-    ------
-    ParseError
-        If an id or token is not a valid S2 cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cells = [cell for cell in gm.s2_cover(p, level=12) if cell is not None]
-    >>> len(gm.s2_union(cells, cells))
-    1
-    """
-
-def s2_intersection(
-    left: _S2SetInput,
-    right: _S2SetInput,
-) -> CellArray[S2Cell]:
-    """Hierarchy-aware intersection of two S2 cell sets.
-
-    A cell survives where the two sets overlap; ancestor/descendant overlap
-    keeps the finer cell.
-
-
-    Parameters
-    ----------
-    left, right : S2Cell, int, str, or iterable of those with missing values skipped
-        The two cell sets (any mix of cell objects, ids, or tokens).
-
-    Returns
-    -------
-    CellArray of S2Cell
-
-    Raises
-    ------
-    ParseError
-        If an id or token is not a valid S2 cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cells = [cell for cell in gm.s2_cover(p, level=12) if cell is not None]
-    >>> len(gm.s2_intersection(cells, cells))
-    1
-    """
-
-def s2_difference(
-    left: _S2SetInput,
-    right: _S2SetInput,
-) -> CellArray[S2Cell]:
-    """Hierarchy-aware difference of two S2 cell sets.
-
-    Cells of ``left`` partially covered by ``right`` split into children
-    until the remainder is exact; the result is normalized in the grid's
-    public identity order.
-
-
-    Parameters
-    ----------
-    left, right : S2Cell, int, str, or iterable of those with missing values skipped
-        The two cell sets (any mix of cell objects, ids, or tokens).
-
-    Returns
-    -------
-    CellArray of S2Cell
-
-    Raises
-    ------
-    ParseError
-        If an id or token is not a valid S2 cell.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    >>> cells = [cell for cell in gm.s2_cover(p, level=12) if cell is not None]
-    >>> len(gm.s2_difference(cells, []))
-    1
     """

@@ -1,3 +1,4 @@
+use numpy::PyArrayDescrMethods as _;
 use pyo3::IntoPyObjectExt as _;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 use pyo3::types::PyInt;
@@ -68,6 +69,13 @@ impl PyCoordinates {
     /// Returns
     /// -------
     /// tuple or list of tuple
+    ///
+    /// Raises
+    /// ------
+    /// IndexError
+    ///     If an integer index is out of range.
+    /// TypeError
+    ///     If ``index`` is neither an integer nor a slice.
     pub fn __getitem__(&self, py: Python<'_>, index: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if index.cast::<pyo3::types::PySlice>().is_ok() {
             let len = self.view.len_for_python(py)?;
@@ -212,6 +220,11 @@ impl PyCoordinates {
     /// -------
     /// Coordinates
     ///     The same coordinates with the selected view layout.
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``axes`` is not one of ``'XY'``, ``'XYZ'``, ``'XYM'``, or ``'XYZM'``.
     ///
     /// Examples
     /// --------
@@ -387,14 +400,39 @@ impl PyCoordinates {
         if dtype.is_none() {
             return Ok(array);
         }
+        // Fast path: exact `np.float64` / `float` / native `np.dtype('float64')`
+        // avoids calling `numpy.dtype(dtype)` and three attribute lookups.
+        {
+            use numpy::{Element as _, PyArrayDescr, PyArrayDescrMethods as _};
+            static NP_FLOAT64: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+            let np_float64 = NP_FLOAT64.get_or_try_init(py, || {
+                numpy_module(py)?
+                    .getattr(pyo3::intern!(py, "float64"))
+                    .map(Bound::unbind)
+            })?;
+            if dtype.is(np_float64.bind(py)) || dtype.is(py.get_type::<pyo3::types::PyFloat>()) {
+                return Ok(array);
+            }
+            if let Ok(descr) = dtype.cast::<PyArrayDescr>()
+                && descr.is_equiv_to(&f64::get_dtype(py))
+                && descr
+                    .getattr(pyo3::intern!(py, "isnative"))?
+                    .extract::<bool>()?
+            {
+                return Ok(array);
+            }
+        }
         let numpy = numpy_module(py)?;
-        let dtype = numpy.getattr("dtype")?.call1((dtype,))?;
-        let kind = dtype.getattr("kind")?.extract::<String>()?;
-        let native = dtype.getattr("isnative")?.extract::<bool>()?;
-        if kind == "f" && dtype.getattr("itemsize")?.extract::<usize>()? == 8 && native {
+        let dtype = numpy.getattr(pyo3::intern!(py, "dtype"))?.call1((dtype,))?;
+        let descr = dtype.cast::<numpy::PyArrayDescr>()?;
+        let kind = descr.kind();
+        let native = descr
+            .getattr(pyo3::intern!(py, "isnative"))?
+            .extract::<bool>()?;
+        if kind == b'f' && descr.itemsize() == 8 && native {
             return Ok(array);
         }
-        if kind != "f" {
+        if kind != b'f' {
             return Err(GeometryError::new_err(
                 "dtype must be a floating dtype or None",
             ));

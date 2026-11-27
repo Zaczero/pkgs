@@ -618,7 +618,7 @@ def test_ordinary_geographic_repair_uses_source_arclength_at_a_self_crossing() -
         crs=crs,
     )
 
-    repaired = crossing.repair()
+    repaired = crossing.make_valid()
 
     assert repaired.is_valid
     assert repaired.coordinate_axes == 'XYZM'
@@ -643,7 +643,7 @@ def test_ordinary_geographic_nullable_repair_array_uses_source_arclength() -> No
         crs=crs,
     )
 
-    repaired = gm.GeometryArray([crossing, None, crossing]).repair()
+    repaired = gm.GeometryArray([crossing, None, crossing]).make_valid()
 
     assert repaired[1] is None
     for index in (0, 2):

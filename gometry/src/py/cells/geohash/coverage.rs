@@ -3,18 +3,15 @@
 use crate::grid::geohash::{self as kernel, Geohash};
 use crate::py::cells::coverage_ops::{
     RectCoverSpec, build_rect_coverage_ids, coverage_factory_shapes, parse_max_cells,
-    rect_cell_array_for,
 };
 use crate::py::cells::geohash::cell::parse_geohash_precision;
 use crate::py::cells::{
-    Bound, CellRule, GridKind, Py, PyAny, PyCellArray, PyResult, Python, grid_cover_dispatch,
-    pyfunction,
+    Bound, CellRule, GridKind, Py, PyAny, PyResult, Python, grid_cover_dispatch, pyfunction,
 };
 
 struct GeohashCoverSpec;
 impl RectCoverSpec for GeohashCoverSpec {
     type Cell = Geohash;
-    const KIND: GridKind = GridKind::GeohashCell;
     fn roots() -> Vec<Geohash> {
         kernel::roots()
     }
@@ -22,13 +19,10 @@ impl RectCoverSpec for GeohashCoverSpec {
         cell.identity_key()
     }
 }
-pub(super) fn geohash_cell_array(cells: impl IntoIterator<Item = Geohash>) -> PyCellArray {
-    rect_cell_array_for::<GeohashCoverSpec>(cells)
-}
 
 /// Cover a geometry with geohash cells at a fixed precision.
 ///
-/// The result is a ``CellArray`` for scalar input or ``Groups[CellArray]`` for
+/// The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
 /// array input, with geohash cells selected by ``cell_rule``.
 /// Keep the source geometry separately and use the free ``gm.*`` predicates
 /// for exact geometry questions.
@@ -58,7 +52,7 @@ pub(super) fn geohash_cell_array(cells: impl IntoIterator<Item = Geohash>) -> Py
 ///
 /// Returns
 /// -------
-/// CellArray or Groups[CellArray]
+/// CellArray or ListArray[CellArray]
 ///     A scalar returns a ``CellArray``; an array returns one ``CellArray``
 ///     group per input geometry.
 ///

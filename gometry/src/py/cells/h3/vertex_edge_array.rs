@@ -380,6 +380,11 @@ macro_rules! h3_index_array_common {
             /// Returns
             /// -------
             /// int
+            ///
+            /// Raises
+            /// ------
+            /// ValueError
+            ///     If ``value`` is not found in ``[start, stop)``.
             #[getter]
             fn nbytes(&self) -> usize {
                 // ID and gather vector allocations bound the logical length.
@@ -391,6 +396,11 @@ macro_rules! h3_index_array_common {
             /// Returns
             /// -------
             /// int
+            ///
+            /// Raises
+            /// ------
+            /// ValueError
+            ///     If ``value`` is not found in ``[start, stop)``.
             fn __len__(&self) -> usize {
                 self.len()
             }
@@ -497,6 +507,11 @@ macro_rules! h3_index_array_common {
             /// Returns
             /// -------
             /// int
+            ///
+            /// Raises
+            /// ------
+            /// ValueError
+            ///     If ``value`` is not found in ``[start, stop)``.
             #[pyo3(signature = (value, start = 0, stop = None), text_signature = "($self, value, start=0, stop=None)")]
             fn index(
                 &self,
@@ -548,6 +563,11 @@ macro_rules! h3_index_array_common {
             /// Returns
             /// -------
             /// int
+            ///
+            /// Raises
+            /// ------
+            /// ValueError
+            ///     If ``value`` is not found in ``[start, stop)``.
             fn count(&self, value: &Bound<'_, PyAny>) -> PyResult<usize> {
                 let Some(needle) = membership_id(value, $parse)?.map(u64::from) else {
                     return Ok(0);

@@ -533,6 +533,9 @@ pub(crate) struct PySpatialIndex {
     // compares coordinates directly, so mixed frames would silently mis-match).
     // `None` until the first geometry is indexed.
     metadata: Option<Frame>,
+    /// Cached topology domain derived from `metadata` (`Cartesian` when unset).
+    /// Avoids recomputing CRS domain classification on every query.
+    cached_domain: TopologyDomain,
     // Count of live CRS84 points outside the raw point-metric domain. Shape
     // metrics normalize periodic longitude aliases at their chart boundary.
     non_prunable_live: usize,
@@ -548,6 +551,7 @@ impl Clone for PySpatialIndex {
             overflow: self.overflow.clone(),
             mutation_gen: self.mutation_gen,
             metadata: self.metadata.clone(),
+            cached_domain: self.cached_domain,
             non_prunable_live: self.non_prunable_live,
         }
     }
@@ -832,6 +836,23 @@ impl<'a> IndexRowOperation<'a> {
         if !self.rows.live_handles.contains(handle) {
             return Err(Self::missing_handle(handle));
         }
+        self.resolve_admitted(handle)
+    }
+
+    /// Resolve a handle that the caller has already verified is live (for
+    /// example, emitted by `append_live` or iterated from `live_handles`).
+    pub(crate) fn resolve_live<'operation>(
+        &'operation mut self,
+        handle: usize,
+    ) -> crate::error::Result<ResolvedIndexRow<'operation, 'a>> {
+        debug_assert!(self.rows.live_handles.contains(handle));
+        self.resolve_admitted(handle)
+    }
+
+    fn resolve_admitted<'operation>(
+        &'operation mut self,
+        handle: usize,
+    ) -> crate::error::Result<ResolvedIndexRow<'operation, 'a>> {
         #[cfg(test)]
         INDEX_ROW_RESOLUTIONS.with(|count| count.set(count.get().saturating_add(1)));
         let packed_len = self.rows.packed_len();
@@ -1041,6 +1062,44 @@ pub(crate) fn geodesic_domain_invalid(shape: &Shape, domain: TopologyDomain) -> 
         Shape::Point(point)
             if !((-180.0..=180.0).contains(&point.x) && (-90.0..=90.0).contains(&point.y))
     )
+}
+
+pub(crate) fn sort_unique_row_ids_with_scratch(
+    ids: &mut Vec<usize>,
+    start: usize,
+    universe: usize,
+    scratch: &mut Vec<u64>,
+) {
+    let tail = ids
+        .get_mut(start..)
+        .expect("row-id tail starts within output");
+    if tail.len() < 2 {
+        return;
+    }
+    let unique = if tail.len().saturating_mul(256) < universe {
+        tail.sort_unstable();
+        tail.partition_dedup().0.len()
+    } else {
+        let words = universe.div_ceil(64);
+        scratch.clear();
+        scratch.resize(words, 0);
+        for &id in tail.iter() {
+            *scratch.get_mut(id / 64).expect("row id is within universe") |= 1 << (id % 64);
+        }
+        let mut output = tail.iter_mut();
+        for (word_index, word) in scratch.iter_mut().enumerate() {
+            let mut bits = std::mem::replace(word, 0);
+            while bits != 0 {
+                *output.next().expect("unique rows fit in the input tail") = word_index
+                    .wrapping_mul(64)
+                    .wrapping_add(bits.trailing_zeros() as usize);
+                bits &= bits.wrapping_sub(1);
+            }
+        }
+        let remaining = output.len();
+        tail.len().wrapping_sub(remaining)
+    };
+    ids.truncate(start.wrapping_add(unique));
 }
 
 pub(crate) const fn shape_pruner_point(shape: &Shape) -> Option<Point> {

@@ -20,7 +20,7 @@ impl PySpatialIndex {
             IndexPredicate::Dwithin => None,
         };
         let plan = PreparedIndexQuery::for_index(self, Some(predicate), distance, unit)?;
-        let domain = self.domain()?;
+        let domain = self.domain();
         let resolved = if let PreparedIndexQuery::Dwithin { resolved, .. } = &plan {
             Some(resolved)
         } else {
@@ -28,11 +28,12 @@ impl PySpatialIndex {
         };
         let radius = distance.map_or(0.0, DwithinDistance::get);
         let mut candidates = Vec::new();
+        let mut bitmap_scratch = Vec::new();
         let mut products = self.rows.operation();
         for i in self.rows.live_handles.iter() {
             // Symmetric relation: keep only j > i *before* the exact refine,
             // so each unordered pair is refined exactly once.
-            let mut source = products.resolve(i)?;
+            let mut source = products.resolve_live(i)?;
             let row = source.row();
             let prepared = plan.row(self, row, crate::array::BoundsSeed::Unset, None)?;
             let (predicate, distance, metric) = plan.candidate_parts();
@@ -40,16 +41,17 @@ impl PySpatialIndex {
             if let Some(spec) = spec {
                 if let Some(bounds) = prepared.bounds {
                     row.try_with_shape(|shape| {
-                        self.collect_cover_candidates(
+                        self.collect_cover_candidates_with_scratch(
                             shape,
                             bounds,
                             candidate_policy(&spec),
                             &mut candidates,
+                            &mut bitmap_scratch,
                         )
                     })?;
                 }
             } else {
-                self.candidate_ids_core(
+                self.candidate_ids_core_append_with_scratch(
                     prepared.bounds,
                     prepared.pruner_point,
                     prepared.box_pruner,
@@ -57,6 +59,7 @@ impl PySpatialIndex {
                     distance,
                     metric,
                     &mut candidates,
+                    &mut bitmap_scratch,
                 );
             }
             candidates.retain(|&j| j > i);
@@ -81,7 +84,7 @@ impl PySpatialIndex {
                     (None, Some(resolved)) => match resolved {
                         crs::ResolvedMetric::Planar { to_metre } => {
                             retain_row(&mut candidates, 0, |idx| {
-                                let mut source = products.resolve(idx)?;
+                                let mut source = products.resolve_live(idx)?;
                                 let data = source.prepared()?;
                                 pair_dwithin_planar(to_metre.get(), &data, &query, radius)
                                     .map_err(Into::into)
@@ -92,7 +95,7 @@ impl PySpatialIndex {
                                 .as_deref()
                                 .expect("geographic query cache was prepared");
                             retain_row(&mut candidates, 0, |idx| {
-                                let mut source = products.resolve(idx)?;
+                                let mut source = products.resolve_live(idx)?;
                                 let data = source.prepared()?;
                                 let candidate_cache = source.frame_cache();
                                 pair_dwithin_geodesic(
@@ -131,8 +134,9 @@ impl PySpatialIndex {
         predicate: Predicate,
         query_domain: QueryDomain,
     ) -> BatchResult<RowMatches> {
-        let domain = self.domain()?;
+        let domain = self.domain();
         let mut builder = CsrBuilder::<usize>::with_capacity(0, points.len());
+        let mut bitmap_scratch = Vec::new();
         let mut queries = Vec::with_capacity(points.len());
         let mut query_rows = array.row_operation();
         for (row, point) in points.iter().enumerate() {
@@ -148,7 +152,11 @@ impl PySpatialIndex {
                 Some(row),
             )?;
             let row_start = builder.len();
-            self.collect_point_candidates(point, builder.values_mut())?;
+            self.collect_point_candidates_with_scratch(
+                point,
+                builder.values_mut(),
+                &mut bitmap_scratch,
+            )?;
             let end = builder.len();
             builder.push_end(end)?;
             let query = (end > row_start).then(|| {
@@ -191,7 +199,7 @@ impl PySpatialIndex {
                 unreachable!("chunk_by yields nonempty candidate groups");
             };
             let idx = *idx;
-            let mut source = index_products.resolve(idx)?;
+            let mut source = index_products.resolve_live(idx)?;
             let data = source.prepared()?;
             let candidate_cache =
                 matches!(domain, TopologyDomain::Geographic(_)).then(|| source.frame_cache());

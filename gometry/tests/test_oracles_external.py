@@ -240,24 +240,26 @@ def test_raw_crs_transform_matches_pyproj_for_3d_coordinates() -> None:
         expected[1][0],
         expected[2][0],
     ))
-    # Lane input returns an interleaved (N, 3) float64 matrix.
+    # Lane input returns a tuple of 1D float64 arrays (xs, ys, zs).
     actual = gm.crs_transform(4979, 4978, xs, ys, zs)
-    assert actual.shape == (len(xs), 3)
-    assert actual[:, 0] == pytest.approx(expected[0])
-    assert actual[:, 1] == pytest.approx(expected[1])
-    assert actual[:, 2] == pytest.approx(expected[2])
+    assert len(actual) == 3
+    assert actual[0].shape == actual[1].shape == actual[2].shape == (len(xs),)
+    assert actual[0] == pytest.approx(expected[0])
+    assert actual[1] == pytest.approx(expected[1])
+    assert actual[2] == pytest.approx(expected[2])
     # `t` steers the transform but is not echoed: scalar stays a 3-tuple,
     assert gm.crs_transform(4979, 4978, xs[0], ys[0], zs[0], t=ts[0]) == pytest.approx((
         expected_4d[0][0],
         expected_4d[1][0],
         expected_4d[2][0],
     ))
-    # and lane input stays an (N, 3) matrix (no time column).
+    # and lane input stays a 3-tuple of 1D arrays (no time column).
     actual_t = gm.crs_transform(4979, 4978, xs, ys, zs, t=ts)
-    assert actual_t.shape == (len(xs), 3)
-    assert actual_t[:, 0] == pytest.approx(expected_4d[0])
-    assert actual_t[:, 1] == pytest.approx(expected_4d[1])
-    assert actual_t[:, 2] == pytest.approx(expected_4d[2])
+    assert len(actual_t) == 3
+    assert actual_t[0].shape == actual_t[1].shape == actual_t[2].shape == (len(xs),)
+    assert actual_t[0] == pytest.approx(expected_4d[0])
+    assert actual_t[1] == pytest.approx(expected_4d[1])
+    assert actual_t[2] == pytest.approx(expected_4d[2])
 
 
 def test_geometry_to_crs_transforms_xyz_with_proj_oracle() -> None:
@@ -386,7 +388,7 @@ def test_geodesic_point_navigation_matches_pyproj_ellipsoid_oracle() -> None:
         ellipsoid = gm.CRS(crs).info['ellipsoid']
         assert ellipsoid is not None
         geod = pyproj.Geod(
-            a=ellipsoid['semi_major_metre'], rf=ellipsoid['inverse_flattening']
+            a=ellipsoid['semi_major_meter'], rf=ellipsoid['inverse_flattening']
         )
         start = gm.Point(-73.0, 41.0, crs=crs)
         end = gm.Point(-74.0, 42.0, crs=crs)
@@ -437,9 +439,9 @@ def test_crs_chart_geometry_measurements_match_ellipsoid_oracles() -> None:
     ellipsoid = gm.CRS(4267).info['ellipsoid']
     assert ellipsoid is not None
     geod = pyproj.Geod(
-        a=ellipsoid['semi_major_metre'], rf=ellipsoid['inverse_flattening']
+        a=ellipsoid['semi_major_meter'], rf=ellipsoid['inverse_flattening']
     )
-    semi_major = float(ellipsoid['semi_major_metre'])
+    semi_major = float(ellipsoid['semi_major_meter'])
     flattening = 1.0 / float(ellipsoid['inverse_flattening'])
     expected_area = chart_zone_area(
         -73.0, -72.0, 41.0, 42.0, semi_major=semi_major, flattening=flattening

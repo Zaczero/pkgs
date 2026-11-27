@@ -370,7 +370,7 @@ def test_web_mercator_accepts_packed_latitudes_above_square_tile_edge(
 ) -> None:
     longitudes = np.array([0.0, 10.0, -10.0])
     latitudes = np.array([86.0, 89.99, -89.99])
-    actual = gm.crs_transform(
+    actual_x, actual_y = gm.crs_transform(
         WGS84,
         WEB_MERCATOR,
         longitudes,
@@ -381,11 +381,9 @@ def test_web_mercator_accepts_packed_latitudes_above_square_tile_edge(
         WEB_MERCATOR_RADIUS * math.asinh(math.tan(math.radians(lat)))
         for lat in latitudes
     ])
-    assert actual.shape == (3, 2)
-    assert actual[:, 0] == pytest.approx(
-        longitudes * WEB_MERCATOR_RADIUS * math.pi / 180.0
-    )
-    assert actual[:, 1] == pytest.approx(expected_y, abs=ABS_TOL_M)
+    assert actual_x.shape == actual_y.shape == (3,)
+    assert actual_x == pytest.approx(longitudes * WEB_MERCATOR_RADIUS * math.pi / 180.0)
+    assert actual_y == pytest.approx(expected_y, abs=ABS_TOL_M)
 
 
 @pytest.mark.parametrize('authority', [None, 'EPSG'], ids=['default', 'authority'])
@@ -519,12 +517,12 @@ def test_z_preserved_raw_transform_coordinates() -> None:
     ys = np.array([0.0, 10.0])
     zs = np.array([5.0, 6.0])
     ts = np.array([7.0, 8.0])
-    # Lane input returns an interleaved (N, 3) matrix; the input epoch `t`
+    # Lane input returns a tuple of 1D arrays (xs, ys, zs); the input epoch `t`
     # steers the transform but is not a returned ordinate.
-    out = gm.crs_transform(WGS84, WEB_MERCATOR, xs, ys, z=zs, t=ts)
-    assert out.shape == (2, 3)
-    assert out[:, 2] == pytest.approx(zs)  # Z passes through a 2D projection
-    assert out[0, 0] == pytest.approx(0.0, abs=ABS_TOL_M)
+    out_x, out_y, out_z = gm.crs_transform(WGS84, WEB_MERCATOR, xs, ys, z=zs, t=ts)
+    assert out_x.shape == out_y.shape == out_z.shape == (2,)
+    assert out_z == pytest.approx(zs)  # Z passes through a 2D projection
+    assert out_x[0] == pytest.approx(0.0, abs=ABS_TOL_M)
 
 
 @pytest.mark.parametrize('bad_value', [math.nan, math.inf, -math.inf])

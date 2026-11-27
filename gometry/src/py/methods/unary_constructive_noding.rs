@@ -2,10 +2,11 @@ use crate::Shape;
 use crate::dispatch::kernels;
 use crate::geometry::{CoordSeq, CoordinateAxes, CsrOffsetColumn};
 use crate::py::classes::coordinate_methods::map_coordinate_sequence_callback;
+use crate::py::errors::{note_array_geometry_type_got, note_scalar_geometry_type_got};
+use crate::py::list_array::ListArray;
 use crate::py::methods::unary_constructive_methods::{
     Py, PyAny, PyGeometry, PyGeometryArray, PyResult, Python, pymethods,
 };
-use crate::py::vectors::Groups;
 
 unary_shape_method!(
     build_area,
@@ -97,19 +98,23 @@ impl PyGeometry {
     #[doc = doc_polygonize!(scalar)]
     pub fn polygonize(&self, py: Python<'_>) -> PyResult<PyGeometryArray> {
         self.polygonize_impl(py)
+            .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
     #[doc = doc_line_merge!(scalar)]
     #[pyo3(signature = (*, directed = false))]
     pub fn line_merge(&self, py: Python<'_>, directed: bool) -> PyResult<crate::Typed> {
         self.line_merge_impl(py, directed)
+            .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
     #[doc = doc_extremes!(scalar)]
     pub fn extremes(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         self.extremes_impl(py)
+            .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
     #[doc = doc_self_intersections!(scalar)]
     pub fn self_intersections(&self, py: Python<'_>) -> PyResult<PyGeometryArray> {
         self.self_intersections_impl(py)
+            .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
 }
 
@@ -123,8 +128,8 @@ impl PyGeometryArray {
     ///
     /// Returns
     /// -------
-    /// Groups[GeometryArray[LineString] | None]
-    pub fn segments(&self, py: Python<'_>) -> PyResult<Groups> {
+    /// ListArray[GeometryArray[LineString] | None]
+    pub fn segments(&self, py: Python<'_>) -> PyResult<ListArray> {
         let builder = py.detach(|| -> PyResult<_> {
             let mut builder = crate::CsrBuilder::with_capacity(0, self.len());
             for row in self.row_operation().rows_with_missing(|| ()) {
@@ -145,7 +150,7 @@ impl PyGeometryArray {
         })?;
         if builder.len() == 0 {
             let (_, offsets) = builder.finish();
-            return Ok(Groups::from_packed_line_groups(
+            return Ok(ListArray::from_packed_line_groups(
                 self.frame.clone(),
                 CoordSeq::empty(self.uniform_axes().unwrap_or(CoordinateAxes::XY)),
                 CsrOffsetColumn::try_new(vec![0], 0)?,
@@ -153,7 +158,7 @@ impl PyGeometryArray {
                 self.missing().cloned(),
             )?);
         }
-        Ok(Groups::from_geometry_builder(
+        Ok(ListArray::from_geometry_builder(
             self.frame.clone(),
             builder,
             self.missing().cloned(),
@@ -193,20 +198,24 @@ impl PyGeometryArray {
     }
 
     #[doc = doc_polygonize!(array)]
-    pub fn polygonize(&self, py: Python<'_>) -> PyResult<Groups> {
+    pub fn polygonize(&self, py: Python<'_>) -> PyResult<ListArray> {
         self.polygonize_impl(py)
+            .map_err(|err| note_array_geometry_type_got(err, self))
     }
     #[doc = doc_line_merge!(array)]
     #[pyo3(signature = (*, directed = false))]
     pub fn line_merge(&self, py: Python<'_>, directed: bool) -> PyResult<Self> {
         self.line_merge_impl(py, directed)
+            .map_err(|err| note_array_geometry_type_got(err, self))
     }
     #[doc = doc_extremes!(array)]
     pub fn extremes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.extremes_impl(py)
+            .map_err(|err| note_array_geometry_type_got(err, self))
     }
     #[doc = doc_self_intersections!(array)]
-    pub fn self_intersections(&self, py: Python<'_>) -> PyResult<Groups> {
+    pub fn self_intersections(&self, py: Python<'_>) -> PyResult<ListArray> {
         self.self_intersections_impl(py)
+            .map_err(|err| note_array_geometry_type_got(err, self))
     }
 }

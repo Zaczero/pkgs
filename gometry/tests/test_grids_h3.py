@@ -81,16 +81,16 @@ def test_h3_traversal_max_cells_is_an_explicit_output_cap() -> None:
     neighbor = cell.grid_ring(1)[0]
 
     assert len(cell.grid_disk(1, max_cells=7)) == 7
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         cell.grid_disk(1, max_cells=6)
     assert len(cell.grid_disk(1, max_cells=None)) == 7
 
     assert len(cell.grid_ring(1, max_cells=6)) == 6
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         cell.grid_ring(1, max_cells=5)
 
     assert len(cell.grid_path(neighbor, max_cells=2)) == 2
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         cell.grid_path(neighbor, max_cells=1)
 
     for method, argument in (
@@ -106,19 +106,19 @@ def test_h3_traversal_max_cells_is_an_explicit_output_cap() -> None:
 def test_h3_pentagon_traversal_charges_actual_returned_cells() -> None:
     pentagon = gm.H3Cell('81083ffffffffff')
     assert len(pentagon.grid_ring(1, max_cells=5)) == 5
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         pentagon.grid_ring(1, max_cells=4)
 
     # At resolution 1, k=50 reaches all 842 cells although the generic disk
     # upper bound is 7,651. The public cap follows actual visible output.
     assert len(pentagon.grid_disk(50, max_cells=842)) == 842
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         pentagon.grid_disk(50, max_cells=841)
 
     # Distortion also shortens rings: k=10 returns 50 against an upper bound
     # of 60.
     assert len(pentagon.grid_ring(10, max_cells=50)) == 50
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         pentagon.grid_ring(10, max_cells=49)
 
 
@@ -149,7 +149,7 @@ def test_h3_large_grid_radius_honors_budget_and_resolution_in_child() -> None:
         pentagon = gm.h3_pentagons(0)[0]
         try:
             pentagon.grid_disk(13_780_510, max_cells=1)
-        except gm.GeometryError as error:
+        except gm.ResourceLimitError as error:
             assert 'max_cells' in str(error)
         else:
             raise AssertionError('the one-cell disk budget must reject this disk')
@@ -157,7 +157,7 @@ def test_h3_large_grid_radius_honors_budget_and_resolution_in_child() -> None:
         high_resolution_pentagon = gm.h3_pentagons(15)[0]
         try:
             high_resolution_pentagon.grid_disk(13_780_510, max_cells=1)
-        except gm.GeometryError as error:
+        except gm.ResourceLimitError as error:
             assert 'max_cells' in str(error)
         else:
             raise AssertionError(
@@ -567,9 +567,12 @@ def test_h3_set_ops_match_uncompacted_flat_algebra() -> None:
     left_flat = set(left.uncompact(flat))
     right_flat = set(right.uncompact(flat))
     for ours, want in [
-        (gm.h3_union(left, right), left_flat | right_flat),
-        (gm.h3_intersection(left, right), left_flat & right_flat),
-        (gm.h3_difference(left, right), left_flat - right_flat),
+        (left.union(right), left_flat | right_flat),
+        (left | right, left_flat | right_flat),
+        (left.intersection(right), left_flat & right_flat),
+        (left & right, left_flat & right_flat),
+        (left.difference(right), left_flat - right_flat),
+        (left - right, left_flat - right_flat),
     ]:
         assert set(ours.uncompact(flat)) == want
 
@@ -1318,7 +1321,7 @@ def test_h3_pole_component_decomposition_merges_before_its_global_budget() -> No
         covered = gm.h3_cover(aggregate, 2, cell_rule=rule, **kwargs)
         assert {cell.token for cell in covered} == component_union
         if component_union:
-            with pytest.raises(gm.GeometryError, match='max_cells'):
+            with pytest.raises(gm.ResourceLimitError, match='max_cells'):
                 gm.h3_cover(
                     aggregate,
                     2,
@@ -1454,7 +1457,7 @@ def test_h3_cover_polar_annulus() -> None:
     center = gm.h3_cover(source, 1, cell_rule='center')
     assert hole_cell in overlap
     assert hole_cell not in center
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.h3_cover(source, 0, cell_rule='center', max_cells=len(expected) - 1)
 
 
@@ -1498,7 +1501,7 @@ def test_h3_multipart_cap_charges_the_incremental_union() -> None:
     multipart = gm.MultiPolygon([polar, middle], crs=4326)
     total = len(gm.h3_cover(multipart, 2, cell_rule='bbox', max_cells=None))
     assert total > len(gm.h3_cover(polar, 2, cell_rule='bbox'))
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.h3_cover(multipart, 2, cell_rule='bbox', max_cells=total - 1)
     assert len(gm.h3_cover(multipart, 2, cell_rule='bbox', max_cells=total)) == total
 

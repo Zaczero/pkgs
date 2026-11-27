@@ -170,7 +170,13 @@ miter_limit : float, default 5.0
 Raises
 ------
 GeometryError
-    If ``distance``/``quadrant_segments``/style parameters are invalid.
+    If ``distance``/``quadrant_segments``/style parameters are invalid, or
+    ``unit='meters'`` is requested for a CRS-free geometry.
+GeometryTypeError
+    If the geometry is not lineal.
+InvalidGeometryError
+    If coordinates are non-finite or offset arithmetic produces a non-finite
+    derived coordinate.
 ResourceLimitError
     If generated output exceeds its budget.
 
@@ -534,7 +540,7 @@ GeometryError
     positive finite number, ``fraction`` is outside ``(0, 1]``, ``unit`` is
     combined with ``fraction``, ``path`` is combined with ``unit``,
     ``unit='meters'`` is requested for a CRS-free geometry.
-OverflowError
+RepresentabilityError
     If endpoint-preserving binary64 output cannot satisfy ``max_length``.
 ResourceLimitError
     If generated coordinates exceed the output budget.
@@ -740,7 +746,7 @@ GeometryArray
 
 Returns
 -------
-Groups of GeometryArray
+ListArray of GeometryArray
     One ragged group of parts per input geometry, in input order (row ``i``
     is ``self[i].subdivide(...)``).
 
@@ -750,7 +756,7 @@ Raises
 ------
 GeometryError
     If ``max_vertices`` is below ``8``.
-OverflowError
+RepresentabilityError
     If exact partitioning cannot produce parts within the requested bound,
     or no adjacent binary64 assignment preserves the exact subdivision.
 ResourceLimitError
@@ -825,7 +831,14 @@ GeometryArray
     One transformed geometry per row (kinds preserved).
 
 ";
-    tail: r"Examples
+    tail: r"Raises
+------
+GeometryError
+    If ``x_offset`` or ``y_offset`` is non-finite.
+InvalidGeometryError
+    If transformed coordinates overflow to non-finite values.
+
+Examples
 --------
 >>> import gometry as gm
 >>> gm.Point(1, 2).translate(10, 20).to_wkt()
@@ -863,7 +876,14 @@ GeometryArray
     One transformed geometry per row (kinds preserved).
 
 ";
-    tail: r"Examples
+    tail: r"Raises
+------
+GeometryError
+    If ``angle`` is non-finite or ``origin`` is invalid.
+InvalidGeometryError
+    If transformed coordinates overflow to non-finite values.
+
+Examples
 --------
 >>> import gometry as gm
 >>> gm.Point(1, 0).rotate(90, origin=(0, 0)).to_wkt(precision=6)
@@ -898,7 +918,14 @@ GeometryArray
     One transformed geometry per row (kinds preserved).
 
 ";
-    tail: r"Examples
+    tail: r"Raises
+------
+GeometryError
+    If ``x_factor``/``y_factor`` is non-finite or ``origin`` is invalid.
+InvalidGeometryError
+    If transformed coordinates overflow to non-finite values.
+
+Examples
 --------
 >>> import gometry as gm
 >>> gm.box(0, 0, 1, 1).scale(2, 2, origin=(0, 0)).bounds
@@ -937,7 +964,14 @@ GeometryArray
     One transformed geometry per row (kinds preserved).
 
 ";
-    tail: r"Examples
+    tail: r"Raises
+------
+GeometryError
+    If ``x_angle``/``y_angle`` is non-finite or ``origin`` is invalid.
+InvalidGeometryError
+    If transformed coordinates overflow to non-finite values.
+
+Examples
 --------
 >>> import gometry as gm
 >>> gm.Point(0, 2).skew(x_angle=45, origin=(0, 0)).to_wkt(precision=6)

@@ -1,9 +1,11 @@
-use crate::py::errors::GeometryError;
+use crate::py::errors::{
+    GeometryError, note_array_geometry_type_got, note_scalar_geometry_type_got,
+};
+use crate::py::list_array::ListArray;
 use crate::py::methods::unary_constructive_methods::{
     Bound, PyAny, PyGeometry, PyGeometryArray, PyResult, Python, pymethods,
 };
 use crate::py::support::{TriangulationMethod, VoronoiClipInput, VoronoiOutput};
-use crate::py::vectors::Groups;
 
 #[pymethods]
 impl PyGeometry {
@@ -31,6 +33,7 @@ impl PyGeometry {
                 self.constrained_delaunay_triangles_impl(py, min_angle, max_area)
             },
         }
+        .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
     #[doc = doc_sample_points!(scalar)]
     #[pyo3(signature = (count, *, seed = None, unit = None))]
@@ -75,7 +78,7 @@ impl PyGeometryArray {
         method: TriangulationMethod,
         min_angle: Option<&Bound<'_, PyAny>>,
         max_area: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Groups> {
+    ) -> PyResult<ListArray> {
         match method {
             TriangulationMethod::Earcut => {
                 require_plain_triangulation_options(min_angle, max_area)?;
@@ -89,6 +92,7 @@ impl PyGeometryArray {
                 self.constrained_delaunay_triangles_impl(py, min_angle, max_area)
             },
         }
+        .map_err(|err| note_array_geometry_type_got(err, self))
     }
     #[doc = doc_sample_points!(array)]
     #[pyo3(signature = (count, *, seed = None, unit = None))]
@@ -97,7 +101,7 @@ impl PyGeometryArray {
         count: &Bound<'_, PyAny>,
         seed: Option<&Bound<'_, PyAny>>,
         unit: Option<crate::DistanceUnit>,
-    ) -> PyResult<Groups> {
+    ) -> PyResult<ListArray> {
         self.sample_points_impl(count, seed, unit)
     }
     #[doc = doc_voronoi!(array)]
@@ -115,7 +119,7 @@ impl PyGeometryArray {
         output: VoronoiOutput,
         tolerance: f64,
         clip: VoronoiClipInput,
-    ) -> PyResult<Groups> {
+    ) -> PyResult<ListArray> {
         self.voronoi_impl(py, output, tolerance, &clip)
     }
 }

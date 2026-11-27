@@ -10,9 +10,10 @@ use crate::geometry::storage::GeometryArrayStorage;
 use crate::geometry::types::ShapeHeapMemo;
 use crate::py::errors::crs_mismatch_error;
 use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
+use crate::py::list_array::ListArray;
 use crate::py::sizeof::python_sizeof;
 use crate::py::wire_crs::{rebase_ewkt_parse_error, resolve_wire_crs, split_ewkt_srid};
-use crate::py::{errors, support, vectors};
+use crate::py::{errors, support};
 use crate::{
     CoordinateAxes, Crs, FrameEdit, GeoJsonDecodeContext, HeapSize, PyGeometry, PyGeometryArray,
     ScalarOrIterator, Typed, ValidationIssue, classify_scalar_or_iterator,
@@ -27,7 +28,7 @@ use crate::{
 /// Parameters
 /// ----------
 /// value : geometry-like or iterable of geometry-like
-///     One geometry, a `GeometryArray`, a geometry-valued `Groups`, or an
+///     One geometry, a `GeometryArray`, a geometry-valued `ListArray`, or an
 ///     iterable. Foreign scalar inputs may be WKT, WKB, GeoJSON mappings/text,
 ///     or ``__geo_interface__`` objects. Geometry-valued groups are flattened
 ///     in group order and return a `GeometryArray`.
@@ -70,7 +71,7 @@ use crate::{
 /// See Also
 /// --------
 /// Geometry.validate : Structured validity report.
-/// Geometry.repair : Fix the geometry.
+/// Geometry.make_valid : Fix the geometry.
 ///
 /// Examples
 /// --------
@@ -97,7 +98,7 @@ pub(crate) fn require(
         let array = require_array_contract(array.clone(), expected.as_ref(), axes, Some(py))?;
         return Ok(array.into_pyobject(py)?.into_any().unbind());
     }
-    if let Ok(groups) = value.cast::<vectors::Groups>()
+    if let Ok(groups) = value.cast::<ListArray>()
         && let Some(array) = groups.get().geometry_values_view()?
     {
         let array = require_array_contract(array, expected.as_ref(), axes, Some(py))?;
@@ -441,7 +442,7 @@ impl PyValidationReport {
         &'static str,
         &'static str,
     ) {
-        ("valid", "reason", "location", "path", "code", "detail")
+        ("is_valid", "reason", "location", "path", "code", "detail")
     }
 
     /// Whether the geometry is valid (also the report's truth value).
@@ -450,7 +451,7 @@ impl PyValidationReport {
     /// -------
     /// bool
     #[getter]
-    pub const fn valid(&self) -> bool {
+    pub const fn is_valid(&self) -> bool {
         self.issue.is_none()
     }
 
@@ -523,7 +524,7 @@ impl PyValidationReport {
     }
 
     pub const fn __bool__(&self) -> bool {
-        self.valid()
+        self.is_valid()
     }
 
     /// Reports are immutable values: equal when they describe the same

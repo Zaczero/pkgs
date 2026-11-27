@@ -42,7 +42,7 @@ def test_empty_linestring_parts_scalar_array_agree() -> None:
     arr = gm.GeometryArray([empty])
     assert len(arr[0].parts) == 1
     assert len(gm.MultiLineString([]).parts) == 0
-    assert isinstance(arr.parts, gm.Groups)
+    assert isinstance(arr.parts, gm.ListArray)
     assert len(arr.parts) == 1
     point_array = gm.GeometryArray([gm.Point()])
     assert len(point_array.parts) == 1

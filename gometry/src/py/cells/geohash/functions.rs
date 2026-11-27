@@ -3,8 +3,7 @@
 use pyo3::types::PyAny;
 
 use crate::grid::geohash::{GEOHASH_MAX_PRECISION, Geohash};
-use crate::py::cells::geohash::cell::{PyGeohashCell, geohash_cell_arg};
-use crate::py::cells::geohash::coverage::geohash_cell_array;
+use crate::py::cells::geohash::cell::PyGeohashCell;
 use crate::py::cells::{
     Bound, CellArrayError, GridKind, PyCellArray, PyResult, Python, bounding_query_region,
     dispatch_grid_cell_array, pyfunction,
@@ -143,39 +142,4 @@ pub(super) fn geohash_bounding_cell(value: &Bound<'_, PyAny>) -> PyResult<PyGeoh
     Err(GeometryError::new_err(
         "no single geohash cell contains the bounds (they straddle the precision-1 grid)",
     ))
-}
-
-grid_free_functions! {
-    @set_algebra {
-        cell_set_arg: geohash_cell_set_arg,
-        cell_type: Geohash,
-        label: "geohash",
-        cell_doc: "GeohashCell",
-        item_doc: "GeohashCell, str, or iterable of those with missing values skipped",
-        contract_doc: "",
-        parse_error_doc: "If a cell or token is not a valid geohash cell.",
-        parse_cell: geohash_cell_arg,
-        array: |cells| geohash_cell_array(cells),
-        union: geohash_union,
-        intersection: geohash_intersection,
-        difference: geohash_difference,
-        example_union: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cells = [cell for cell in gm.geohash_cover(p, precision=6) if cell is not None]
->>> len(gm.geohash_union(cells, cells))
-1
-",
-        example_intersection: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cells = [cell for cell in gm.geohash_cover(p, precision=6) if cell is not None]
->>> len(gm.geohash_intersection(cells, cells))
-1
-",
-        example_difference: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cells = [cell for cell in gm.geohash_cover(p, precision=6) if cell is not None]
->>> len(gm.geohash_difference(cells, []))
-1
-",
-    }
 }

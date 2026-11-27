@@ -122,7 +122,7 @@ pub(crate) fn parse_max_distance(
 
 /// One CSR batch of per-query matches: a flat ids buffer plus row
 /// offsets (`rows()` yields each sorted window) — the zero-per-row-alloc
-/// hand-off into `Groups`/join columns.
+/// hand-off into `ListArray`/join columns.
 pub(crate) struct RowMatches {
     pub(crate) ids: Vec<usize>,
     pub(crate) offsets: Vec<i64>,

@@ -92,76 +92,117 @@ pub(crate) fn coordinate_matrix_data(
     })?;
     let capacity = coordinates::checked_vector_len::<f64>(count, "coordinate matrix")?;
     let data = py.detach(|| {
-        let mut data = vec![0.0; capacity];
-        let mut output = data.as_mut_slice();
-        view.for_each(&mut |_, run| {
-            let count = match run {
-                crate::geometry::CoordRun::Seq(seq) => seq.len(),
-                crate::geometry::CoordRun::Point(_) => 1,
-            }
-            .wrapping_mul(dims);
-            let (current, remaining) = std::mem::take(&mut output).split_at_mut(count);
-            output = remaining;
-            match run {
-                crate::geometry::CoordRun::Seq(seq) => {
-                    interleave_coordinate_columns(seq, axes, order, missing, current);
-                },
-                crate::geometry::CoordRun::Point(point) => {
-                    for (value, &axis) in current.iter_mut().zip(order) {
-                        *value = coordinate_ordinate(point, axis).unwrap_or(missing);
-                    }
-                },
-            }
-        });
-        data
+        // Fast path: single contiguous CoordSeq backing (LineString, MultiPoint,
+        // or dense packed points/lines/polygons) — interleave directly without
+        // pre-zeroing or per-run slice splitting.
+        if let Some(seq) = view.single_seq() {
+            let mut data = Vec::with_capacity(capacity);
+            interleave_column_slices(
+                seq.xs(),
+                seq.ys(),
+                seq.zs(),
+                seq.ms(),
+                axes,
+                missing,
+                &mut data,
+            );
+            return data;
+        }
+        interleave_runs(view, axes, order, missing, capacity)
     });
     Ok((rows, data))
 }
 
-fn interleave_coordinate_columns(
-    seq: &crate::geometry::CoordSeq,
+fn interleave_runs(
+    view: &coordinates::CoordinateView,
     axes: CoordinateAxes,
     order: &[CoordinateAxis],
     missing: f64,
-    data: &mut [f64],
-) {
-    let xs = seq.xs();
-    let ys = seq.ys();
-    let zs = seq.zs();
-    let ms = seq.ms();
-    if axes == CoordinateAxes::XY {
-        for (output, (&x, &y)) in data
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(xs.iter().zip(ys))
-        {
-            *output = [x, y];
-        }
-    } else {
-        for (i, ((output, &x), &y)) in data
-            .chunks_exact_mut(order.len())
-            .zip(xs)
-            .zip(ys)
-            .enumerate()
-        {
-            for (value, &axis) in output.iter_mut().zip(order) {
-                *value = match axis {
-                    CoordinateAxis::X => x,
-                    CoordinateAxis::Y => y,
-                    CoordinateAxis::Z => zs.map_or(missing, |column| {
-                        *column
-                            .get(i)
-                            .expect("Z coordinates match the admitted row count")
-                    }),
-                    CoordinateAxis::M => ms.map_or(missing, |column| {
-                        *column
-                            .get(i)
-                            .expect("M coordinates match the admitted row count")
-                    }),
-                };
+    capacity: usize,
+) -> Vec<f64> {
+    let mut data = Vec::with_capacity(capacity);
+    view.for_each(&mut |_, run| match run {
+        crate::geometry::CoordRun::Seq(seq) => {
+            interleave_column_slices(
+                seq.xs(),
+                seq.ys(),
+                seq.zs(),
+                seq.ms(),
+                axes,
+                missing,
+                &mut data,
+            );
+        },
+        crate::geometry::CoordRun::Point(point) => {
+            for &axis in order {
+                data.push(coordinate_ordinate(point, axis).unwrap_or(missing));
             }
-        }
+        },
+    });
+    data
+}
+
+fn interleave_column_slices(
+    xs: &[f64],
+    ys: &[f64],
+    zs: Option<&[f64]>,
+    ms: Option<&[f64]>,
+    axes: CoordinateAxes,
+    missing: f64,
+    data: &mut Vec<f64>,
+) {
+    match (axes.has_z(), axes.has_m()) {
+        (false, false) => {
+            for (&x, &y) in xs.iter().zip(ys) {
+                data.extend_from_slice(&[x, y]);
+            }
+        },
+        (true, false) => match zs {
+            Some(zs) => {
+                for ((&x, &y), &z) in xs.iter().zip(ys).zip(zs) {
+                    data.extend_from_slice(&[x, y, z]);
+                }
+            },
+            None => {
+                for (&x, &y) in xs.iter().zip(ys) {
+                    data.extend_from_slice(&[x, y, missing]);
+                }
+            },
+        },
+        (false, true) => match ms {
+            Some(ms) => {
+                for ((&x, &y), &m) in xs.iter().zip(ys).zip(ms) {
+                    data.extend_from_slice(&[x, y, m]);
+                }
+            },
+            None => {
+                for (&x, &y) in xs.iter().zip(ys) {
+                    data.extend_from_slice(&[x, y, missing]);
+                }
+            },
+        },
+        (true, true) => match (zs, ms) {
+            (Some(zs), Some(ms)) => {
+                for (((&x, &y), &z), &m) in xs.iter().zip(ys).zip(zs).zip(ms) {
+                    data.extend_from_slice(&[x, y, z, m]);
+                }
+            },
+            (Some(zs), None) => {
+                for ((&x, &y), &z) in xs.iter().zip(ys).zip(zs) {
+                    data.extend_from_slice(&[x, y, z, missing]);
+                }
+            },
+            (None, Some(ms)) => {
+                for ((&x, &y), &m) in xs.iter().zip(ys).zip(ms) {
+                    data.extend_from_slice(&[x, y, missing, m]);
+                }
+            },
+            (None, None) => {
+                for (&x, &y) in xs.iter().zip(ys) {
+                    data.extend_from_slice(&[x, y, missing, missing]);
+                }
+            },
+        },
     }
 }
 

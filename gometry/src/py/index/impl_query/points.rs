@@ -47,7 +47,7 @@ impl PySpatialIndex {
                     &mut query_rows,
                     |_, query, ids, row_start, products, _query_rows| {
                         retain_row(ids, row_start, |idx| {
-                            let mut source = products.resolve(idx)?;
+                            let mut source = products.resolve_live(idx)?;
                             let data = source.prepared()?;
                             pair_dwithin_planar(to_metre.get(), query, &data, distance.get())
                                 .map_err(Into::into)
@@ -64,7 +64,7 @@ impl PySpatialIndex {
                     |row, query, ids, row_start, products, query_rows| {
                         let query_cache = query_rows.frame_cache(row);
                         retain_row(ids, row_start, |idx| {
-                            let mut source = products.resolve(idx)?;
+                            let mut source = products.resolve_live(idx)?;
                             let data = source.prepared()?;
                             let candidate_cache = source.frame_cache();
                             pair_dwithin_geodesic(
@@ -109,6 +109,7 @@ impl PySpatialIndex {
         // CSR-direct candidate collection appends, orders and deduplicates
         // each row in one flat ids buffer — no per-point `Vec`.
         let mut builder = CsrBuilder::<usize>::with_capacity(0, points.len());
+        let mut bitmap_scratch = Vec::new();
         for (row, point) in points.iter().enumerate() {
             if missing.is_some_and(|mask| mask.is_missing(row)) {
                 let end = builder.len();
@@ -154,10 +155,18 @@ impl PySpatialIndex {
                     }
                 },
                 (None, None) => {
-                    self.collect_point_candidates(point, builder.values_mut())?;
+                    self.collect_point_candidates_with_scratch(
+                        point,
+                        builder.values_mut(),
+                        &mut bitmap_scratch,
+                    )?;
                 },
             }
-            self.finish_candidates(builder.values_mut(), row_start);
+            self.finish_candidates_with_scratch(
+                builder.values_mut(),
+                row_start,
+                &mut bitmap_scratch,
+            );
             let end = builder.len();
             builder.push_end(end)?;
         }

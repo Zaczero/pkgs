@@ -1,7 +1,6 @@
 //! The Tile cell class and parsing helpers.
-use pyo3::exceptions::PyTypeError;
 use pyo3::pymethods;
-use pyo3::types::{PyAny, PyDict, PyTuple};
+use pyo3::types::{PyAny, PyAnyMethods as _};
 
 use crate::Typed;
 use crate::curves::morton_interleave;
@@ -12,8 +11,7 @@ use crate::py::cells::cell_ops::{
     cell_neighbors_array, cell_parent, cell_reduce, cell_richcmp,
 };
 use crate::py::cells::{
-    Bound, GridKind, Py, PyAnyMethods as _, PyCellArray, PyDictMethods as _, PyResult,
-    PyTupleMethods as _, Python, construct_tile, pyclass, pyfunction,
+    Bound, GridKind, Py, PyCellArray, PyResult, Python, construct_tile, pyclass, pyfunction,
 };
 use crate::py::errors::{ParseError, parse_error, tag_parse_format};
 
@@ -24,8 +22,8 @@ use crate::py::errors::{ParseError, parse_error, tag_parse_format};
 /// moves (``parent``/``children``/``neighbors``). The token is the Bing
 /// quadkey (empty at ``z0``); the 64-bit id packs ``(zoom, Morton x/y)``
 /// so sorted ids group spatial neighbors. Convert via ``Tile(value)``,
-/// ``Tile(Point(...), zoom=...)``, ``Tile(lon=..., lat=..., zoom=...)``, or
-/// ``Tile(x=..., y=..., zoom=...)``. Coordinate frames are always named.
+/// ``Tile(Point(...), zoom=...)``, ``Tile(lon, lat, zoom=...)``, or
+/// ``Tile(x=..., y=..., zoom=...)``. Explicit tile coordinates are keyword-only.
 /// Geographic point ownership follows the emitted binary64 tile boundaries,
 /// with longitude west-inclusive/east-exclusive and latitude
 /// north-inclusive/south-exclusive ties. This is a representational boundary
@@ -104,18 +102,17 @@ pub(crate) fn parse_tile_zoom(value: &Bound<'_, PyAny>) -> PyResult<u8> {
 
 #[pymethods]
 impl PyTile {
-    /// One XYZ tile from a packed id, quadkey, lon/lat keywords, point geometry,
+    /// One XYZ tile from a packed id, quadkey, lon/lat pair, point geometry,
     /// or explicit ``x=``/``y=`` tile coordinates.
     ///
     /// Parameters
     /// ----------
-    /// value : Tile, int, str, or Point, optional
-    ///     A tile id/quadkey, or a point geometry when paired with ``zoom``.
+    /// value : Tile, int, str, float, or Point, optional
+    ///     An existing tile, id, quadkey, longitude of a ``lon, lat`` pair, or
+    ///     a point geometry when paired with ``zoom``.
     ///
-    /// lon, lat : float, optional
-    ///     Geographic coordinates, supplied together with ``zoom``. They are
-    ///     keyword-only because two bare numbers do not select a coordinate
-    ///     frame.
+    /// lat : float, optional
+    ///     Latitude when ``value`` is a scalar longitude.
     ///
     /// zoom : int, optional
     ///     Zoom level (``0``-``29``); keyword-only, required for every
@@ -137,50 +134,29 @@ impl PyTile {
     /// GeometryError
     ///     If ``zoom`` is out of range, or ``x``/``y`` is outside
     ///     ``[0, 2**zoom)``.
+    /// OverflowError
+    ///     If ``x`` or ``y`` does not fit in a 64-bit signed integer.
     /// InvalidGeometryError
     ///     If a scalar coordinate is non-finite or out of range.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import gometry as gm
+    /// >>> gm.Tile(13.4, 52.5, zoom=10).zoom
+    /// 10
     #[new]
     #[pyo3(
-        signature = (*args, **kwargs),
-        text_signature = "(value=None, /, *, lon=None, lat=None, zoom=None, x=None, y=None)"
+        signature = (value = None, /, lat = None, *, zoom = None, x = None, y = None),
+        text_signature = "(value=None, /, lat=None, *, zoom=None, x=None, y=None)"
     )]
-    fn new(args: &Bound<'_, PyTuple>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        if args.len() > 1 {
-            return Err(PyTypeError::new_err(
-                "two positional Tile coordinates are ambiguous; use lon=..., lat=..., zoom=... or x=..., y=..., zoom=...",
-            ));
-        }
-        let value = args.get_item(0).ok();
-        let mut lon = None;
-        let mut lat = None;
-        let mut zoom = None;
-        let mut x = None;
-        let mut y = None;
-        if let Some(kwargs) = kwargs {
-            for (key, argument) in kwargs.iter() {
-                let key = key.extract::<String>()?;
-                match key.as_str() {
-                    "lon" => lon = Some(argument),
-                    "lat" => lat = Some(argument),
-                    "zoom" => zoom = Some(argument),
-                    "x" => x = Some(argument),
-                    "y" => y = Some(argument),
-                    _ => {
-                        return Err(PyTypeError::new_err(format!(
-                            "Tile got an unexpected keyword argument {key:?}"
-                        )));
-                    },
-                }
-            }
-        }
-        construct_tile(
-            value.as_ref(),
-            lon.as_ref(),
-            lat.as_ref(),
-            zoom.as_ref(),
-            x.as_ref(),
-            y.as_ref(),
-        )
+    fn new(
+        value: Option<&Bound<'_, PyAny>>,
+        lat: Option<&Bound<'_, PyAny>>,
+        zoom: Option<&Bound<'_, PyAny>>,
+        x: Option<&Bound<'_, PyAny>>,
+        y: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        construct_tile(value, lat, zoom, x, y)
     }
 
     /// Zoom level of this tile (``0``-``29``).

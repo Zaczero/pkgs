@@ -50,7 +50,7 @@ def _write_runnable_readme(root: Path) -> None:
 def _write_runnable_quickstart(root: Path) -> None:
     _write_markdown(
         root,
-        'docs/get-started/quickstart.md',
+        'docs/quickstart.md',
         """\
         ```python exec="on" session="catchment"
         doc_value = 23
@@ -180,7 +180,7 @@ def test_main_preserves_readme_and_docs_namespaces_and_runs_session_output(
     )
     _write_markdown(
         tmp_path,
-        'docs/get-started/quickstart.md',
+        'docs/quickstart.md',
         """\
         ```python exec="on" session="catchment"
         doc_value = 23
@@ -294,7 +294,7 @@ def test_session_dependency_failure_names_the_dependent_fence(
     _write_runnable_readme(tmp_path)
     _write_markdown(
         tmp_path,
-        'docs/get-started/quickstart.md',
+        'docs/quickstart.md',
         """\
         ```python exec="on" session="catchment"
         assert missing_setup_value == 23
@@ -304,7 +304,7 @@ def test_session_dependency_failure_names_the_dependent_fence(
 
     assert _run_gate(tmp_path, monkeypatch) == 1
     output = capsys.readouterr().out
-    assert 'docs/get-started/quickstart.md:1' in output
+    assert 'docs/quickstart.md:1' in output
     assert 'NameError' in output
 
 
@@ -323,7 +323,7 @@ def test_session_reuse_across_docs_pages_fails_at_both_owners(
 
     assert _run_gate(tmp_path, monkeypatch) == 1
     output = capsys.readouterr().out
-    assert 'docs/get-started/quickstart.md:1' in output
+    assert 'docs/quickstart.md:1' in output
     assert 'docs/guide.md:1' in output
     assert "session 'catchment' is reused across documentation pages" in output
 
@@ -336,7 +336,7 @@ def test_session_reuse_across_docs_pages_fails_at_both_owners(
     ]
     + [('partial', ' returncode="not-an-integer"')],
 )
-@pytest.mark.parametrize('owner', ['README.md', 'docs/get-started/quickstart.md'])
+@pytest.mark.parametrize('owner', ['README.md', 'docs/quickstart.md'])
 def test_explicit_nonrunnable_roles_skip_invalid_python_when_exec_is_off(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -360,7 +360,7 @@ def test_explicit_nonrunnable_roles_skip_invalid_python_when_exec_is_off(
     assert 'SyntaxError' not in output
 
 
-@pytest.mark.parametrize('owner', ['README.md', 'docs/get-started/quickstart.md'])
+@pytest.mark.parametrize('owner', ['README.md', 'docs/quickstart.md'])
 def test_exec_enabled_nonrunnable_role_is_rejected(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -392,9 +392,7 @@ def test_bare_and_class_roles_skip_invalid_python(
     _write_runnable_quickstart(tmp_path)
     with (tmp_path / 'README.md').open('a', encoding='utf-8') as readme:
         readme.write('\n```python pseudocode\ndeliberately not Python!\n```\n')
-    with (tmp_path / 'docs/get-started/quickstart.md').open(
-        'a', encoding='utf-8'
-    ) as quickstart:
+    with (tmp_path / 'docs/quickstart.md').open('a', encoding='utf-8') as quickstart:
         quickstart.write(
             '\n```{.python .configuration exec="off"}\ndeliberately not Python!\n```\n'
         )
@@ -403,7 +401,7 @@ def test_bare_and_class_roles_skip_invalid_python(
     assert 'TOTAL EXAMPLE FAILURES: 0' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('owner', ['README.md', 'docs/get-started/quickstart.md'])
+@pytest.mark.parametrize('owner', ['README.md', 'docs/quickstart.md'])
 def test_missing_required_first_run_page_fails_even_if_other_pages_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -427,7 +425,7 @@ def test_missing_required_first_run_page_fails_even_if_other_pages_run(
     assert 'TOTAL EXAMPLE FAILURES:' in output
 
 
-@pytest.mark.parametrize('owner', ['README.md', 'docs/get-started/quickstart.md'])
+@pytest.mark.parametrize('owner', ['README.md', 'docs/quickstart.md'])
 @pytest.mark.parametrize(
     'content',
     [
@@ -471,13 +469,13 @@ def test_zero_overall_examples_and_unlabelled_docs_fence_fail(
     )
     _write_markdown(
         tmp_path,
-        'docs/get-started/quickstart.md',
+        'docs/quickstart.md',
         '```python\nvalue = 1\n```\n',
     )
 
     assert _run_gate(tmp_path, monkeypatch) == 1
     output = capsys.readouterr().out
-    assert 'docs/get-started/quickstart.md:1' in output
+    assert 'docs/quickstart.md:1' in output
     assert 'plain Python fence is neither executable nor labelled' in output
     assert 'no nonempty runnable Python examples were discovered' in output
 
@@ -490,13 +488,13 @@ def test_malformed_exec_metadata_is_reported_at_the_fence(
     _write_runnable_readme(tmp_path)
     _write_markdown(
         tmp_path,
-        'docs/get-started/quickstart.md',
+        'docs/quickstart.md',
         '```python exec="on" returncode="not-an-integer"\nvalue = 1\n```\n',
     )
 
     assert _run_gate(tmp_path, monkeypatch) == 1
     output = capsys.readouterr().out
-    assert 'docs/get-started/quickstart.md:1' in output
+    assert 'docs/quickstart.md:1' in output
     assert 'invalid markdown-exec fence options' in output
     assert 'TOTAL EXAMPLE FAILURES:' in output
 

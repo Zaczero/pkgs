@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+use pyo3::types::{PyAnyMethods as _, PyDictMethods as _};
+
 use crate::boundary::coordinates::measure_shape;
 use crate::py::classes::geometry_methods::{Bound, Py, PyAny, PyErr, PyGeometry, PyResult, Python};
 use crate::py::functions::polyline;
@@ -83,14 +85,25 @@ impl PyGeometry {
     /// Returns
     /// -------
     /// object
-        ///
+    ///
+    /// Raises
+    /// ------
+    /// ModuleNotFoundError
+    ///     If PyArrow is not installed.
+    /// GeometryError
+    ///     If ``encoding`` is invalid.
+    /// CRSError
+    ///     If CRS metadata cannot be serialized for Arrow export.
+    /// InvalidGeometryError
+    ///     If a geographic geometry has coordinates outside its CRS domain.
+    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
     /// >>> type(gm.Point(1, 2).to_arrow()).__name__
     /// 'ExtensionArray'
     #[pyo3(signature = (*, encoding = ArrowEncoding::Auto), text_signature = "($self, *, encoding='auto')")]
-pub fn to_arrow(&self, py: Python<'_>, encoding: ArrowEncoding) -> PyResult<Py<PyAny>> {
+    pub fn to_arrow(&self, py: Python<'_>, encoding: ArrowEncoding) -> PyResult<Py<PyAny>> {
         match encoding {
             ArrowEncoding::Auto => arrow::shapes_to_arrow(
                 py,
@@ -105,6 +118,63 @@ pub fn to_arrow(&self, py: Python<'_>, encoding: ArrowEncoding) -> PyResult<Py<P
                 self.epoch(),
             ),
         }
+    }
+
+    /// Write this geometry as a single-row GeoParquet file.
+    ///
+    /// Parameters
+    /// ----------
+    /// path : str, path-like, or binary stream
+    ///     Output Parquet path or caller-owned binary writable stream. Text
+    ///     streams are not supported; the writer leaves streams open.
+    /// attributes : pyarrow.Table or mapping, optional
+    ///     Single-row attribute columns written beside the geometry column.
+    /// encoding : str, default "wkb"
+    ///     ``'wkb'`` (portable default), ``'geoarrow'`` (separated coordinates),
+    ///     or ``'geometry'`` (native Parquet GEOMETRY with GeoParquet 2.0
+    ///     metadata, including M ordinates).
+    /// kwargs : mapping, optional
+    ///     Additional options forwarded to ``pyarrow.parquet.write_table``.
+    ///
+    /// Returns
+    /// -------
+    /// None
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If the encoding is unknown, attributes clash with the geometry column
+    ///     or mismatch the row count, or a GeoParquet 1.1 encoding carries M.
+    /// ModuleNotFoundError
+    ///     If PyArrow is not installed.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import gometry as gm
+    /// >>> import tempfile, os
+    /// >>> path = tempfile.mktemp(suffix='.parquet')
+    /// >>> gm.Point(1, 2, crs=4326).to_geoparquet(path)
+    /// >>> os.path.getsize(path) > 0
+    /// True
+    #[pyo3(signature = (path, *, attributes = None, encoding = "wkb", **kwargs))]
+    pub fn to_geoparquet(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        path: &Bound<'_, PyAny>,
+        attributes: Option<&Bound<'_, PyAny>>,
+        encoding: &str,
+        kwargs: Option<&Bound<'_, pyo3::types::PyDict>>,
+    ) -> PyResult<()> {
+        let forwarded = match kwargs {
+            Some(existing) => existing.copy()?,
+            None => pyo3::types::PyDict::new(py),
+        };
+        forwarded.set_item("attributes", attributes)?;
+        forwarded.set_item("encoding", encoding)?;
+        py.import("gometry._geoparquet")?
+            .getattr("to_geoparquet")?
+            .call((slf, path), Some(&forwarded))?;
+        Ok(())
     }
 
     pub fn __arrow_c_schema__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

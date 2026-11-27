@@ -14,25 +14,16 @@ fn geoparquet_error_categories_keep_python_projections_distinct() {
         assert_eq!(
             layout
                 .value(py)
-                .getattr("category")
-                .expect("layout category")
+                .getattr("code")
+                .expect("layout code")
                 .extract::<&str>()
-                .expect("layout category string"),
-            "layout"
+                .expect("layout code string"),
+            "geoparquet_layout"
         );
 
         let metadata =
             GeoParquetAdmissionError::Metadata("bad declaration".to_owned()).into_py_err();
         assert!(metadata.is_instance_of::<ParseError>(py));
-        assert_eq!(
-            metadata
-                .value(py)
-                .getattr("category")
-                .expect("metadata category")
-                .extract::<&str>()
-                .expect("metadata category string"),
-            "metadata"
-        );
         assert_eq!(
             metadata
                 .value(py)
@@ -47,15 +38,6 @@ fn geoparquet_error_categories_keep_python_projections_distinct() {
             GeoParquetAdmissionError::Resource(crate::error::ResourceError::SizeOverflow.into())
                 .into_py_err();
         assert!(resource.is_instance_of::<PyOverflowError>(py));
-        assert_eq!(
-            resource
-                .value(py)
-                .getattr("category")
-                .expect("resource category")
-                .extract::<&str>()
-                .expect("resource category string"),
-            "resource"
-        );
     });
 }
 
@@ -71,15 +53,6 @@ fn geoparquet_python_memory_errors_preserve_exception_identity() {
         ] {
             let projected = admitted.into_py_err();
             assert!(projected.value(py).is(original.value(py)));
-            assert_eq!(
-                projected
-                    .value(py)
-                    .getattr("category")
-                    .unwrap()
-                    .extract::<&str>()
-                    .unwrap(),
-                "resource"
-            );
         }
     });
 }

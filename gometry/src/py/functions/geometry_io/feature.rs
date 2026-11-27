@@ -275,9 +275,13 @@ enum FeatureGeometryRows {
 /// >>> feature = gm.to_feature(gm.Point(1, 2), properties={"name": "A"})
 /// >>> feature.get("properties")
 /// {'name': 'A'}
+#[expect(
+    clippy::used_underscore_items,
+    reason = "private helper backing Feature.__geo_interface__ and Feature.to_geojson"
+)]
 #[pyfunction]
 #[pyo3(signature = (geom, *, properties = None, id = None, drop_epoch = false))]
-pub(crate) fn to_feature(
+pub(crate) fn _to_feature(
     py: Python<'_>,
     geom: Option<&Bound<'_, PyAny>>,
     properties: Option<&Bound<'_, PyAny>>,
@@ -390,9 +394,13 @@ pub(crate) fn to_feature(
 /// >>> fc = gm.to_feature_collection(gm.GeometryArray([gm.Point(1, 2)]))
 /// >>> fc["type"], len(fc["features"])
 /// ('FeatureCollection', 1)
+#[expect(
+    clippy::used_underscore_items,
+    reason = "private helper backing Features.__geo_interface__ and Features.to_geojson"
+)]
 #[pyfunction]
 #[pyo3(signature = (values, *, properties = None, ids = None, drop_epoch = false))]
-pub(crate) fn to_feature_collection(
+pub(crate) fn _to_feature_collection(
     py: Python<'_>,
     values: &Bound<'_, PyAny>,
     properties: Option<&Bound<'_, PyAny>>,

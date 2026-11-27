@@ -11,6 +11,7 @@ use pyo3::prelude::*;
 pub(crate) use crate::geometry::OverlayOp;
 use crate::geometry::publication::PublicationRows;
 use crate::geometry::storage::ValidityMask;
+use crate::py::errors::note_geometry_type_got;
 use crate::{
     CoordinateAxes, Frame, GeometryErrorKind, GeometryKind, PyGeometry, PyGeometryArray, Shape,
     SimplifyMethod, Typed, exact_geometry, exact_geometry_array, geometry,
@@ -160,7 +161,7 @@ pub(crate) fn overlay_operator(
 ///     If the operands' CRS or coordinate-epoch metadata differ.
 /// InvalidGeometryError
 ///     If either operand has coordinates outside its geographic CRS domain.
-/// OverflowError
+/// RepresentabilityError
 ///     If no adjacent binary64 assignment preserves the exact result topology.
 /// ResourceLimitError
 ///     If the bounded embedding search is exhausted.
@@ -203,7 +204,7 @@ pub(crate) fn intersection(
 ///     If the operands' CRS or coordinate-epoch metadata differ.
 /// InvalidGeometryError
 ///     If either operand has coordinates outside its geographic CRS domain.
-/// OverflowError
+/// RepresentabilityError
 ///     If no adjacent binary64 assignment preserves the exact result topology.
 /// ResourceLimitError
 ///     If the bounded embedding search is exhausted.
@@ -250,7 +251,7 @@ pub(crate) fn union(
 ///     If the operands' CRS or coordinate-epoch metadata differ.
 /// InvalidGeometryError
 ///     If either operand has coordinates outside its geographic CRS domain.
-/// OverflowError
+/// RepresentabilityError
 ///     If no adjacent binary64 assignment preserves the exact result topology.
 /// ResourceLimitError
 ///     If the bounded embedding search is exhausted.
@@ -294,7 +295,7 @@ pub(crate) fn difference(
 ///     If the operands' CRS or coordinate-epoch metadata differ.
 /// InvalidGeometryError
 ///     If either operand has coordinates outside its geographic CRS domain.
-/// OverflowError
+/// RepresentabilityError
 ///     If no adjacent binary64 assignment preserves the exact result topology.
 /// ResourceLimitError
 ///     If the bounded embedding search is exhausted.
@@ -334,7 +335,7 @@ pub(crate) fn symmetric_difference(
 /// ------
 /// CRSMismatchError
 ///     If the operands' CRS or coordinate-epoch metadata differ.
-/// OverflowError
+/// RepresentabilityError
 ///     If no adjacent binary64 assignment preserves the exact result topology.
 /// ResourceLimitError
 ///     If the bounded embedding search is exhausted.
@@ -418,16 +419,22 @@ pub(crate) fn union_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<T
 /// ('Polygon', 2.0)
 #[pyfunction]
 pub(crate) fn coverage_union_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<Typed> {
-    let (metadata, shapes) = pooled_shapes(values)?;
-    if shapes.is_empty() {
-        // A coverage union requires an operand, consistent with `union_all`.
-        return Err(
-            crate::error::Error::from(GeometryErrorKind::EmptyGeometrySequence {
-                operation: "coverage_union_all",
-            })
-            .into(),
-        );
+    enum CoverageSource {
+        Array(PyGeometryArray),
+        Scalar(Shape),
     }
+
+    let (metadata, source) = if let Some(array) = exact_geometry_array(values) {
+        (array.frame.clone(), CoverageSource::Array(array.clone()))
+    } else if let Some(geometry) = exact_geometry(values) {
+        (
+            geometry.frame.clone(),
+            CoverageSource::Scalar(geometry.shape.shape().clone()),
+        )
+    } else {
+        let array = PyGeometryArray::new(values, None, None)?;
+        (array.frame.clone(), CoverageSource::Array(array))
+    };
     let mut metric_scratch = crate::dispatch::MetricScratch::default();
     let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
         .resolve_topology_ctx(&metadata, &mut metric_scratch)?;
@@ -438,10 +445,34 @@ pub(crate) fn coverage_union_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> P
             )
         })
     };
-    let shape = py.detach(move || {
-        let context = crate::geometry::SourceArcContext::new(domain, Some(&metric_access));
-        crate::geometry::coverage_union_topo(&shapes, &context)
-    })?;
+    let shape = py
+        .detach(move || {
+            let shapes = match source {
+                CoverageSource::Array(array) => {
+                    array.present_shapes().map_err(|err| (err, None))?
+                },
+                CoverageSource::Scalar(shape) => vec![shape],
+            };
+            if shapes.is_empty() {
+                // A coverage union requires an operand, consistent with `union_all`.
+                return Err((
+                    crate::error::Error::from(GeometryErrorKind::EmptyGeometrySequence {
+                        operation: "coverage_union_all",
+                    }),
+                    None,
+                ));
+            }
+            let context = crate::geometry::SourceArcContext::new(domain, Some(&metric_access));
+            crate::geometry::coverage_union_topo(&shapes, &context)
+                .map_err(|err| (err, first_non_polygonal_kind(&shapes)))
+        })
+        .map_err(|(err, got)| {
+            let py_err: PyErr = err.into();
+            match got {
+                Some(kind) => note_geometry_type_got(py_err, kind),
+                None => py_err,
+            }
+        })?;
     drop(metric_scratch);
     Ok(Typed(PyGeometry::with_frame(shape, metadata)))
 }
@@ -469,7 +500,7 @@ pub(crate) fn coverage_union_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> P
 ///     pooled linework.
 /// diagnostics : bool
 ///     Return a `PolygonizeResult` containing the pooled polygons and
-///     source-row `Groups` for cut edges, dangles, and invalid rings.
+///     source-row `ListArray` for cut edges, dangles, and invalid rings.
 ///
 /// Returns
 /// -------
@@ -480,7 +511,7 @@ pub(crate) fn coverage_union_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> P
 ///
 /// Raises
 /// ------
-/// OverflowError
+/// RepresentabilityError
 ///     If no adjacent binary64 assignment preserves the exact polygonized output.
 /// ResourceLimitError
 ///     If the bounded embedding search is exhausted.
@@ -624,7 +655,7 @@ pub(crate) fn polygonize_all(
 /// ------
 /// CRSMismatchError
 ///     If the operands' CRS or coordinate-epoch metadata differ.
-/// OverflowError
+/// RepresentabilityError
 ///     If no adjacent binary64 assignment preserves the exact result topology.
 /// ResourceLimitError
 ///     If the bounded embedding search is exhausted.
@@ -670,7 +701,7 @@ pub(crate) fn intersection_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> PyR
 /// ------
 /// CRSMismatchError
 ///     If the operands' CRS or coordinate-epoch metadata differ.
-/// OverflowError
+/// RepresentabilityError
 ///     If no adjacent binary64 assignment preserves the exact result topology.
 /// ResourceLimitError
 ///     If the bounded embedding search is exhausted.
@@ -753,7 +784,9 @@ pub(crate) fn coverage_is_valid(
     let mut metric_scratch = crate::dispatch::MetricScratch::default();
     let (domain, _) = crate::dispatch::MetricResolver::GeographicCarry
         .resolve_topology_ctx(&metadata, &mut metric_scratch)?;
-    Ok(py.detach(move || geometry::coverage_is_valid_with_domain(&shapes, gap_width, domain))?)
+    let non_polygonal = first_non_polygonal_kind(&shapes);
+    py.detach(move || geometry::coverage_is_valid_with_domain(&shapes, gap_width, domain))
+        .map_err(|err| note_coverage_got(err.into(), non_polygonal))
 }
 
 /// Per-row invalid coverage boundary linework.
@@ -807,10 +840,12 @@ pub(crate) fn coverage_invalid_edges(
     let mut metric_scratch = crate::dispatch::MetricScratch::default();
     let (domain, _) = crate::dispatch::MetricResolver::GeographicCarry
         .resolve_topology_ctx(&metadata, &mut metric_scratch)?;
+    let non_polygonal = first_non_polygonal_kind(&shapes);
     let result = match domain {
         geometry::TopologyDomain::Cartesian => {
-            let edges =
-                py.detach(move || geometry::coverage_invalid_edges_cartesian(&shapes, gap_width))?;
+            let edges = py
+                .detach(move || geometry::coverage_invalid_edges_cartesian(&shapes, gap_width))
+                .map_err(|err| note_coverage_got(err.into(), non_polygonal))?;
             let result = PyGeometryArray::from_shapes(edges, metadata)?;
             match source {
                 None => result,
@@ -819,16 +854,18 @@ pub(crate) fn coverage_invalid_edges(
         },
         geometry::TopologyDomain::Geographic(frame) => {
             let missing = source.as_ref().and_then(|array| array.missing().cloned());
-            let finished = py.detach(move || {
-                geometry::coverage_invalid_edges_geographic_finished(
-                    &shapes,
-                    frame,
-                    gap_width,
-                    "coverage_invalid_edges",
-                    metadata,
-                    missing,
-                )
-            })?;
+            let finished = py
+                .detach(move || {
+                    geometry::coverage_invalid_edges_geographic_finished(
+                        &shapes,
+                        frame,
+                        gap_width,
+                        "coverage_invalid_edges",
+                        metadata,
+                        missing,
+                    )
+                })
+                .map_err(|err| note_coverage_got(err.into(), non_polygonal))?;
             PyGeometryArray::from_finished(finished)?
         },
     };
@@ -911,22 +948,25 @@ pub(crate) fn coverage_simplify(
     let mut metric_scratch = crate::dispatch::MetricScratch::default();
     let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
         .resolve_topology_ctx(&metadata, &mut metric_scratch)?;
-    let rows = py.detach(move || {
-        let metric_access = || {
-            metric.geographic_chart_metric()?.ok_or_else(|| {
-                crate::crs::CrsError::invalid(
-                    "geographic coverage simplification requires the operation's CRS metric",
-                )
-            })
-        };
-        geometry::coverage_simplify_with_context(
-            &shapes,
-            tolerance,
-            method,
-            simplify_boundary,
-            &geometry::SourceArcContext::new(domain, Some(&metric_access)),
-        )
-    })?;
+    let non_polygonal = first_non_polygonal_kind(&shapes);
+    let rows = py
+        .detach(move || {
+            let metric_access = || {
+                metric.geographic_chart_metric()?.ok_or_else(|| {
+                    crate::crs::CrsError::invalid(
+                        "geographic coverage simplification requires the operation's CRS metric",
+                    )
+                })
+            };
+            geometry::coverage_simplify_with_context(
+                &shapes,
+                tolerance,
+                method,
+                simplify_boundary,
+                &geometry::SourceArcContext::new(domain, Some(&metric_access)),
+            )
+        })
+        .map_err(|err| note_coverage_got(err.into(), non_polygonal))?;
     let result = PyGeometryArray::from_shapes(rows, metadata)?;
     Ok(match source {
         None => result,
@@ -978,7 +1018,7 @@ pub(crate) fn coverage_simplify(
 ///     If a row is not a `Polygon` or `MultiPolygon`.
 /// GeometryError
 ///     If ``grid_size`` or ``gap_width`` is negative or non-finite.
-/// OverflowError
+/// RepresentabilityError
 ///     If no adjacent binary64 assignment preserves the exact cleaned coverage.
 /// ResourceLimitError
 ///     If the bounded embedding search is exhausted.
@@ -1017,24 +1057,27 @@ pub(crate) fn coverage_clean(
     let mut metric_scratch = crate::dispatch::MetricScratch::default();
     let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
         .resolve_topology_ctx(&metadata, &mut metric_scratch)?;
+    let non_polygonal = first_non_polygonal_kind(&shapes);
     let output_frame = metadata.clone();
-    let output = py.detach(move || {
-        let metric_access = || {
-            metric.geographic_chart_metric()?.ok_or_else(|| {
-                crate::crs::CrsError::invalid(
-                    "geographic coverage_clean source ordinates require the operation's CRS metric",
-                )
-            })
-        };
-        geometry::coverage_clean_output(
-            &shapes,
-            grid_size,
-            gap_width,
-            overlap_rule,
-            &crate::geometry::SourceArcContext::new(domain, Some(&metric_access)),
-            output_frame,
-        )
-    })?;
+    let output = py
+        .detach(move || {
+            let metric_access = || {
+                metric.geographic_chart_metric()?.ok_or_else(|| {
+                    crate::crs::CrsError::invalid(
+                        "geographic coverage_clean source ordinates require the operation's CRS metric",
+                    )
+                })
+            };
+            geometry::coverage_clean_output(
+                &shapes,
+                grid_size,
+                gap_width,
+                overlap_rule,
+                &crate::geometry::SourceArcContext::new(domain, Some(&metric_access)),
+                output_frame,
+            )
+        })
+        .map_err(|err| note_coverage_got(err.into(), non_polygonal))?;
     let result = match output {
         geometry::CoverageCleanOutput::Shapes(rows) => {
             PyGeometryArray::from_shapes(rows, metadata)?
@@ -1047,6 +1090,27 @@ pub(crate) fn coverage_clean(
         None => result,
         Some(array) => array.scatter_present_result(result)?,
     })
+}
+
+fn first_non_polygonal_kind(shapes: &[Shape]) -> Option<&'static str> {
+    shapes.iter().find_map(|shape| match shape {
+        Shape::Polygon(_)
+        | Shape::MultiPolygon(_)
+        | Shape::Empty(GeometryKind::Polygon | GeometryKind::MultiPolygon, ..) => None,
+        other @ (Shape::Point(_)
+        | Shape::MultiPoint(_)
+        | Shape::LineString(_)
+        | Shape::MultiLineString(_)
+        | Shape::GeometryCollection(_)
+        | Shape::Empty(..)) => Some(other.geometry_type()),
+    })
+}
+
+fn note_coverage_got(err: PyErr, got: Option<&'static str>) -> PyErr {
+    match got {
+        Some(kind) => note_geometry_type_got(err, kind),
+        None => err,
+    }
 }
 
 /// Resolve a coverage `values` argument for scatter-producing operations: the

@@ -615,12 +615,12 @@ def test_repair_uses_exact_source_occurrence_winding() -> None:
 
     retraced = gm.from_wkt(
         'POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0, 2 0, 2 2, 0 2, 0 0))'
-    ).repair()
+    ).make_valid()
     assert retraced.to_wkt() == 'POLYGON EMPTY'
     for inner in ('1 1, 1 3, 3 3, 3 1, 1 1', '1 1, 3 1, 3 3, 1 3, 1 1'):
         keyhole = gm.from_wkt(
             f'POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0, {inner}, 0 0))'
-        ).repair()
+        ).make_valid()
         assert keyhole.area == pytest.approx(12.0)
     one_cross_bowtie = [(0, 0), (4, 4), (0, 4), (4, 0)]
     doubled_to_polygon = [
@@ -655,14 +655,14 @@ def test_repair_uses_exact_source_occurrence_winding() -> None:
     }
     for name, coords in cases.items():
         geom = gm.Polygon(coords)
-        ours = geom.repair()
+        ours = geom.make_valid()
         assert ours.is_valid, name
         if name not in {'doubled_bowtie', 'doubled_to_polygon'}:
             want = shapely.make_valid(shapely.from_wkt(geom.to_wkt()))
             assert ours.area == pytest.approx(want.area, abs=1e-09), name
 
-    assert gm.Polygon(cases['doubled_bowtie']).repair().is_empty
-    assert gm.Polygon(cases['doubled_to_polygon']).repair().is_empty
+    assert gm.Polygon(cases['doubled_bowtie']).make_valid().is_empty
+    assert gm.Polygon(cases['doubled_to_polygon']).make_valid().is_empty
 
 
 def test_minimum_clearance_line_matches_shapely_oracle() -> None:

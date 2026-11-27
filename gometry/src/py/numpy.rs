@@ -27,12 +27,13 @@ pub(crate) fn require_aligned_numpy<'py, T: Element>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = value.py();
-    let kwargs = pyo3::types::PyDict::new(py);
-    kwargs.set_item("dtype", T::get_dtype(py))?;
     // A subclass's copy hook may return its original unaligned storage.
-    kwargs.set_item("requirements", ["A", "E"])?;
+    let kwargs = pyo3_extra::dict!(py, {
+        "dtype" => T::get_dtype(py),
+        "requirements" => ["A", "E"],
+    });
     numpy_module(py)?
-        .getattr("require")?
+        .getattr(pyo3::intern!(py, "require"))?
         .call((value,), Some(&kwargs))
 }
 

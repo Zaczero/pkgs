@@ -9,7 +9,7 @@ import pytest
 
 
 def test_collapse_policy_distinguishes_grid_loss_from_spatial_exclusion() -> None:
-    frame = gm.TileFrame((0, 0, 16, 16), crs=None)
+    frame = gm.TileBounds((0, 0, 16, 16), crs=None)
     collapsed = gm.Features([gm.LineString([(1.1, 15), (1.4, 15)])])
     assert (
         len(gm.mvt_prepare(collapsed, frame=frame, extent=16, buffer=0).features) == 0
@@ -24,7 +24,7 @@ def test_collapse_policy_distinguishes_grid_loss_from_spatial_exclusion() -> Non
 
 
 def test_collapse_policy_ignores_a_hole_outside_the_clipping_rectangle() -> None:
-    frame = gm.TileFrame((0, 0, 16, 16), crs=None)
+    frame = gm.TileBounds((0, 0, 16, 16), crs=None)
     polygon = gm.from_wkt(
         'POLYGON ((-3 19,19 19,19 -3,-3 -3,-3 19),'
         '(16.1 15,16.1 14.8,16.4 14.8,16.4 15,16.1 15))'
@@ -43,7 +43,7 @@ def test_large_buffer_does_not_reject_geometry_excluded_by_the_final_clip() -> N
         (boundary + 4, -boundary - 4),
         (boundary - 2, -boundary - 4),
     ])
-    frame = gm.TileFrame((0, -1, 1, 0), crs=None)
+    frame = gm.TileBounds((0, -1, 1, 0), crs=None)
     layer = gm.mvt_prepare(
         gm.Features([polygon]), frame=frame, extent=1, buffer=boundary
     )
@@ -51,7 +51,7 @@ def test_large_buffer_does_not_reject_geometry_excluded_by_the_final_clip() -> N
 
 
 def test_z_loss_requires_permission() -> None:
-    frame = gm.TileFrame((0, 0, 8, 8), crs=None)
+    frame = gm.TileBounds((0, 0, 8, 8), crs=None)
     features = gm.Features([gm.Point(2, 3, z=7)], ids=[0])
     with pytest.raises(gm.InvalidGeometryError):
         gm.mvt_prepare(features, frame=frame)
@@ -61,7 +61,7 @@ def test_z_loss_requires_permission() -> None:
 
 
 def test_grid_merging_polygon_components_keeps_one_valid_feature() -> None:
-    frame = gm.TileFrame((0, 0, 8, 8), crs=None)
+    frame = gm.TileBounds((0, 0, 8, 8), crs=None)
     geometry = gm.from_wkt(
         'MULTIPOLYGON (((0.1 0.1,2.1 0.1,2.1 2.1,0.1 2.1,0.1 0.1)),'
         '((2.2 0.1,4.2 0.1,4.2 2.1,2.2 2.1,2.2 0.1)))'
@@ -76,7 +76,7 @@ def test_grid_merging_polygon_components_keeps_one_valid_feature() -> None:
 
 @pytest.mark.parametrize('method', ['vw', 'dp'])
 def test_simplification_preserves_the_entire_boundary_trace(method: str) -> None:
-    frame = gm.TileFrame((0, 0, 16, 16), crs=None)
+    frame = gm.TileBounds((0, 0, 16, 16), crs=None)
     features = gm.Features([gm.LineString([(16, 12), (10, 10), (10, 6), (16, 4)])])
     layer = gm.mvt_prepare(
         features, frame=frame, extent=16, buffer=0, tolerance=100, method=method

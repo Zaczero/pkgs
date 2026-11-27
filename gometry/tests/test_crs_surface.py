@@ -251,12 +251,12 @@ def test_crs_transform_bounds_accepts_one_dimensional_numpy_float_array() -> Non
 
 def test_raw_transform_accepts_equivalent_crs_definitions() -> None:
     wkt = gm.CRS(4326).to_wkt()
-    int_matrix = gm.crs_transform(4326, 3857, [10.0], [50.0])
-    str_matrix = gm.crs_transform('EPSG:4326', 'EPSG:3857', [10.0], [50.0])
-    wkt_matrix = gm.crs_transform(wkt, 3857, [10.0], [50.0])
-    by_int = [int_matrix[:, 0].tolist(), int_matrix[:, 1].tolist()]
-    by_str = [str_matrix[:, 0].tolist(), str_matrix[:, 1].tolist()]
-    by_wkt = [wkt_matrix[:, 0].tolist(), wkt_matrix[:, 1].tolist()]
+    int_xs, int_ys = gm.crs_transform(4326, 3857, [10.0], [50.0])
+    str_xs, str_ys = gm.crs_transform('EPSG:4326', 'EPSG:3857', [10.0], [50.0])
+    wkt_xs, wkt_ys = gm.crs_transform(wkt, 3857, [10.0], [50.0])
+    by_int = [int_xs.tolist(), int_ys.tolist()]
+    by_str = [str_xs.tolist(), str_ys.tolist()]
+    by_wkt = [wkt_xs.tolist(), wkt_ys.tolist()]
     assert by_int == by_str == by_wkt
     assert gm.crs_transform_bounds(
         4326, 3857, (0.0, 0.0, 1.0, 1.0)

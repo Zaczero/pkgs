@@ -428,7 +428,7 @@ impl PySpatialIndex {
     /// Topological predicates use `'intersects'` when `predicate` is omitted;
     /// `'dwithin'` requires an explicit predicate and distance. Use
     /// candidates for a bounding-box-only prefilter. A single geometry
-    /// returns an int64 ndarray; arrays and iterables return Groups, with one
+    /// returns an int64 ndarray; arrays and iterables return ListArray, with one
     /// id row per input row.
     ///
     /// Parameters
@@ -451,9 +451,9 @@ impl PySpatialIndex {
     ///
     /// Returns
     /// -------
-    /// int64 numpy.ndarray or Groups
+    /// int64 numpy.ndarray or ListArray
     ///     Matching index handles (row ids). A scalar query returns a read-only
-    ///     ``int64`` ndarray of handles; an array query returns ``Groups`` of
+    ///     ``int64`` ndarray of handles; an array query returns ``ListArray`` of
     ///     handles, one row per query row. Missing queries yield ``None`` rows,
     ///     while present queries with no matches yield empty groups. Each result
     ///     is in ascending source-row order.
@@ -628,7 +628,7 @@ impl PySpatialIndex {
     /// evaluate it as ``predicate(query_geometry, indexed_geometry)``.
     ///
     /// A single geometry returns an `int64` ndarray; arrays and iterables
-    /// return `Groups` — one candidate row per input row.
+    /// return `ListArray` — one candidate row per input row.
     ///
     /// Parameters
     /// ----------
@@ -644,7 +644,7 @@ impl PySpatialIndex {
     ///
     /// Returns
     /// -------
-    /// int64 numpy.ndarray or Groups
+    /// int64 numpy.ndarray or ListArray
     ///     Source-row handles in ascending order.
     ///
     /// Raises
@@ -711,9 +711,9 @@ impl PySpatialIndex {
     ///
     /// Returns
     /// -------
-    /// int64 numpy.ndarray, Groups, or tuple
+    /// int64 numpy.ndarray, ListArray, or tuple
     ///     The nearest handles — an `int64` ndarray for a scalar query,
-    ///     CSR `Groups` for an array query. With ``return_distance=True``,
+    ///     CSR `ListArray` for an array query. With ``return_distance=True``,
     ///     plain tuple field order is ``(indices, distances)`` for a scalar
     ///     query or ``(matches, distances)`` for an array query (distances
     ///     parallel to ``matches.values``).
@@ -853,6 +853,13 @@ impl PySpatialIndex {
     /// -------
     /// bool
     ///     Whether a live geometry was removed.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If ``handle`` is not an integer (or is ``bool``).
+    /// GeometryError
+    ///     If ``handle`` is negative or overflows the handle range.
     ///
     /// Examples
     /// --------

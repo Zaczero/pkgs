@@ -875,10 +875,10 @@ def test_web_mercator_preserves_exact_signed_zero(zero: float) -> None:
     assert _f64_bits(inverse[1]) == expected_bits
     round_trip = gm.crs_transform(3857, 4326, *forward)
     assert _f64_bits(round_trip[1]) == expected_bits
-    forward_batch = gm.crs_transform(4326, 3857, [10.0], [zero])
-    assert _f64_bits(float(forward_batch[0, 1])) == expected_bits
-    inverse_batch = gm.crs_transform(3857, 4326, [10.0], [zero])
-    assert _f64_bits(float(inverse_batch[0, 1])) == expected_bits
+    _, forward_batch_y = gm.crs_transform(4326, 3857, [10.0], [zero])
+    assert _f64_bits(float(forward_batch_y[0])) == expected_bits
+    _, inverse_batch_y = gm.crs_transform(3857, 4326, [10.0], [zero])
+    assert _f64_bits(float(inverse_batch_y[0])) == expected_bits
 
 
 def test_web_mercator_nonzero_formula_matches_stable_evaluation() -> None:

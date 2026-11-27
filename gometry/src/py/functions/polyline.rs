@@ -14,13 +14,13 @@ use crate::geographic::lonlat::{MAX_LATITUDE, MAX_LONGITUDE, MIN_LATITUDE, MIN_L
 use crate::geometry::{
     CoordSeq, CoordSeqBuilder, CoordinateAxes, GeometryKind, LineSeq, Point, storage,
 };
-use crate::py::errors::{InvalidGeometryError, ParseError};
+use crate::py::errors::InvalidGeometryError;
 use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
 use crate::py::{errors, support};
 use crate::{
     CRSError, Coordinates, Crs, GeometryError, PyGeometry, PyGeometryArray, PyTypeError, Shape,
-    Typed, Wgs84DefaultCrs, coordinate_epoch_option, geometry_type_err, guard_epoch_frame,
-    is_wgs84_family_crs, note_array_row,
+    Typed, Wgs84DefaultCrs, coordinate_epoch_option, guard_epoch_frame, is_wgs84_family_crs,
+    note_array_row,
 };
 
 /// Decimal digits kept per ordinate; 5 is the classic default, 6 the
@@ -120,8 +120,10 @@ fn encode_shape(shape: &Shape, factor: f64) -> PyResult<String> {
         | Shape::Polygon(_)
         | Shape::MultiPolygon(_)
         | Shape::GeometryCollection(_)
-        | Shape::Empty(..) => Err(geometry_type_err(
+        | Shape::Empty(..) => Err(errors::geometry_type_err_with(
             "to_polyline requires a LineString or Point",
+            "LineString or Point",
+            Some(shape.geometry_type()),
         )),
     }
 }
@@ -132,35 +134,54 @@ fn decode_line(data: &str, factor: f64) -> PyResult<CoordSeq> {
     // Each vertex needs at least one byte for latitude and one for longitude.
     let capacity = (data.len() / 2).max(2);
     let mut builder = CoordSeqBuilder::with_capacity(CoordinateAxes::XY, capacity);
-    let mut bytes = data.bytes();
+    let mut pos = 0_usize;
+    let bytes = data.as_bytes();
     let (mut lat, mut lon) = (0_i64, 0_i64);
     // Hoist constant domain bounds once for the whole stream.
     let lat_bound = (90.0 * factor) as i64;
     let lon_bound = (180.0 * factor) as i64;
-    let out_of_domain =
-        || ParseError::new_err("polyline coordinate is outside the longitude/latitude domain");
+    let out_of_domain = |offset: usize| {
+        errors::parse_error_at(
+            "polyline coordinate is outside the longitude/latitude domain",
+            crate::error::ParseFormat::Polyline,
+            offset,
+        )
+    };
     loop {
-        let Some(delta_lat) = decode_value(&mut bytes, data)? else {
+        let pair_start = pos;
+        let Some(delta_lat) = decode_value(bytes, &mut pos, data)? else {
             break;
         };
-        let Some(delta_lon) = decode_value(&mut bytes, data)? else {
-            return Err(ParseError::new_err(
+        let Some(delta_lon) = decode_value(bytes, &mut pos, data)? else {
+            return Err(errors::parse_error_at(
                 "polyline data ended between a latitude and its longitude",
+                crate::error::ParseFormat::Polyline,
+                pos,
             ));
         };
         // The accumulated scaled coordinates must stay in the WGS84 domain
         // — the output is tagged OGC:CRS84, so a wrapped or absurd stream
         // is malformed input, not data.
-        lat = lat.checked_add(delta_lat).ok_or_else(out_of_domain)?;
-        lon = lon.checked_add(delta_lon).ok_or_else(out_of_domain)?;
+        lat = lat
+            .checked_add(delta_lat)
+            .ok_or_else(|| out_of_domain(pair_start))?;
+        lon = lon
+            .checked_add(delta_lon)
+            .ok_or_else(|| out_of_domain(pair_start))?;
         if lat.abs() > lat_bound || lon.abs() > lon_bound {
-            return Err(out_of_domain());
+            return Err(out_of_domain(pair_start));
         }
         let x = lon as f64 / factor;
         let y = lat as f64 / factor;
         // Point::new validates finiteness; polyline domain gates above keep
         // values finite, so the builder path matches the prior error surface.
-        Point::new(x, y).map_err(|error| ParseError::new_err(error.to_string()))?;
+        Point::new(x, y).map_err(|error| {
+            errors::parse_error_at(
+                error.to_string(),
+                crate::error::ParseFormat::Polyline,
+                pair_start,
+            )
+        })?;
         builder.push_xyzm(x, y, None, None);
     }
     builder.finish().map_err(PyErr::from)
@@ -213,28 +234,42 @@ fn python_str_repr(value: &str) -> String {
 }
 
 /// One zig-zag value from the byte stream; `None` at clean end-of-input.
-fn decode_value(bytes: &mut std::str::Bytes<'_>, source: &str) -> PyResult<Option<i64>> {
+fn decode_value(bytes: &[u8], pos: &mut usize, source: &str) -> PyResult<Option<i64>> {
     let mut bits = 0_i64;
     let mut shift = 0_u32;
     loop {
         // Reject before applying: a chunk at bit 60+ could wrap the
         // accumulator through the sign bit.
         if shift >= 60 {
-            return Err(ParseError::new_err("polyline value overflows"));
+            return Err(errors::parse_error_at(
+                "polyline value overflows",
+                crate::error::ParseFormat::Polyline,
+                *pos,
+            ));
         }
-        let Some(byte) = bytes.next() else {
+        let Some(&byte) = bytes.get(*pos) else {
             return if shift == 0 {
                 Ok(None)
             } else {
-                Err(ParseError::new_err("polyline data ends mid-value"))
+                Err(errors::parse_error_at(
+                    "polyline data ends mid-value",
+                    crate::error::ParseFormat::Polyline,
+                    *pos,
+                ))
             };
         };
+        let byte_pos = *pos;
+        *pos = pos.wrapping_add(1);
         let Some(chunk) = byte.checked_sub(63).filter(|chunk| *chunk < 0x40) else {
-            return Err(ParseError::new_err(format!(
-                "invalid polyline character {} in {}",
-                python_char_repr(byte),
-                python_str_repr(source),
-            )));
+            return Err(errors::parse_error_at(
+                format!(
+                    "invalid polyline character {} in {}",
+                    python_char_repr(byte),
+                    python_str_repr(source),
+                ),
+                crate::error::ParseFormat::Polyline,
+                byte_pos,
+            ));
         };
         bits |= i64::from(chunk & 0x1F) << shift;
         shift = shift.wrapping_add(5);

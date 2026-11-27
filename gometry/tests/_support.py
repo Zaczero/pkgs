@@ -251,7 +251,7 @@ def ndarray_values(array: Any, dtype: npt.DTypeLike) -> Any:
 def ids(array: Any) -> list[int] | list[list[int] | None]:
     import gometry as gm
 
-    if isinstance(array, gm.Groups):
+    if isinstance(array, gm.ListArray):
         raw = ndarray_lane(array.values, np.int64)
         offsets = ndarray_lane(array.offsets, np.int64)
         assert offsets[0] == 0
@@ -299,7 +299,7 @@ def canon(value: object) -> object:
     if isinstance(value, gm.Geometry):
         return (value).to_wkt(drop_epoch=True)
     if isinstance(value, gm.ValidationReport):
-        return (value.valid, value.reason)
+        return (value.is_valid, value.reason)
     if isinstance(value, gm.GeometryArray):
         return [(g).to_wkt(drop_epoch=True) for g in value]
     if isinstance(value, np.ndarray):

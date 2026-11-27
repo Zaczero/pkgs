@@ -459,7 +459,7 @@ fn arrow_column(py: Python<'_>, chunks: &Bound<'_, PyTuple>) -> PyResult<Py<Owne
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<OwnedArrowColumn>()?;
-    module.add_function(wrap_pyfunction!(arrow_column, module)?)?;
+    pyo3_extra::add_classes!(module; OwnedArrowColumn);
+    pyo3_extra::add_functions!(module; arrow_column);
     Ok(())
 }

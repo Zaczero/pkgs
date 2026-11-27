@@ -207,8 +207,12 @@ impl PyCrs {
     /// -------
     /// CrsEllipsoidInfo or None
     #[getter]
-    fn ellipsoid(&self, py: Python<'_>) -> PyResult<Option<crs::EllipsoidInfo>> {
-        Ok(self.cached_info(py)?.ellipsoid.clone())
+    fn ellipsoid<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, pyo3::types::PyDict>>> {
+        self.cached_info(py)?
+            .ellipsoid
+            .as_ref()
+            .map(|ellipsoid| super::py_crs::ellipsoid_info_to_dict(py, ellipsoid))
+            .transpose()
     }
 
     /// Geodetic datum as a dict, or ``None``.
@@ -266,6 +270,13 @@ impl PyCrs {
     /// Returns
     /// -------
     /// bool
+    ///
+    /// Raises
+    /// ------
+    /// CRSError
+    ///     If ``other`` is not a recognized CRS.
+    /// GeometryError
+    ///     If ``mode`` is not ``'ignore_axis_order'`` or ``'exact'``.
     ///
     /// Examples
     /// --------

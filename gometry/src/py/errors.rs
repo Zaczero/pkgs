@@ -50,6 +50,12 @@ create_exception!(
 );
 create_exception!(
     gometry,
+    RepresentabilityError,
+    PyOverflowError,
+    "An exact geometric result cannot be represented in binary64."
+);
+create_exception!(
+    gometry,
     InvalidGeometryError,
     GeometryError,
     "A geometry violates a structural or numeric rule."
@@ -91,11 +97,95 @@ pub(crate) fn geometry_type_err(message: impl Into<String>) -> PyErr {
     GeometryTypeError::new_err(message.into())
 }
 
-fn geometry_type_err_with_expected(message: String, expected: &'static str) -> PyErr {
+/// Raise `GeometryTypeError` carrying structured `expected` and `got` kinds.
+pub(crate) fn geometry_type_err_with(
+    message: impl Into<String>,
+    expected: &'static str,
+    got: Option<&str>,
+) -> PyErr {
     with_attrs(geometry_type_err(message), &[
         ("expected", Attr::Str(expected)),
-        ("got", Attr::OptionalStr(None)),
+        ("got", Attr::OptionalStr(got)),
     ])
+}
+
+/// Populate `GeometryTypeError.got` when an upstream core kernel raised a
+/// wrong-kind error without access to the Python receiver's concrete kind.
+pub(crate) fn note_geometry_type_got(err: PyErr, got: &str) -> PyErr {
+    Python::attach(|py| {
+        if err.is_instance_of::<GeometryTypeError>(py) {
+            let value = err.value(py);
+            let missing_got = value.getattr("got").map_or(true, |attr| attr.is_none());
+            if missing_got {
+                drop(value.setattr("got", got));
+            }
+        }
+    });
+    err
+}
+
+/// Populate `GeometryTypeError.got` from a scalar `PyGeometry` receiver.
+pub(crate) fn note_scalar_geometry_type_got(err: PyErr, geom: &crate::PyGeometry) -> PyErr {
+    note_geometry_type_got(err, geom.shape.shape().geometry_type())
+}
+
+/// Populate `GeometryTypeError.got` from a `PyGeometryArray` receiver using
+/// the error's `.row` attribute when present (or the first present row when
+/// the error applies to a homogeneous array).
+pub(crate) fn note_array_geometry_type_got(err: PyErr, array: &crate::PyGeometryArray) -> PyErr {
+    Python::attach(|py| {
+        if !err.is_instance_of::<GeometryTypeError>(py) {
+            return;
+        }
+        let value = err.value(py);
+        let missing_got = value.getattr("got").map_or(true, |attr| attr.is_none());
+        if !missing_got {
+            return;
+        }
+        let row_index = value
+            .getattr("row")
+            .ok()
+            .and_then(|attr| attr.extract::<usize>().ok());
+        let mut rows = array.row_operation();
+        let kind = row_index
+            .and_then(|idx| rows.present_row_at(idx))
+            .map(|row| row.row().kind().geometry_type())
+            .or_else(|| {
+                (0..array.len())
+                    .find_map(|idx| rows.present_row_at(idx))
+                    .map(|row| row.row().kind().geometry_type())
+            });
+        if let Some(kind) = kind {
+            drop(value.setattr("got", kind));
+        }
+    });
+    err
+}
+
+/// Raise `GeometryError` tagged with a stable machine-readable `.code`.
+pub(crate) fn geometry_error_with_code(message: impl Into<String>, code: &'static str) -> PyErr {
+    with_attrs(GeometryError::new_err(message.into()), &[(
+        "code",
+        Attr::Str(code),
+    )])
+}
+
+/// Raise `ResourceLimitError` carrying its structured budget attributes.
+pub(crate) fn resource_limit_error(
+    message: impl Into<String>,
+    code: &'static str,
+    parameter: &'static str,
+    limit: usize,
+) -> PyErr {
+    with_attrs(ResourceLimitError::new_err(message.into()), &[
+        ("code", Attr::Str(code)),
+        ("parameter", Attr::Str(parameter)),
+        ("limit", Attr::Count(limit)),
+    ])
+}
+
+fn geometry_type_err_with_expected(message: String, expected: &'static str) -> PyErr {
+    geometry_type_err_with(message, expected, None)
 }
 
 /// A boundary parameter error carrying its public parameter name. Token
@@ -190,6 +280,17 @@ pub(crate) fn parse_error(message: impl Into<String>, format: ParseFormat) -> Py
         "format",
         Attr::Str(format.label()),
     )])
+}
+
+pub(crate) fn parse_error_at(
+    message: impl Into<String>,
+    format: ParseFormat,
+    position: usize,
+) -> PyErr {
+    with_attrs(ParseError::new_err(message.into()), &[
+        ("format", Attr::Str(format.label())),
+        ("position", Attr::Count(position)),
+    ])
 }
 
 /// Own the Python projection of a geometry validity issue.  Callers pass the
@@ -415,7 +516,7 @@ impl From<Error> for PyErr {
                 | G::ExactGlobalFace { .. } => PyRuntimeError::new_err(message),
                 G::UnrepresentableOutput { operation, .. }
                 | G::ExactEmbeddingUnrepresentable { operation, .. } => {
-                    with_attrs(PyOverflowError::new_err(message), &[
+                    with_attrs(RepresentabilityError::new_err(message), &[
                         ("code", Attr::Str("output_unrepresentable")),
                         ("operation", Attr::Str(operation)),
                     ])
@@ -481,17 +582,16 @@ impl From<Error> for PyErr {
                 // Every other CRS failure → CRSError.
                 C::VerticalUnits { crs, .. }
                 | C::MetricUnits { crs, .. }
-                | C::GeodesicUnits { crs, .. } => {
+                | C::GeodesicUnits { crs, .. }
+                | C::Create { crs, .. }
+                | C::Export { crs, .. }
+                | C::Identify { crs, .. } => {
                     with_attrs(CRSError::new_err(message), &[("crs", Attr::Str(crs))])
                 },
                 C::GeodesicExponentOverflow => {
                     unreachable!("exponent overflow is handled before formatting")
                 },
-                C::Create { .. }
-                | C::Export { .. }
-                | C::Identify { .. }
-                | C::EmptyGeometry
-                | C::Message(_) => CRSError::new_err(message),
+                C::EmptyGeometry | C::Message(_) => CRSError::new_err(message),
             },
             // Malformed serialized input → ParseError, regardless of format
             // (`e.format` names which codec rejected it).
@@ -568,6 +668,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add("GeometryTypeError", py.get_type::<GeometryTypeError>())?;
     m.add("ResourceLimitError", py.get_type::<ResourceLimitError>())?;
+    m.add(
+        "RepresentabilityError",
+        py.get_type::<RepresentabilityError>(),
+    )?;
     m.add("CRSError", py.get_type::<CRSError>())?;
     m.add("CRSMismatchError", py.get_type::<CRSMismatchError>())?;
     m.add("TransformError", py.get_type::<TransformError>())?;
@@ -577,7 +681,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // raised errors set real values per instance (`with_attrs`); hand-built
     // instances read None instead of AttributeError.
     let geometry = py.get_type::<GeometryError>();
-    geometry.setattr("category", py.None())?;
     geometry.setattr("param", py.None())?;
     geometry.setattr("value", py.None())?;
     geometry.setattr("code", py.None())?;
@@ -585,6 +688,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     for name in ["code", "operation", "parameter", "produced", "limit"] {
         resource_limit.setattr(name, py.None())?;
     }
+    let representability = py.get_type::<RepresentabilityError>();
+    representability.setattr("code", py.None())?;
+    representability.setattr("operation", py.None())?;
     py.get_type::<CRSError>().setattr("crs", py.None())?;
     py.get_type::<InvalidGeometryError>()
         .setattr("operation", py.None())?;
@@ -615,7 +721,7 @@ mod tests {
     use pyo3::exceptions::{PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
     use pyo3::prelude::*;
 
-    use super::{GeometryError, ResourceLimitError, native_overflow_error};
+    use super::{GeometryError, RepresentabilityError, ResourceLimitError, native_overflow_error};
     use crate::error::{Error, ResourceError};
     use crate::geometry::GeometryErrorKind;
 
@@ -778,6 +884,7 @@ mod tests {
             for (kind, code, operation, message_part) in cases {
                 let error: PyErr = Error::from(kind).into();
                 if code == "output_unrepresentable" {
+                    assert!(error.is_instance_of::<RepresentabilityError>(py));
                     assert!(error.is_instance_of::<PyOverflowError>(py));
                 } else {
                     assert!(error.is_instance_of::<ResourceLimitError>(py));

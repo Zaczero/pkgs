@@ -16,7 +16,7 @@ from gometry import _lib
 from tests._support import floats, ids, pair_rows
 
 
-def match_rows(matches: gm.Groups) -> list[list[int] | None]:
+def match_rows(matches: gm.ListArray) -> list[list[int] | None]:
     return [None if row is None else row.tolist() for row in matches]
 
 

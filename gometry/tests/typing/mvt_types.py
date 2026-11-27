@@ -20,11 +20,11 @@ def local_results(payload: bytes) -> None:
 def prepared_source(features: gm.Features) -> None:
     source = gm.MVTSource(features, extent=4096, tolerance=0)
     tile = gm.Tile(x=0, y=0, zoom=0)
-    frame = gm.TileFrame((0, 0, 1, 1), crs=None)
+    frame = gm.TileBounds((0, 0, 1, 1), crs=None)
     assert_type(gm.mvt_prepare(source, tile=tile), gm.MVTLayer)
     assert_type(gm.mvt_prepare(features, frame=frame, method='dp'), gm.MVTLayer)
     assert_type(gm.to_mvt(source, layer='places', tile=tile), bytes)
-    assert_type(gm.mvt_query_regions(frame=frame), tuple[gm.TileFrame, ...])
+    assert_type(gm.mvt_query_regions(frame=frame), tuple[gm.TileBounds, ...])
     assert_type(
         gm.mvt_tiles({'places': source}, tiles=[tile]),
         Generator[tuple[gm.Tile, bytes], None, None],

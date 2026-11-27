@@ -292,8 +292,12 @@ def to_geoparquet(
     ------
     ModuleNotFoundError
         If pyarrow is not installed.
+    TypeError
+        If ``attributes`` is supplied with ``Features`` or has an unsupported
+        type.
     GeometryError
-        If attributes are misaligned or native encoding is not possible.
+        If attributes are misaligned, clash with the geometry column, or native
+        encoding is not possible.
     """
     pa = _pyarrow()
     from gometry._types import Features
@@ -772,7 +776,7 @@ def _validate_declared_geometry_columns(
         try:
             layout = _admit_geometry_storage(field.type, encoding, name, declaration)
         except GeometryError as error:
-            if getattr(error, 'category', None) != 'layout':
+            if getattr(error, 'code', None) != 'geoparquet_layout':
                 raise
             raise _layout_error(
                 f'column {name!r} encoding {encoding!r} does not match physical storage'
@@ -922,6 +926,12 @@ def from_geoparquet(
     ------
     ModuleNotFoundError
         If pyarrow is not installed.
+    TypeError
+        If unsupported read options, ``geometry``, ``id_column``, or
+        ``row_groups`` have an invalid type.
+    GeometryError
+        If column names are duplicated, the selected ``id_column`` is missing
+        or names a geometry column, or ``bbox`` is invalid.
     ParseError
         If declarations are malformed or inconsistent, or edge interpolation is
         incompatible with gometry's straight source-chart edges. Native Parquet
@@ -1019,13 +1029,15 @@ def from_geoparquet(
                 try:
                     id_column = encoded_id.decode('utf-8')
                 except UnicodeDecodeError as error:
-                    raise ValueError('invalid feature ID column metadata') from error
+                    raise _metadata_error(
+                        'invalid feature ID column metadata'
+                    ) from error
         if id_column is not None and not isinstance(id_column, str):
             raise TypeError('id_column must be a column name or None')
         if id_column is not None and (
             id_column not in schema.names or id_column in geometry_metadata
         ):
-            raise ValueError(
+            raise GeometryError(
                 f'feature ID column {id_column!r} is missing or is geometry'
             )
         column_metadata, encoding, crs, epoch = _validate_column_metadata(

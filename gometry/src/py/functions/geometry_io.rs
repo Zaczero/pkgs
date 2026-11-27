@@ -9,7 +9,7 @@ mod from;
 mod geojson;
 mod pickle;
 
-pub(crate) use feature::{to_feature, to_feature_collection};
+pub(crate) use feature::{_to_feature, _to_feature_collection};
 pub(crate) use from::{from_wkb, from_wkt};
 pub(crate) use geojson::from_geojson;
 pub(crate) use pickle::{

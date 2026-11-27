@@ -76,6 +76,7 @@ dev = [
   "pygeohash>=3.5.1",
   "pymdown-extensions>=10.7",
   "pyo3stubs",
+  "ruff",
   "types-geopandas",
 ]
 

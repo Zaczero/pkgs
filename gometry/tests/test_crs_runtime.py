@@ -403,7 +403,7 @@ def test_crs_runtime_spherical_tmerc_witness_edge_scales_smoothly() -> None:
         t1 = center + half_width
         edge = [(start[0] + t * delta_lon, start[1] + t * delta_lat) for t in (t0, t1)]
         middle = (start[0] + center * delta_lon, start[1] + center * delta_lat)
-        transformed = gm.crs_transform(
+        transformed_x, transformed_y = gm.crs_transform(
             source,
             target,
             [point[0] for point in edge],
@@ -428,8 +428,8 @@ def test_crs_runtime_spherical_tmerc_witness_edge_scales_smoothly() -> None:
             for factors in local_scales
         )
         image_separation = math.hypot(
-            float(transformed[1][0] - transformed[0][0]),
-            float(transformed[1][1] - transformed[0][1]),
+            float(transformed_x[1] - transformed_x[0]),
+            float(transformed_y[1] - transformed_y[0]),
         )
 
         assert image_separation >= 0.5 * source_length * local_scale

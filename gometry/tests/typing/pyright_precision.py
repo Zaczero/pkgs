@@ -100,5 +100,5 @@ if TYPE_CHECKING:
     ) -> None:
         assert_type(
             cells.children(),
-            gm.Groups[gm.CellArray[gm.H3Cell] | None],
+            gm.ListArray[gm.CellArray[gm.H3Cell] | None],
         )

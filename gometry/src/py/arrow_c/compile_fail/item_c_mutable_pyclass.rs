@@ -26,7 +26,7 @@ mod frozen_i64_bound;
 
 use frozen_i64_bound::{ImmutableI64Owner, frozen_i64_owner, require_immutable_i64_owner};
 
-/// Proven owner — implements the production seal (same shape as `Groups`).
+/// Proven owner — implements the production seal (same shape as `ListArray`).
 struct FrozenGroups;
 impl frozen_i64_owner::Sealed for FrozenGroups {}
 impl ImmutableI64Owner for FrozenGroups {}

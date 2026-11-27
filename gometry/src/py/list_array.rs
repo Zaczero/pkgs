@@ -1,6 +1,6 @@
 //! Bulk result containers and shared ragged-row publication.
 //!
-//! Public numeric lanes return read-only NumPy ndarrays; [`Groups`] is the
+//! Public numeric lanes return read-only NumPy ndarrays; [`ListArray`] is the
 //! shared CSR ragged container (Arrow ListArray shape: flat `values` +
 //! `offsets`). Spatial-index match call sites use the `Int64` backing; geometry
 //! row groups use the `Geometry` backing; ragged cell rows (a cell array's
@@ -16,9 +16,10 @@ use pyo3::types::{PyInt, PyList, PySequence};
 
 use crate::array::PyGeometryArray;
 use crate::boundary::coordinates::measure_storage_payload_bytes;
-use crate::geometry::Shape;
 use crate::geometry::storage::ValidityMask;
+use crate::geometry::{Shape, SharedSlice};
 use crate::py::cells::{GridKind, PyCellArray};
+use crate::py::errors::{GeometryError, parse_error};
 use crate::py::numpy::{
     ImmutableI64Owner, bool_array, false_bool_array, float64_array, frozen_i64_owner,
     frozen_i64_view, int64_array,
@@ -70,11 +71,11 @@ mod preview_tests {
             Ok(row.to_string())
         });
         assert_eq!(
-            preview(rows, 100, "Groups").unwrap(),
-            "Groups([0, 1, 2, 3, 4, 5, 6, 7, ...], len=100)"
+            preview(rows, 100, "ListArray").unwrap(),
+            "ListArray([0, 1, 2, 3, 4, 5, 6, 7, ...], len=100)"
         );
         let rows = std::iter::once(Err(pyo3::exceptions::PyValueError::new_err("row failed")));
-        preview(rows, 1, "Groups").unwrap_err();
+        preview(rows, 1, "ListArray").unwrap_err();
     }
 }
 
@@ -122,11 +123,11 @@ fn geometry_arrays_equal(
     Ok(true)
 }
 
-/// Flat backing storage for a [`Groups`] container.
+/// Flat backing storage for a [`ListArray`] container.
 #[derive(Clone)]
-enum GroupsValues {
-    Int64(Arc<[i64]>),
-    Float64(Arc<[f64]>),
+enum ListArrayValues {
+    Int64(SharedSlice<i64>),
+    Float64(SharedSlice<f64>),
     Geometry(Arc<PyGeometryArray>),
     Cells(Arc<PyCellArray>),
 }
@@ -136,7 +137,7 @@ enum GroupsValues {
 /// array). A contiguous values window may share backing; offsets for a window
 /// starting after row zero are rebased, and counts are materialized.
 #[pyclass(
-    name = "Groups",
+    name = "ListArray",
     module = "gometry",
     frozen,
     sequence,
@@ -145,19 +146,19 @@ enum GroupsValues {
 )]
 #[cfg_attr(not(Py_3_14), pyo3(immutable_type))]
 #[derive(Clone)]
-pub struct Groups {
-    values: GroupsValues,
+pub struct ListArray {
+    values: ListArrayValues,
     /// `rows.len() + 1` absolute offsets into the FULL `values` buffer; row
     /// slicing narrows `rows` and never rebases int64 views (they stay
     /// zero-copy).
-    offsets: Arc<[i64]>,
+    offsets: SharedSlice<i64>,
     rows: Range<usize>,
     /// Source-row validity, independent of output counts. Dense producers
     /// allocate no bitmap; missing rows have empty CSR windows.
     missing: Option<ValidityMask>,
 }
 
-enum GroupsNeedle {
+enum ListArrayNeedle {
     NoMatch,
     Missing,
     Int64(Vec<i64>),
@@ -166,33 +167,33 @@ enum GroupsNeedle {
     Cells(PyCellArray),
 }
 
-enum GroupsPicklePayload {
+enum ListArrayPicklePayload {
     Int64(Vec<i64>),
     Float64(Vec<f64>),
     Geometry(PyGeometryArray),
     Cells(PyCellArray),
 }
 
-// Frozen + immutable Arc<[i64]> backing: the only owner admitted to
+// Frozen + immutable SharedSlice<i64> backing: the only owner admitted to
 // `frozen_i64_view` (Item C). A mutable pyclass cannot implement Sealed.
-impl frozen_i64_owner::Sealed for Groups {}
-impl ImmutableI64Owner for Groups {}
+impl frozen_i64_owner::Sealed for ListArray {}
+impl ImmutableI64Owner for ListArray {}
 
 mod ctor;
 mod numeric;
 
-impl Groups {
+impl ListArray {
     pub(crate) fn with_row_missing(mut self, missing: Option<ValidityMask>) -> Self {
         if let Some(mask) = &missing {
             debug_assert_eq!(
                 mask.len(),
                 self.rows.len(),
-                "Groups missing mask length must match its row count"
+                "ListArray missing mask length must match its row count"
             );
             debug_assert!(
                 (0..self.rows.len())
                     .all(|row| !mask.is_missing(row) || self.row_values_window(row).is_empty()),
-                "missing Groups rows must not contain values"
+                "missing ListArray rows must not contain values"
             );
         }
         self.missing = missing;
@@ -202,7 +203,7 @@ impl Groups {
     fn visible_offsets(&self) -> &[i64] {
         self.offsets
             .get(self.rows.start..=self.rows.end)
-            .expect("Groups rows are bounded by their admitted offsets")
+            .expect("ListArray rows are bounded by their admitted offsets")
     }
 
     /// Read one admitted adjacent offset pair.
@@ -210,7 +211,7 @@ impl Groups {
         let &[start, end] = offsets
             .get(row_offset..)
             .and_then(|offsets| offsets.first_chunk::<2>())
-            .expect("Groups row offsets are bounded by their admitted CSR range");
+            .expect("ListArray row offsets are bounded by their admitted CSR range");
         start as usize..end as usize
     }
 
@@ -228,23 +229,23 @@ impl Groups {
     }
 
     fn int64_row_slice(&self, row: usize) -> &[i64] {
-        let GroupsValues::Int64(values) = &self.values else {
+        let ListArrayValues::Int64(values) = &self.values else {
             unreachable!("int64_row_slice requires Int64 backing");
         };
         values
             .get(self.row_values_window(row))
-            .expect("Groups row values are bounded by admitted offsets")
+            .expect("ListArray row values are bounded by admitted offsets")
     }
 
     fn geometry_row_view(&self, row: usize) -> crate::error::Result<PyGeometryArray> {
-        let GroupsValues::Geometry(values) = &self.values else {
+        let ListArrayValues::Geometry(values) = &self.values else {
             unreachable!("geometry_row_view requires Geometry backing");
         };
         values.gather_logical_row_range(self.row_values_window(row))
     }
 
     fn cell_row_view(&self, row: usize) -> PyCellArray {
-        let GroupsValues::Cells(values) = &self.values else {
+        let ListArrayValues::Cells(values) = &self.values else {
             unreachable!("cell_row_view requires Cells backing");
         };
         values.logical_row_range(self.row_values_window(row))
@@ -253,7 +254,7 @@ impl Groups {
     fn slice_rows(&self, rows: Range<usize>) -> Self {
         Self {
             values: self.values.clone(),
-            offsets: Arc::clone(&self.offsets),
+            offsets: self.offsets.clone(),
             rows,
             missing: self.missing.clone(),
         }
@@ -274,19 +275,19 @@ impl Groups {
                 .checked_add(Self::row_values_window_at(offsets, row).len())
                 .ok_or_else(|| {
                     crate::error::Error::from(crate::error::ResourceError::SizeOverflowContext(
-                        "Groups values size overflows usize",
+                        "ListArray values size overflows usize",
                     ))
                 })
         })?;
 
         match &self.values {
-            GroupsValues::Float64(values) => {
+            ListArrayValues::Float64(values) => {
                 let mut builder = CsrBuilder::<f64>::with_capacity(value_count, count);
                 for row in rows {
                     builder.push_row(
                         values
                             .get(Self::row_values_window_at(offsets, row))
-                            .expect("admitted numeric Groups window")
+                            .expect("admitted numeric ListArray window")
                             .iter()
                             .copied(),
                     )?;
@@ -294,25 +295,25 @@ impl Groups {
                 let (values, offsets) = builder.finish();
                 Ok(Self::from_float64_csr(values, offsets)?.with_row_missing(missing))
             },
-            GroupsValues::Int64(values) => {
+            ListArrayValues::Int64(values) => {
                 let mut builder = CsrBuilder::<i64>::with_capacity(value_count, count);
                 for row in rows {
                     let row_values = values
                         .get(Self::row_values_window_at(offsets, row))
-                        .expect("Groups row values are bounded by admitted offsets");
+                        .expect("ListArray row values are bounded by admitted offsets");
                     builder.values_mut().extend_from_slice(row_values);
                     let end = builder.len();
                     builder.push_end(end)?;
                 }
                 let (ids, offsets) = builder.finish();
                 Ok(Self {
-                    values: GroupsValues::Int64(ids.into()),
-                    offsets: offsets.into(),
+                    values: ListArrayValues::Int64(SharedSlice::from_vec(ids)),
+                    offsets: SharedSlice::from_vec(offsets),
                     rows: 0..count,
                     missing,
                 })
             },
-            GroupsValues::Geometry(values) => {
+            ListArrayValues::Geometry(values) => {
                 let mut builder = CsrBuilder::<usize>::with_capacity(value_count, count);
                 for row in rows {
                     builder.push_row(Self::row_values_window_at(offsets, row))?;
@@ -321,7 +322,7 @@ impl Groups {
                 let flat = values.gather_logical_rows(&indices)?;
                 Ok(Self::from_geometry_csr(flat, offsets)?.with_row_missing(missing))
             },
-            GroupsValues::Cells(values) => {
+            ListArrayValues::Cells(values) => {
                 let mut builder = CsrBuilder::<usize>::with_capacity(value_count, count);
                 for row in rows {
                     builder.push_row(Self::row_values_window_at(offsets, row))?;
@@ -342,7 +343,7 @@ impl Groups {
                 only..only
             },
             [start, .., end] => *start as usize..*end as usize,
-            [] => unreachable!("Groups rows include their starting offset"),
+            [] => unreachable!("ListArray rows include their starting offset"),
         }
     }
 
@@ -358,7 +359,7 @@ impl Groups {
     }
 
     pub(crate) fn geometry_values_view(&self) -> crate::error::Result<Option<PyGeometryArray>> {
-        let GroupsValues::Geometry(values) = &self.values else {
+        let ListArrayValues::Geometry(values) = &self.values else {
             return Ok(None);
         };
         Ok(Some(values.gather_logical_row_range(self.values_window())?))
@@ -371,9 +372,9 @@ impl Groups {
             .as_ref()
             .map_or(0, |_| self.rows.len().div_ceil(8));
         let value_width = match &self.values {
-            GroupsValues::Int64(_) | GroupsValues::Float64(_) => std::mem::size_of::<i64>(),
-            GroupsValues::Cells(_) => std::mem::size_of::<u64>(),
-            GroupsValues::Geometry(values) => {
+            ListArrayValues::Int64(_) | ListArrayValues::Float64(_) => std::mem::size_of::<i64>(),
+            ListArrayValues::Cells(_) => std::mem::size_of::<u64>(),
+            ListArrayValues::Geometry(values) => {
                 let bytes =
                     measure_storage_payload_bytes(py, values.storage(), values.missing(), rows)?;
                 return Ok(bytes
@@ -394,17 +395,17 @@ impl Groups {
 
     fn logical_heap_bytes(&self) -> usize {
         let values_bytes = match &self.values {
-            GroupsValues::Int64(_) | GroupsValues::Float64(_) => {
+            ListArrayValues::Int64(_) | ListArrayValues::Float64(_) => {
                 crate::heap_size::ARC_CONTROL_BYTES.saturating_add(
                     self.values_window()
                         .len()
                         .saturating_mul(std::mem::size_of::<i64>()),
                 )
             },
-            GroupsValues::Geometry(values) => crate::heap_size::ARC_CONTROL_BYTES
+            ListArrayValues::Geometry(values) => crate::heap_size::ARC_CONTROL_BYTES
                 .saturating_add(std::mem::size_of::<PyGeometryArray>())
                 .saturating_add(values.logical_heap_bytes_range(self.values_window())),
-            GroupsValues::Cells(values) => crate::heap_size::ARC_CONTROL_BYTES
+            ListArrayValues::Cells(values) => crate::heap_size::ARC_CONTROL_BYTES
                 .saturating_add(std::mem::size_of::<PyCellArray>())
                 .saturating_add(values.logical_heap_bytes_range(self.values_window())),
         };
@@ -428,10 +429,10 @@ impl Groups {
             return Ok(py.None());
         }
         match &self.values {
-            GroupsValues::Float64(_) => float64_array(py, self.float64_row_slice(row).to_vec()),
-            GroupsValues::Int64(_) => frozen_i64_view(slf, |this| this.int64_row_slice(row)),
-            GroupsValues::Geometry(_) => self.geometry_row_view(row)?.into_py_any(py),
-            GroupsValues::Cells(_) => self.cell_row_view(row).into_py_any(py),
+            ListArrayValues::Float64(_) => float64_array(py, self.float64_row_slice(row).to_vec()),
+            ListArrayValues::Int64(_) => frozen_i64_view(slf, |this| this.int64_row_slice(row)),
+            ListArrayValues::Geometry(_) => self.geometry_row_view(row)?.into_py_any(py),
+            ListArrayValues::Cells(_) => self.cell_row_view(row).into_py_any(py),
         }
     }
 
@@ -445,22 +446,22 @@ impl Groups {
             return Ok(false);
         }
         match (&self.values, &other.values) {
-            (GroupsValues::Float64(left), GroupsValues::Float64(right)) => Ok(left
+            (ListArrayValues::Float64(left), ListArrayValues::Float64(right)) => Ok(left
                 .get(self.values_window())
-                .expect("admitted float Groups window")
+                .expect("admitted float ListArray window")
                 == right
                     .get(other.values_window())
-                    .expect("admitted float Groups window")),
-            (GroupsValues::Int64(left), GroupsValues::Int64(right)) => {
+                    .expect("admitted float ListArray window")),
+            (ListArrayValues::Int64(left), ListArrayValues::Int64(right)) => {
                 let left = left
                     .get(self.values_window())
-                    .expect("Groups values are bounded by their admitted offsets");
+                    .expect("ListArray values are bounded by their admitted offsets");
                 let right = right
                     .get(other.values_window())
-                    .expect("Groups values are bounded by their admitted offsets");
+                    .expect("ListArray values are bounded by their admitted offsets");
                 Ok(left == right)
             },
-            (GroupsValues::Geometry(_), GroupsValues::Geometry(_)) => geometry_arrays_equal(
+            (ListArrayValues::Geometry(_), ListArrayValues::Geometry(_)) => geometry_arrays_equal(
                 self.geometry_values_view()?
                     .as_ref()
                     .expect("geometry backing is known from the match"),
@@ -469,7 +470,7 @@ impl Groups {
                     .as_ref()
                     .expect("geometry backing is known from the match"),
             ),
-            (GroupsValues::Cells(left), GroupsValues::Cells(right)) => Ok(left
+            (ListArrayValues::Cells(left), ListArrayValues::Cells(right)) => Ok(left
                 .logical_row_range(self.values_window())
                 .logical_eq(&right.logical_row_range(other.values_window()))),
             _ => Ok(false),
@@ -522,14 +523,14 @@ impl Groups {
             return Ok(item.is_none());
         }
         match &self.values {
-            GroupsValues::Float64(_) => {
+            ListArrayValues::Float64(_) => {
                 Ok(Self::parse_float64_row_item(item)?.is_some_and(|expected| {
                     !self.row_is_missing(row) && self.float64_row_slice(row) == expected
                 }))
             },
-            GroupsValues::Int64(_) => Ok(Self::parse_int64_row_item(item)?
+            ListArrayValues::Int64(_) => Ok(Self::parse_int64_row_item(item)?
                 .is_some_and(|expected| self.int64_row_matches(row, &expected))),
-            GroupsValues::Geometry(_) => {
+            ListArrayValues::Geometry(_) => {
                 let Ok(other) = item.cast::<PyGeometryArray>() else {
                     return Ok(false);
                 };
@@ -538,7 +539,7 @@ impl Groups {
                     other.get(),
                 )?)
             },
-            GroupsValues::Cells(_) => {
+            ListArrayValues::Cells(_) => {
                 let Ok(other) = item.cast::<PyCellArray>() else {
                     return Ok(false);
                 };
@@ -547,45 +548,49 @@ impl Groups {
         }
     }
 
-    fn admit_needle(&self, item: &Bound<'_, PyAny>) -> PyResult<GroupsNeedle> {
+    fn admit_needle(&self, item: &Bound<'_, PyAny>) -> PyResult<ListArrayNeedle> {
         if item.is_none() {
-            return Ok(GroupsNeedle::Missing);
+            return Ok(ListArrayNeedle::Missing);
         }
         match &self.values {
-            GroupsValues::Float64(_) => Ok(Self::parse_float64_row_item(item)?
-                .map_or(GroupsNeedle::NoMatch, GroupsNeedle::Float64)),
-            GroupsValues::Int64(_) => Ok(Self::parse_int64_row_item(item)?
-                .map_or(GroupsNeedle::NoMatch, GroupsNeedle::Int64)),
-            GroupsValues::Geometry(_) => Ok(item
+            ListArrayValues::Float64(_) => Ok(Self::parse_float64_row_item(item)?
+                .map_or(ListArrayNeedle::NoMatch, ListArrayNeedle::Float64)),
+            ListArrayValues::Int64(_) => Ok(Self::parse_int64_row_item(item)?
+                .map_or(ListArrayNeedle::NoMatch, ListArrayNeedle::Int64)),
+            ListArrayValues::Geometry(_) => Ok(item
                 .cast::<PyGeometryArray>()
                 .ok()
-                .map_or(GroupsNeedle::NoMatch, |other| {
-                    GroupsNeedle::Geometry(other.get().clone())
+                .map_or(ListArrayNeedle::NoMatch, |other| {
+                    ListArrayNeedle::Geometry(other.get().clone())
                 })),
-            GroupsValues::Cells(_) => Ok(item
+            ListArrayValues::Cells(_) => Ok(item
                 .cast::<PyCellArray>()
                 .ok()
-                .map_or(GroupsNeedle::NoMatch, |other| {
-                    GroupsNeedle::Cells(other.get().clone())
+                .map_or(ListArrayNeedle::NoMatch, |other| {
+                    ListArrayNeedle::Cells(other.get().clone())
                 })),
         }
     }
 
-    fn row_matches_needle(&self, row: usize, needle: &GroupsNeedle) -> crate::error::Result<bool> {
+    fn row_matches_needle(
+        &self,
+        row: usize,
+        needle: &ListArrayNeedle,
+    ) -> crate::error::Result<bool> {
         match needle {
-            GroupsNeedle::NoMatch => Ok(false),
-            GroupsNeedle::Missing => Ok(self.row_is_missing(row)),
-            GroupsNeedle::Int64(expected) => Ok(self.int64_row_matches(row, expected)),
-            GroupsNeedle::Float64(expected) => {
+            ListArrayNeedle::NoMatch => Ok(false),
+            ListArrayNeedle::Missing => Ok(self.row_is_missing(row)),
+            ListArrayNeedle::Int64(expected) => Ok(self.int64_row_matches(row, expected)),
+            ListArrayNeedle::Float64(expected) => {
                 Ok(!self.row_is_missing(row) && self.float64_row_slice(row) == expected)
             },
-            GroupsNeedle::Geometry(expected) => {
+            ListArrayNeedle::Geometry(expected) => {
                 if self.row_is_missing(row) {
                     return Ok(false);
                 }
                 geometry_arrays_equal(&self.geometry_row_view(row)?, expected)
             },
-            GroupsNeedle::Cells(expected) => {
+            ListArrayNeedle::Cells(expected) => {
                 Ok(!self.row_is_missing(row) && self.cell_row_view(row).logical_eq(expected))
             },
         }
@@ -594,7 +599,7 @@ impl Groups {
     fn find_needle(
         &self,
         range: Range<usize>,
-        needle: &GroupsNeedle,
+        needle: &ListArrayNeedle,
     ) -> crate::error::Result<Option<usize>> {
         for row in range {
             if self.row_matches_needle(row, needle)? {
@@ -604,7 +609,7 @@ impl Groups {
         Ok(None)
     }
 
-    fn count_needle(&self, needle: &GroupsNeedle) -> crate::error::Result<usize> {
+    fn count_needle(&self, needle: &ListArrayNeedle) -> crate::error::Result<usize> {
         let mut count = 0_usize;
         for row in 0..self.rows.len() {
             count = count.wrapping_add(usize::from(self.row_matches_needle(row, needle)?));
@@ -612,19 +617,19 @@ impl Groups {
         Ok(count)
     }
 
-    fn contains_needle(&self, needle: &GroupsNeedle) -> crate::error::Result<bool> {
+    fn contains_needle(&self, needle: &ListArrayNeedle) -> crate::error::Result<bool> {
         Ok(self.find_needle(0..self.rows.len(), needle)?.is_some())
     }
 }
 
-impl HeapSize for Groups {
+impl HeapSize for ListArray {
     fn heap_bytes(&self) -> usize {
         self.logical_heap_bytes()
     }
 }
 
-impl RowContainer for Groups {
-    const LABEL: &'static str = "Groups";
+impl RowContainer for ListArray {
+    const LABEL: &'static str = "ListArray";
 
     fn row_count(&self) -> usize {
         self.rows.len()
@@ -637,10 +642,10 @@ impl RowContainer for Groups {
 }
 
 mod iter;
-pub(crate) use iter::GroupsIter;
+pub(crate) use iter::ListArrayIter;
 
 #[pymethods]
-impl Groups {
+impl ListArray {
     /// Group a flat typed values array using CSR row boundaries.
     ///
     /// The values kind is explicit even when empty. Numeric values are copied,
@@ -658,8 +663,17 @@ impl Groups {
     ///
     /// Returns
     /// -------
-    /// Groups
+    /// ListArray
     ///     A row-grouped view over the supplied values and offsets.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If ``values`` is not an int64 or float64 ndarray, ``GeometryArray``,
+    ///     or ``CellArray``, or if ``offsets`` / ``missing`` has the wrong type.
+    /// GeometryError
+    ///     If ``offsets`` are not valid CSR boundaries or a missing row has a
+    ///     non-empty values window.
     #[new]
     #[pyo3(signature = (values, offsets, *, missing = None))]
     fn new(
@@ -667,7 +681,7 @@ impl Groups {
         offsets: &Bound<'_, PyAny>,
         missing: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let offsets = crate::collect_i64_sequence(offsets, "Groups offsets")?;
+        let offsets = crate::collect_i64_sequence(offsets, "ListArray offsets")?;
         let groups = if let Ok(values) = values.cast::<PyGeometryArray>() {
             Self::from_geometry_csr(values.get().clone(), offsets)?
         } else if let Ok(values) = values.cast::<PyCellArray>() {
@@ -675,7 +689,7 @@ impl Groups {
         } else {
             Self::from_numeric_values(values, offsets)?
         };
-        restore_group_missing(groups, missing)
+        restore_group_missing(groups, missing, false)
     }
 
     // Sequences compare by value; like lists, they do not hash.
@@ -734,50 +748,50 @@ impl Groups {
     #[getter]
     fn values(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         match &slf.borrow().values {
-            GroupsValues::Float64(values) => float64_array(
+            ListArrayValues::Float64(values) => float64_array(
                 slf.py(),
                 values
                     .get(slf.borrow().values_window())
-                    .expect("admitted float Groups window")
+                    .expect("admitted float ListArray window")
                     .to_vec(),
             ),
-            GroupsValues::Int64(_) => frozen_i64_view(slf, |this| {
-                let GroupsValues::Int64(values) = &this.values else {
+            ListArrayValues::Int64(_) => frozen_i64_view(slf, |this| {
+                let ListArrayValues::Int64(values) = &this.values else {
                     unreachable!("values getter int64 branch");
                 };
                 let offsets = this
                     .offsets
                     .get(this.rows.start..=this.rows.end)
-                    .expect("Groups rows are bounded by their admitted offsets");
+                    .expect("ListArray rows are bounded by their admitted offsets");
                 let start = *offsets
                     .first()
-                    .expect("Groups rows include their starting offset")
+                    .expect("ListArray rows include their starting offset")
                     as usize;
                 let end = *offsets
                     .last()
-                    .expect("Groups rows include their terminal offset")
+                    .expect("ListArray rows include their terminal offset")
                     as usize;
                 values
                     .get(start..end)
-                    .expect("Groups offsets are bounded by their int64 values")
+                    .expect("ListArray offsets are bounded by their int64 values")
             }),
             // Mirror the int64 branch: return the LOGICAL window (matching the
             // rebased `offsets`), not the full backing — else a sliced
             // Geometry-valued groups break the CSR `values[offsets[i]:offsets[i+1]]`
             // invariant.
-            GroupsValues::Geometry(values) => {
+            ListArrayValues::Geometry(values) => {
                 let this = slf.borrow();
                 let offsets = this
                     .offsets
                     .get(this.rows.start..=this.rows.end)
-                    .expect("Groups rows are bounded by their admitted offsets");
+                    .expect("ListArray rows are bounded by their admitted offsets");
                 let start = *offsets
                     .first()
-                    .expect("Groups rows include their starting offset")
+                    .expect("ListArray rows include their starting offset")
                     as usize;
                 let end = *offsets
                     .last()
-                    .expect("Groups rows include their terminal offset")
+                    .expect("ListArray rows include their terminal offset")
                     as usize;
                 let py = slf.py();
                 if start == 0 && end == values.len() {
@@ -786,19 +800,19 @@ impl Groups {
                     values.gather_logical_row_range(start..end)?.into_py_any(py)
                 }
             },
-            GroupsValues::Cells(values) => {
+            ListArrayValues::Cells(values) => {
                 let this = slf.borrow();
                 let offsets = this
                     .offsets
                     .get(this.rows.start..=this.rows.end)
-                    .expect("Groups rows are bounded by their admitted offsets");
+                    .expect("ListArray rows are bounded by their admitted offsets");
                 let start = *offsets
                     .first()
-                    .expect("Groups rows include their starting offset")
+                    .expect("ListArray rows include their starting offset")
                     as usize;
                 let end = *offsets
                     .last()
-                    .expect("Groups rows include their terminal offset")
+                    .expect("ListArray rows include their terminal offset")
                     as usize;
                 let py = slf.py();
                 if start == 0 && end == values.len() {
@@ -824,7 +838,7 @@ impl Groups {
             return frozen_i64_view(slf, |this| {
                 this.offsets
                     .get(0..=this.rows.end)
-                    .expect("Groups rows are bounded by their admitted offsets")
+                    .expect("ListArray rows are bounded by their admitted offsets")
             });
         }
         let this = slf.borrow();
@@ -834,10 +848,10 @@ impl Groups {
             let source_offsets = this
                 .offsets
                 .get(this.rows.start..=this.rows.end)
-                .expect("Groups rows are bounded by their admitted offsets");
+                .expect("ListArray rows are bounded by their admitted offsets");
             let base = *source_offsets
                 .first()
-                .expect("Groups rows include their starting offset");
+                .expect("ListArray rows include their starting offset");
             source_offsets
                 .iter()
                 .map(|&offset| offset.wrapping_sub(base))
@@ -865,7 +879,7 @@ impl Groups {
             let offsets = this
                 .offsets
                 .get(this.rows.start..=this.rows.end)
-                .expect("Groups rows are bounded by their admitted offsets");
+                .expect("ListArray rows are bounded by their admitted offsets");
             offsets
                 .windows(2)
                 .map(|pair| {
@@ -905,7 +919,7 @@ impl Groups {
     ///
     /// The right column is a zero-copy read-only view of the flat CSR values;
     /// only the repeated row-id column is materialized. Row ids are positions
-    /// in this logical ``Groups`` object, so sliced groups start again at zero.
+    /// in this logical ``ListArray`` object, so sliced groups start again at zero.
     ///
     /// Returns
     /// -------
@@ -928,9 +942,9 @@ impl Groups {
     /// >>> (row_ids.tolist(), values.tolist())
     /// ([0, 0, 1], [0, 1, 2])
     fn to_pairs(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-        if !matches!(slf.borrow().values, GroupsValues::Int64(_)) {
+        if !matches!(slf.borrow().values, ListArrayValues::Int64(_)) {
             return Err(PyTypeError::new_err(
-                "to_pairs is only available for integer Groups",
+                "to_pairs is only available for integer ListArray",
             ));
         }
         let py = slf.py();
@@ -957,12 +971,12 @@ impl Groups {
         };
         let row_ids = int64_array(py, row_ids)?;
         let values = frozen_i64_view(slf, |this| {
-            let GroupsValues::Int64(values) = &this.values else {
+            let ListArrayValues::Int64(values) = &this.values else {
                 unreachable!("to_pairs checked integer backing");
             };
             values
                 .get(this.values_window())
-                .expect("Groups values window is bounded by its backing column")
+                .expect("ListArray values window is bounded by its backing column")
         })?;
         Ok((row_ids, values))
     }
@@ -990,8 +1004,8 @@ impl Groups {
     /// Returns
     /// -------
     /// iterator
-    fn __iter__(&self) -> GroupsIter {
-        GroupsIter::new((*self).clone(), false)
+    fn __iter__(&self) -> ListArrayIter {
+        ListArrayIter::new((*self).clone(), false)
     }
 
     /// Iterate row groups in reverse order.
@@ -999,19 +1013,19 @@ impl Groups {
     /// Returns
     /// -------
     /// iterator
-    fn __reversed__(&self) -> GroupsIter {
-        GroupsIter::new((*self).clone(), true)
+    fn __reversed__(&self) -> ListArrayIter {
+        ListArrayIter::new((*self).clone(), true)
     }
 
     /// Select groups by integer or slice.
     ///
     /// An ``int`` returns one group's values (for example an ``int64``
     /// ndarray of matched ids), or ``None`` for a missing source group. A
-    /// ``slice`` returns a ``Groups`` view or selection preserving validity.
+    /// ``slice`` returns a ``ListArray`` view or selection preserving validity.
     ///
     /// Returns
     /// -------
-    /// Group values, None, or Groups
+    /// Group values, None, or ListArray
     fn __getitem__(slf: &Bound<'_, Self>, index: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let parsed = {
             let this = slf.borrow();
@@ -1050,11 +1064,11 @@ impl Groups {
     /// bool
     fn __contains__(&self, py: Python<'_>, item: &Bound<'_, PyAny>) -> PyResult<bool> {
         let needle = self.admit_needle(item)?;
-        if matches!(&needle, GroupsNeedle::NoMatch) {
+        if matches!(&needle, ListArrayNeedle::NoMatch) {
             return Ok(false);
         }
         if self.rows.is_empty()
-            || (matches!(&needle, GroupsNeedle::Missing) && self.missing.is_none())
+            || (matches!(&needle, ListArrayNeedle::Missing) && self.missing.is_none())
         {
             return Ok(false);
         }
@@ -1091,7 +1105,7 @@ impl Groups {
         #[pyo3(from_py_with = crate::strict_optional_i64)] stop: Option<i64>,
     ) -> PyResult<usize> {
         let row_len = self.rows.len();
-        let len = i64::try_from(row_len).expect("Groups length fits in i64");
+        let len = i64::try_from(row_len).expect("ListArray length fits in i64");
         let clamp = |bound: i64| -> usize {
             let resolved = if bound < 0 {
                 bound.saturating_add(len)
@@ -1110,9 +1124,9 @@ impl Groups {
                 {
                     return Ok(row);
                 }
-            } else if matches!(&self.values, GroupsValues::Int64(_)) {
+            } else if matches!(&self.values, ListArrayValues::Int64(_)) {
                 if let Some(expected) = Self::parse_int64_row_item(value)? {
-                    let needle = GroupsNeedle::Int64(expected);
+                    let needle = ListArrayNeedle::Int64(expected);
                     if let Some(row) = py.detach(|| self.find_needle(start..stop, &needle))? {
                         return Ok(row);
                     }
@@ -1128,7 +1142,9 @@ impl Groups {
             .repr()
             .and_then(|repr| repr.extract::<String>())
             .unwrap_or_else(|_| "value".to_owned());
-        Err(PyValueError::new_err(format!("{value} is not in Groups")))
+        Err(PyValueError::new_err(format!(
+            "{value} is not in ListArray"
+        )))
     }
 
     /// Number of rows equal to ``value``.
@@ -1146,19 +1162,19 @@ impl Groups {
             if self.rows.is_empty() || self.missing.is_none() {
                 return Ok(0);
             }
-            return Ok(py.detach(|| self.count_needle(&GroupsNeedle::Missing))?);
+            return Ok(py.detach(|| self.count_needle(&ListArrayNeedle::Missing))?);
         }
-        if matches!(&self.values, GroupsValues::Int64(_)) {
+        if matches!(&self.values, ListArrayValues::Int64(_)) {
             let Some(expected) = Self::parse_int64_row_item(value)? else {
                 return Ok(0);
             };
-            return Ok(py.detach(|| self.count_needle(&GroupsNeedle::Int64(expected)))?);
+            return Ok(py.detach(|| self.count_needle(&ListArrayNeedle::Int64(expected)))?);
         }
         if self.rows.is_empty() {
             return Ok(0);
         }
         let needle = self.admit_needle(value)?;
-        if matches!(&needle, GroupsNeedle::NoMatch) {
+        if matches!(&needle, ListArrayNeedle::NoMatch) {
             return Ok(0);
         }
         Ok(py.detach(|| self.count_needle(&needle))?)
@@ -1170,10 +1186,10 @@ impl Groups {
             if self.rows.len() != groups.rows.len()
                 || !matches!(
                     (&self.values, &groups.values),
-                    (GroupsValues::Int64(_), GroupsValues::Int64(_))
-                        | (GroupsValues::Float64(_), GroupsValues::Float64(_))
-                        | (GroupsValues::Geometry(_), GroupsValues::Geometry(_))
-                        | (GroupsValues::Cells(_), GroupsValues::Cells(_))
+                    (ListArrayValues::Int64(_), ListArrayValues::Int64(_))
+                        | (ListArrayValues::Float64(_), ListArrayValues::Float64(_))
+                        | (ListArrayValues::Geometry(_), ListArrayValues::Geometry(_))
+                        | (ListArrayValues::Cells(_), ListArrayValues::Cells(_))
                 )
             {
                 return false.into_py_any(py);
@@ -1211,7 +1227,7 @@ impl Groups {
 
     fn __repr__(&self) -> PyResult<String> {
         match &self.values {
-            GroupsValues::Float64(_) => preview(
+            ListArrayValues::Float64(_) => preview(
                 (0..self.rows.len()).map(|row| {
                     Ok(if self.row_is_missing(row) {
                         "None".to_owned()
@@ -1220,9 +1236,9 @@ impl Groups {
                     })
                 }),
                 self.rows.len(),
-                "Groups",
+                "ListArray",
             ),
-            GroupsValues::Int64(_) => preview(
+            ListArrayValues::Int64(_) => preview(
                 (0..self.rows.len()).map(|row| {
                     Ok(if self.row_is_missing(row) {
                         "None".to_owned()
@@ -1231,9 +1247,9 @@ impl Groups {
                     })
                 }),
                 self.rows.len(),
-                "Groups",
+                "ListArray",
             ),
-            GroupsValues::Geometry(_) => preview(
+            ListArrayValues::Geometry(_) => preview(
                 (0..self.rows.len()).map(|row| {
                     if self.row_is_missing(row) {
                         Ok("None".to_owned())
@@ -1242,9 +1258,9 @@ impl Groups {
                     }
                 }),
                 self.rows.len(),
-                "Groups",
+                "ListArray",
             ),
-            GroupsValues::Cells(_) => preview(
+            ListArrayValues::Cells(_) => preview(
                 (0..self.rows.len()).map(|row| {
                     Ok(if self.row_is_missing(row) {
                         "None".to_owned()
@@ -1253,7 +1269,7 @@ impl Groups {
                     })
                 }),
                 self.rows.len(),
-                "Groups",
+                "ListArray",
             ),
         }
     }
@@ -1273,19 +1289,19 @@ impl Groups {
     /// ['POLYGON ((0 2, 0 0, 2 0, 0 2))', 'POLYGON ((2 2, 0 2, 2 0, 2 2))']
     fn to_list(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.values {
-            GroupsValues::Float64(_) => PyList::new(
+            ListArrayValues::Float64(_) => PyList::new(
                 py,
                 (0..self.rows.len())
                     .map(|row| (!self.row_is_missing(row)).then(|| self.float64_row_slice(row))),
             )?
             .into_py_any(py),
-            GroupsValues::Int64(_) => PyList::new(
+            ListArrayValues::Int64(_) => PyList::new(
                 py,
                 (0..self.rows.len())
                     .map(|row| (!self.row_is_missing(row)).then(|| self.int64_row_slice(row))),
             )?
             .into_py_any(py),
-            GroupsValues::Geometry(_) => rows_to_list(
+            ListArrayValues::Geometry(_) => rows_to_list(
                 py,
                 (0..self.rows.len()).map(|row| {
                     if self.row_is_missing(row) {
@@ -1295,7 +1311,7 @@ impl Groups {
                     PyList::new(py, items)?.into_py_any(py)
                 }),
             ),
-            GroupsValues::Cells(_) => rows_to_list(
+            ListArrayValues::Cells(_) => rows_to_list(
                 py,
                 (0..self.rows.len()).map(|row| {
                     if self.row_is_missing(row) {
@@ -1316,14 +1332,15 @@ impl Groups {
             let source_offsets = self
                 .offsets
                 .get(self.rows.start..=self.rows.end)
-                .expect("Groups rows are bounded by their admitted offsets");
+                .expect("ListArray rows are bounded by their admitted offsets");
             let base = *source_offsets
                 .first()
-                .expect("Groups rows include their starting offset");
+                .expect("ListArray rows include their starting offset");
             let start = base as usize;
             let end = *source_offsets
                 .last()
-                .expect("Groups rows include their terminal offset") as usize;
+                .expect("ListArray rows include their terminal offset")
+                as usize;
             let rebased: Vec<i64> = source_offsets
                 .iter()
                 .map(|&offset| offset.wrapping_sub(base))
@@ -1334,45 +1351,45 @@ impl Groups {
                     .collect::<Vec<_>>()
             });
             let payload = match &self.values {
-                GroupsValues::Float64(values) => GroupsPicklePayload::Float64(
+                ListArrayValues::Float64(values) => ListArrayPicklePayload::Float64(
                     values
                         .get(start..end)
-                        .expect("admitted float Groups window")
+                        .expect("admitted float ListArray window")
                         .to_vec(),
                 ),
-                GroupsValues::Int64(values) => GroupsPicklePayload::Int64(
+                ListArrayValues::Int64(values) => ListArrayPicklePayload::Int64(
                     values
                         .get(start..end)
-                        .expect("Groups offsets are bounded by their int64 values")
+                        .expect("ListArray offsets are bounded by their int64 values")
                         .to_vec(),
                 ),
-                GroupsValues::Geometry(values) => {
+                ListArrayValues::Geometry(values) => {
                     let windowed = if start == 0 && end == values.len() {
                         values.as_ref().clone()
                     } else {
                         values.gather_logical_row_range(start..end)?
                     };
-                    GroupsPicklePayload::Geometry(windowed)
+                    ListArrayPicklePayload::Geometry(windowed)
                 },
-                GroupsValues::Cells(values) => {
+                ListArrayValues::Cells(values) => {
                     let windowed = if start == 0 && end == values.len() {
                         values.as_ref().clone()
                     } else {
                         values.logical_row_range(start..end)
                     };
-                    GroupsPicklePayload::Cells(windowed)
+                    ListArrayPicklePayload::Cells(windowed)
                 },
             };
             Ok::<_, crate::error::Error>((payload, rebased, missing))
         })?;
         match payload {
-            GroupsPicklePayload::Float64(values) => Ok((
+            ListArrayPicklePayload::Float64(values) => Ok((
                 module
                     .getattr(pyo3::intern!(py, "_unpickle_float64_groups_v1"))?
                     .unbind(),
                 (values, rebased, missing).into_py_any(py)?,
             )),
-            GroupsPicklePayload::Int64(values) => {
+            ListArrayPicklePayload::Int64(values) => {
                 let args = (values, rebased, missing).into_py_any(py)?;
                 Ok((
                     module
@@ -1381,7 +1398,7 @@ impl Groups {
                     args,
                 ))
             },
-            GroupsPicklePayload::Geometry(values) => {
+            ListArrayPicklePayload::Geometry(values) => {
                 let args = (Py::new(py, values)?, rebased, missing).into_py_any(py)?;
                 Ok((
                     module
@@ -1390,7 +1407,7 @@ impl Groups {
                     args,
                 ))
             },
-            GroupsPicklePayload::Cells(values) => {
+            ListArrayPicklePayload::Cells(values) => {
                 let args = (Py::new(py, values)?, rebased, missing).into_py_any(py)?;
                 Ok((
                     module
@@ -1413,11 +1430,11 @@ pub(crate) fn _unpickle_int64_groups_v1(
     ids: &Bound<'_, PyAny>,
     offsets: &Bound<'_, PyAny>,
     missing: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Groups> {
-    let ids = crate::collect_i64_sequence(ids, "Groups pickle ids")?;
-    let offsets = crate::collect_i64_sequence(offsets, "Groups pickle offsets")?;
-    let groups = Groups::from_int64_values_csr(ids, offsets)?;
-    restore_group_missing(groups, missing)
+) -> PyResult<ListArray> {
+    let ids = crate::collect_i64_sequence(ids, "ListArray pickle ids")?;
+    let offsets = crate::collect_i64_sequence(offsets, "ListArray pickle offsets")?;
+    let groups = ListArray::from_int64_values_csr(ids, offsets)?;
+    restore_group_missing(groups, missing, true)
 }
 
 #[expect(
@@ -1430,9 +1447,9 @@ pub(crate) fn _unpickle_float64_groups_v1(
     values: Vec<f64>,
     offsets: &Bound<'_, PyAny>,
     missing: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Groups> {
-    let offsets = crate::collect_i64_sequence(offsets, "Groups pickle offsets")?;
-    restore_group_missing(Groups::from_float64_csr(values, offsets)?, missing)
+) -> PyResult<ListArray> {
+    let offsets = crate::collect_i64_sequence(offsets, "ListArray pickle offsets")?;
+    restore_group_missing(ListArray::from_float64_csr(values, offsets)?, missing, true)
 }
 
 #[expect(
@@ -1449,11 +1466,11 @@ pub(crate) fn _unpickle_geometry_groups_v1(
     values: Py<PyGeometryArray>,
     offsets: &Bound<'_, PyAny>,
     missing: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Groups> {
-    let offsets = crate::collect_i64_sequence(offsets, "geometry Groups pickle offsets")?;
+) -> PyResult<ListArray> {
+    let offsets = crate::collect_i64_sequence(offsets, "geometry ListArray pickle offsets")?;
     Python::attach(|py| {
         let array = values.bind(py).borrow().clone();
-        restore_group_missing(Groups::from_geometry_csr(array, offsets)?, missing)
+        restore_group_missing(ListArray::from_geometry_csr(array, offsets)?, missing, true)
     })
 }
 
@@ -1471,15 +1488,19 @@ pub(crate) fn _unpickle_cell_groups_v1(
     values: Py<PyCellArray>,
     offsets: &Bound<'_, PyAny>,
     missing: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Groups> {
-    let offsets = crate::collect_i64_sequence(offsets, "cell Groups pickle offsets")?;
+) -> PyResult<ListArray> {
+    let offsets = crate::collect_i64_sequence(offsets, "cell ListArray pickle offsets")?;
     Python::attach(|py| {
         let array = values.bind(py).borrow().clone();
-        restore_group_missing(Groups::from_cell_csr(array, offsets)?, missing)
+        restore_group_missing(ListArray::from_cell_csr(array, offsets)?, missing, true)
     })
 }
 
-fn restore_group_missing(groups: Groups, missing: Option<&Bound<'_, PyAny>>) -> PyResult<Groups> {
+fn restore_group_missing(
+    groups: ListArray,
+    missing: Option<&Bound<'_, PyAny>>,
+    for_pickle: bool,
+) -> PyResult<ListArray> {
     let Some(missing) = missing else {
         return Ok(groups);
     };
@@ -1493,16 +1514,21 @@ fn restore_group_missing(groups: Groups, missing: Option<&Bound<'_, PyAny>>) -> 
         .enumerate()
         .any(|(row, &missing)| missing && !groups.row_values_window(row).is_empty())
     {
-        return Err(PyValueError::new_err(
-            "missing Groups rows must have empty values windows",
-        ));
+        return Err(if for_pickle {
+            parse_error(
+                "missing ListArray rows must have empty values windows",
+                crate::error::ParseFormat::Pickle,
+            )
+        } else {
+            GeometryError::new_err("missing ListArray rows must have empty values windows")
+        });
     }
     Ok(groups.with_row_missing(ValidityMask::from_vec(len, mask)))
 }
 
 /// Register the public result containers on the module.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    pyo3_extra::add_classes!(module; Groups, GroupsIter);
+    pyo3_extra::add_classes!(module; ListArray, ListArrayIter);
     pyo3_extra::add_functions!(
         module;
         _unpickle_int64_groups_v1,

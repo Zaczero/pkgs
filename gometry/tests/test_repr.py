@@ -257,7 +257,7 @@ def test_groups_repr_uses_public_row_reprs_not_rust_debug() -> None:
     assert '{' not in cell_text
     assert 'PyCellArray' not in cell_text
     assert 'CellStorage' not in cell_text
-    assert cell_text.startswith('Groups([')
+    assert cell_text.startswith('ListArray([')
     assert '<CellArray[' in cell_text
     assert 'len=' in cell_text
 
@@ -266,7 +266,7 @@ def test_groups_repr_uses_public_row_reprs_not_rust_debug() -> None:
     assert '{' not in geom_text
     assert 'PyGeometryArray' not in geom_text
     assert 'CoordSeq' not in geom_text
-    assert geom_text.startswith('Groups([')
+    assert geom_text.startswith('ListArray([')
     assert '<GeometryArray[' in geom_text
     assert geom_text.endswith(', len=1)')
 
@@ -274,5 +274,5 @@ def test_groups_repr_uses_public_row_reprs_not_rust_debug() -> None:
     idx = gm.SpatialIndex(gm.points([0.0, 1.0], [0.0, 1.0]))
     int_groups = idx.query(gm.points([0.0], [0.0]), predicate='intersects')
     int_text = repr(int_groups)
-    assert int_text.startswith('Groups([[')
+    assert int_text.startswith('ListArray([[')
     assert '{' not in int_text

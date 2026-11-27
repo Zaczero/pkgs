@@ -1,60 +1,7 @@
 use crate::py::cells::h3::{
-    CellIndex, PyH3Cell, h3_cell_array, h3_cell_index, parse_h3_resolution, validate_h3_index_id,
+    CellIndex, PyH3Cell, h3_cell_array, parse_h3_resolution, validate_h3_index_id,
 };
 use crate::py::cells::{Bound, PyAny, PyCellArray, PyResult, pyfunction};
-
-grid_free_functions! {
-    @set_algebra {
-        cell_set_arg: h3_cell_set_arg,
-        cell_type: CellIndex,
-        label: "H3",
-        cell_doc: "H3Cell",
-        item_doc: "H3Cell, int, str, or iterable of those with missing values skipped",
-        contract_doc: "This is cell-ID algebra (the ``compact`` contract): an H3 child's *geometry* does not nest exactly inside its parent, but its id does.",
-        parse_error_doc: "If an id or token is not a valid H3 cell.",
-        parse_cell: h3_cell_index,
-        array: |cells| h3_cell_array(cells),
-        union: h3_union,
-        intersection: h3_intersection,
-        difference: h3_difference,
-        example_union: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cover = gm.h3_cover(p, resolution=7)
->>> cell = cover[0]
->>> assert cell is not None
->>> neighbors = cell.neighbors
->>> nbr = neighbors[0]
->>> assert nbr is not None
->>> cells = [item for item in cover if item is not None]
->>> len(gm.h3_union(cells, [item for item in neighbors if item is not None][:1]))
-2
-",
-        example_intersection: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cover = gm.h3_cover(p, resolution=7)
->>> cell = cover[0]
->>> assert cell is not None
->>> neighbors = cell.neighbors
->>> nbr = neighbors[0]
->>> assert nbr is not None
->>> cells = [item for item in cover if item is not None]
->>> len(gm.h3_intersection(cells + [nbr], [item for item in neighbors if item is not None][:1]))
-1
-",
-        example_difference: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cover = gm.h3_cover(p, resolution=7)
->>> cell = cover[0]
->>> assert cell is not None
->>> neighbors = cell.neighbors
->>> nbr = neighbors[0]
->>> assert nbr is not None
->>> cells = [item for item in cover if item is not None]
->>> len(gm.h3_difference(cells + [nbr], [item for item in neighbors if item is not None][:1]))
-1
-",
-    }
-}
 
 #[expect(
     clippy::used_underscore_items,

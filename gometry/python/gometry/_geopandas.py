@@ -75,7 +75,11 @@ def from_geopandas(
     ModuleNotFoundError
         If geopandas is not installed.
     TypeError
-        If the input is not a ``GeoSeries`` or ``GeoDataFrame``.
+        If the input is not a ``GeoSeries`` or ``GeoDataFrame``, or a column
+        name is not a string.
+    GeometryError
+        If column names are duplicated, the geometry column is missing or
+        ambiguous, or ``id_column`` is missing or names the geometry column.
     """
     try:
         import geopandas as gpd
@@ -104,17 +108,17 @@ def from_geopandas(
     if any(not isinstance(name, str) for name in names):
         raise TypeError('GeoDataFrame column names must be strings')
     if len(set(names)) != len(names):
-        raise ValueError('GeoDataFrame column names must be unique')
+        raise GeometryError('GeoDataFrame column names must be unique')
     geometry_name = frame.active_geometry_name if geometry is None else geometry
     if geometry_name is None:
         candidates = [name for name in names if isinstance(frame[name], gpd.GeoSeries)]
         if len(candidates) != 1:
-            raise ValueError(
+            raise GeometryError(
                 'select a geometry column when none or several are present'
             )
         geometry_name = candidates[0]
     if not isinstance(geometry_name, str) or geometry_name not in names:
-        raise ValueError('geometry must name a geometry column')
+        raise GeometryError('geometry must name a geometry column')
     series = frame[geometry_name]
     if not isinstance(series, gpd.GeoSeries):
         raise TypeError(f'column {geometry_name!r} is not a geometry column')
@@ -123,7 +127,7 @@ def from_geopandas(
         or id_column not in names
         or id_column == geometry_name
     ):
-        raise ValueError('id_column must name a non-geometry column')
+        raise GeometryError('id_column must name a non-geometry column')
 
     from gometry._types import (
         Features,
@@ -216,9 +220,9 @@ def to_geopandas(
     ModuleNotFoundError
         If geopandas is not installed.
     GeometryError
-        If the array carries a coordinate epoch and ``drop_epoch`` is false.
-    ValueError
-        If the geometry or feature ID column name conflicts with another column.
+        If the array carries a coordinate epoch and ``drop_epoch`` is false,
+        or if the geometry or feature ID column name conflicts with another
+        column.
     """
     try:
         import geopandas as gpd
@@ -238,7 +242,7 @@ def to_geopandas(
         geometry_name = features._geometry_column or 'geometry'
         columns = _property_columns(features)
         if geometry_name in columns:
-            raise ValueError(
+            raise GeometryError(
                 f'geometry column {geometry_name!r} conflicts with a property'
             )
         for name, values in columns.items():
@@ -250,7 +254,7 @@ def to_geopandas(
                 columns[name] = pd.Series(list(values), dtype=object)
         if features._id_column is not None:
             if features._id_column in columns or features._id_column == geometry_name:
-                raise ValueError('feature ID column conflicts with another column')
+                raise GeometryError('feature ID column conflicts with another column')
             import pandas as pd
 
             columns[features._id_column] = pd.Series(list(features.ids), dtype=object)

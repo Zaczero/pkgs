@@ -14,7 +14,7 @@ def test_coverage_preparation_routes_shared_border_jointly() -> None:
         geometries, properties=[{'owner': 'a'}, {'owner': 'b'}], ids=[0, 1]
     )
     source = gm.MVTSource(features, crs=None, coverage=True, extent=8, buffer=0)
-    frame = gm.TileFrame((0, 0, 8, 8), crs=None)
+    frame = gm.TileBounds((0, 0, 8, 8), crs=None)
     layer = gm.mvt_prepare(source, frame=frame)
     assert layer.features.ids == (0, 1)
     assert layer.features.column('owner')[:] == ('a', 'b')
@@ -49,7 +49,7 @@ def test_coverage_simplification_replays_one_shared_chain(method: str) -> None:
     ])
     geometries = gm.GeometryArray([left, right])
     assert gm.coverage_is_valid(geometries)
-    frame = gm.TileFrame((0, 0, 16, 16), crs=None)
+    frame = gm.TileBounds((0, 0, 16, 16), crs=None)
     source = gm.MVTSource(
         gm.Features(geometries, ids=[0, 1]),
         crs=None,

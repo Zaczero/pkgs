@@ -67,7 +67,7 @@ impl PySpatialIndex {
         };
         let mut products = self.rows.operation();
         retain_row(matches, row_start, |idx| {
-            let mut source = products.resolve(idx)?;
+            let mut source = products.resolve_live(idx)?;
             let data = source.prepared()?;
             pair_dwithin_planar(to_metre.get(), &data, &query, distance.get()).map_err(Into::into)
         })?;
@@ -106,7 +106,7 @@ impl PySpatialIndex {
         let query_cache = query_rows.frame_cache(logical_row);
         let mut products = self.rows.operation();
         retain_row(matches, row_start, |idx| {
-            let mut source = products.resolve(idx)?;
+            let mut source = products.resolve_live(idx)?;
             let data = source.prepared()?;
             let candidate_cache = source.frame_cache();
             pair_dwithin_geodesic(
@@ -149,6 +149,7 @@ impl PySpatialIndex {
             crs::MetricModel::Planar { .. } | crs::MetricModel::Geodesic { .. } => None,
         };
         let mut builder = CsrBuilder::<usize>::with_capacity(0, points.len());
+        let mut bitmap_scratch = Vec::new();
         let mut products = self.rows.operation();
         for (row, point) in points.iter().enumerate() {
             if missing.is_some_and(|mask| mask.is_missing(row)) {
@@ -183,7 +184,11 @@ impl PySpatialIndex {
             } else {
                 self.append_live_handles(builder.values_mut());
             }
-            self.finish_candidates(builder.values_mut(), row_start);
+            self.finish_candidates_with_scratch(
+                builder.values_mut(),
+                row_start,
+                &mut bitmap_scratch,
+            );
             if builder.len() != row_start {
                 let query_bounds = crate::array::BoundsSeed::Value(Some(Bounds::from_point(point)));
                 let query = query_rows.warm_prepared_at_with_seed(

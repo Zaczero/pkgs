@@ -42,11 +42,11 @@ def test_array_serialization_width_errors_keep_logical_rows() -> None:
         assert error.value.__notes__ == ['while processing array element 1']
 
     with pytest.raises(OverflowError) as error:
-        gm.to_feature_collection(values)
+        gm.Features(values).to_geojson()
     assert error.value.__notes__ == ['while processing array element 1']
 
     with pytest.raises(OverflowError) as error:
-        gm.to_feature_collection([None, shape, None])
+        gm.Features([None, shape, None]).to_geojson()
     assert error.value.__notes__ == ['while processing array element 1']
 
 
@@ -569,7 +569,7 @@ def test_geojson_antimeridian_xyz_roundtrips_all_writer_paths() -> None:
     array_text = gm.GeometryArray([source]).to_geojson()
     array_roundtrip = gm.from_geojson(array_text)
     assert isinstance(array_roundtrip, gm.GeometryArray)
-    feature = gm.to_feature(source)
+    feature = gm.Feature(source).__geo_interface__
     features = gm.from_geojson(feature, as_features=True)
     roundtrips = [
         ('string', gm.from_geojson(source.to_geojson())),
@@ -612,11 +612,11 @@ def test_force_2d_prepares_geometry_for_each_coordinate_writer() -> None:
         [1.0, 1.0],
     ]
     assert gm.from_polyline(flat.to_polyline()).coordinate_axes == 'XY'
-    assert gm.to_feature(flat)['geometry']['coordinates'] == [
+    assert gm.Feature(flat).__geo_interface__['geometry']['coordinates'] == [
         [0.0, 0.0],
         [1.0, 1.0],
     ]
-    assert gm.to_feature_collection([flat])['features'][0]['geometry'][
+    assert gm.Features([flat]).__geo_interface__['features'][0]['geometry'][
         'coordinates'
     ] == [[0.0, 0.0], [1.0, 1.0]]
 
@@ -1537,7 +1537,7 @@ def test_empty_geometry_collection_wkt_roundtrips() -> None:
     assert empty.bounds is None
     assert empty.area == 0
     assert empty.length == 0
-    assert empty.validate().valid
+    assert empty.validate().is_valid
     assert len(empty.parts) == 0
 
 

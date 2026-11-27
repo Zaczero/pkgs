@@ -54,7 +54,12 @@ impl PyCrs {
     /// Raises
     /// ------
     /// CRSError
-    ///     If the CRS arguments are unrecognized.
+    ///     If the CRS arguments or operation-selection options are invalid.
+    /// TransformError
+    ///     If no coordinate operation exists (or ``only_best=True`` requires an
+    ///     unavailable grid).
+    /// GeometryError
+    ///     If ``at`` is not a 2-, 3-, or 4-tuple of finite coordinates.
     ///
     /// Examples
     /// --------
@@ -161,6 +166,14 @@ impl PyCrs {
     ///     the selected default angular semantics cannot be represented
     ///     faithfully by an executable PROJ string. Method, parameters, steps,
     ///     grids, source, target, and epoch metadata remain available.
+    ///
+    /// Raises
+    /// ------
+    /// CRSError
+    ///     If the CRS arguments or operation-selection options are invalid.
+    /// TransformError
+    ///     If candidate operations cannot be queried (or ``only_best=True``
+    ///     requires an unavailable grid).
     ///
     /// Examples
     /// --------

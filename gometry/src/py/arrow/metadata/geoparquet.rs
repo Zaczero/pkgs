@@ -306,28 +306,17 @@ pub(crate) fn py_admit_geoparquet_geometry_storage(
 }
 
 fn geoparquet_meta_error(detail: impl std::fmt::Display) -> PyErr {
-    let error = errors::parse_error(
+    errors::parse_error(
         format!("malformed GeoParquet geo metadata: {detail}"),
         crate::error::ParseFormat::GeoParquet,
-    );
-    Python::attach(|py| {
-        drop(error.value(py).setattr("category", "metadata"));
-    });
-    error
+    )
 }
 
 fn geoparquet_layout_error(detail: impl std::fmt::Display) -> PyErr {
-    let error = GeometryError::new_err(detail.to_string());
-    Python::attach(|py| {
-        drop(error.value(py).setattr("category", "layout"));
-    });
-    error
+    errors::geometry_error_with_code(detail.to_string(), "geoparquet_layout")
 }
 
-fn geoparquet_resource_error(error: PyErr) -> PyErr {
-    Python::attach(|py| {
-        drop(error.value(py).setattr("category", "resource"));
-    });
+const fn geoparquet_resource_error(error: PyErr) -> PyErr {
     error
 }
 

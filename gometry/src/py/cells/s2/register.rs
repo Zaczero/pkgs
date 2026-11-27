@@ -12,10 +12,7 @@ use crate::grid::s2::cellid::CellId;
 use crate::grid::s2::coverer::{CoverRule, Coverer, Covering};
 use crate::py::cells::coverage_ops::{GridCoverError, cover_working_shape, envelope_window_shapes};
 use crate::py::cells::s2::PyS2Cell;
-use crate::py::cells::s2::functions::{
-    _unpickle_s2_cell_v1, s2_bounding_cell, s2_cells, s2_cover, s2_difference, s2_intersection,
-    s2_union,
-};
+use crate::py::cells::s2::functions::{_unpickle_s2_cell_v1, s2_bounding_cell, s2_cells, s2_cover};
 use crate::py::cells::s2::parse::S2LevelBudget;
 use crate::py::cells::{Bound, CellRule, PyGeometry, PyModule, PyModuleMethods as _, PyResult};
 
@@ -511,8 +508,7 @@ pub(crate) fn build_coverage(
 /// Register the S2 classes, flat functions, and pickle rebuilder.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::add_functions!(m;
-        s2_cells, s2_cover, s2_union,
-        s2_intersection, s2_difference, s2_bounding_cell,
+        s2_cells, s2_cover, s2_bounding_cell,
         _unpickle_s2_cell_v1,
     );
     crate::add_classes!(m; PyS2Cell);

@@ -1,9 +1,11 @@
 use pyo3::prelude::*;
 
 use crate::dispatch::{MetricOp, kernels};
-use crate::py::errors::GeometryError;
+use crate::py::errors::{
+    GeometryError, note_array_geometry_type_got, note_scalar_geometry_type_got,
+};
+use crate::py::list_array::ListArray;
 use crate::py::support::LineReferenceBasis;
-use crate::py::vectors::Groups;
 use crate::{
     DistanceUnit, F64Param, GeometryInput, NavigationPath, PyGeometry, PyGeometryArray, Typed,
     parameter_input_with_expected, parse_interpolate_plan,
@@ -43,13 +45,13 @@ at : float or sequence of float, optional
     ``basis='m'``, pass one stored M value for a scalar result or a sequence of
     stored M values for one line; an array accepts one M value per row.
 
-    For an array, numeric ``Groups`` supplies a separate sequence of explicit
+    For an array, numeric ``ListArray`` supplies a separate sequence of explicit
     locations per route, for either basis. Group count must match array length.
 
     Empty station groups produce empty point groups; missing routes or station
     groups produce missing groups. Empty routes yield one empty point per station.
     A plain numeric sequence stays flat, including an empty sequence; only
-    ``Groups`` selects per-route groups.
+    ``ListArray`` selects per-route groups.
 
 ";
     scalar: (r"
@@ -78,9 +80,9 @@ count : int or iterable of int, optional
 
 Returns
 -------
-GeometryArray[Point] or Groups[GeometryArray[Point]]
+GeometryArray[Point] or ListArray[GeometryArray[Point]]
     One point per row for scalar or row-aligned ``at``; one point group per
-    row for ``count`` samples or numeric ``Groups`` of explicit stations.
+    row for ``count`` samples or numeric ``ListArray`` of explicit stations.
 
 ");
     post: concat!(r"
@@ -391,7 +393,8 @@ impl PyGeometry {
                 |data, ctx, station| {
                     kernels::unary_line_interpolate_point_m(data, ctx, &F64Param::Scalar(station))
                 },
-            )?;
+            )
+            .map_err(|err| note_scalar_geometry_type_got(err, self))?;
             return value.into_pyobject(py).map(|value| value.unbind().into());
         }
         if count.is_some() || at_scalar.is_none() {
@@ -402,6 +405,7 @@ impl PyGeometry {
             }
             let plan = parse_interpolate_plan(count, at, normalized)?;
             return crate::dispatch::line_interpolate_points_scalar(self, &plan, unit)
+                .map_err(|err| note_scalar_geometry_type_got(err, self))
                 .and_then(|value| value.into_pyobject(py).map(|value| value.unbind().into()));
         }
         let at = at_scalar.expect("checked above");
@@ -416,22 +420,19 @@ impl PyGeometry {
                 op,
                 op.resolver_with_unit(None),
                 move |data, ctx| kernels::unary_line_interpolate_point_m(data, ctx, &m),
-            )?;
+            )
+            .map_err(|err| note_scalar_geometry_type_got(err, self))?;
             return value.into_pyobject(py).map(Bound::unbind);
         }
         let op = crate::dispatch::Operation::Metric(MetricOp::LineInterpolate);
         let distance = F64Param::Scalar(at);
         distance.ensure_finite("at")?;
         let resolver = op.resolver_with_unit(unit);
-        let value = crate::dispatch::unary_scalar_linref_shape(
-            py,
-            self,
-            op,
-            resolver,
-            move |data, ctx| {
+        let value =
+            crate::dispatch::unary_scalar_linref_shape(py, self, op, resolver, move |data, ctx| {
                 kernels::unary_line_interpolate_point(data, ctx, &distance, normalized)
-            },
-        )?;
+            })
+            .map_err(|err| note_scalar_geometry_type_got(err, self))?;
         value.into_pyobject(py).map(Bound::unbind)
     }
 
@@ -462,7 +463,8 @@ impl PyGeometry {
                 op,
                 op.resolver_with_unit(None),
                 move |data, ctx| kernels::unary_line_substring_m(data, ctx, &start, &end),
-            );
+            )
+            .map_err(|err| note_scalar_geometry_type_got(err, self));
         }
         let op = crate::dispatch::Operation::Metric(MetricOp::LineSubstring);
         let start_distance = F64Param::parse_raw(start, "start", unary_len!(scalar))?;
@@ -473,6 +475,7 @@ impl PyGeometry {
         crate::dispatch::unary_scalar_linref_shape(py, self, op, resolver, move |data, ctx| {
             kernels::unary_line_substring(data, ctx, &start_distance, &end_distance, normalized)
         })
+        .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
 
     #[doc = doc_interpolate_m!(scalar)]
@@ -583,6 +586,7 @@ impl PyGeometryArray {
     ) -> PyResult<Py<PyAny>> {
         let points = Py::new(py, self.clone())?;
         crate::measures::destination(py, points.bind(py), bearing, distance, path, unit)
+            .map_err(|err| note_array_geometry_type_got(err, self))
     }
 
     #[doc = doc_line_interpolate!(array)]
@@ -607,13 +611,14 @@ impl PyGeometryArray {
             }
             return crate::array::line_interpolate_points_rows(
                 py, self, count, None, normalized, unit,
-            )?
+            )
+            .map_err(|err| note_array_geometry_type_got(err, self))?
             .into_pyobject(py)
             .map(|value| value.unbind().into());
         }
         let at =
             at.ok_or_else(|| GeometryError::new_err("line_interpolate requires at or count"))?;
-        if let Ok(positions) = at.cast::<Groups>() {
+        if let Ok(positions) = at.cast::<ListArray>() {
             if basis == LineReferenceBasis::M {
                 reject_m_basis_distance_options(normalized, unit)?;
             }
@@ -624,7 +629,8 @@ impl PyGeometryArray {
                 normalized,
                 basis == LineReferenceBasis::M,
                 unit,
-            )?
+            )
+            .map_err(|err| note_array_geometry_type_got(err, self))?
             .into_pyobject(py)
             .map(|value| value.unbind().into());
         }
@@ -639,7 +645,8 @@ impl PyGeometryArray {
                 self,
                 &model,
                 move |data, ctx| kernels::unary_line_interpolate_point_m(data, ctx, &m),
-            )?;
+            )
+            .map_err(|err| note_array_geometry_type_got(err, self))?;
             return value.into_pyobject(py).map(|value| value.unbind().into());
         }
         let distance = F64Param::parse_raw(at, "at", unary_len!(array, self))?;
@@ -654,7 +661,8 @@ impl PyGeometryArray {
         let value =
             crate::dispatch::unary_array_linref_shapes(py, self, &packed, move |data, ctx| {
                 kernels::unary_line_interpolate_point(data, ctx, &distance, normalized)
-            })?;
+            })
+            .map_err(|err| note_array_geometry_type_got(err, self))?;
         value.into_pyobject(py).map(|value| value.unbind().into())
     }
 
@@ -685,7 +693,8 @@ impl PyGeometryArray {
                 self,
                 &model,
                 move |data, ctx| kernels::unary_line_substring_m(data, ctx, &start, &end),
-            );
+            )
+            .map_err(|err| note_array_geometry_type_got(err, self));
         }
         let start_distance = F64Param::parse_raw(start, "start", unary_len!(array, self))?;
         let end_distance = F64Param::parse_raw(end, "end", unary_len!(array, self))?;
@@ -702,6 +711,7 @@ impl PyGeometryArray {
         crate::dispatch::unary_array_linref_shapes(py, self, &packed, move |data, ctx| {
             kernels::unary_line_substring(data, ctx, &start_distance, &end_distance, normalized)
         })
+        .map_err(|err| note_array_geometry_type_got(err, self))
     }
 
     #[doc = doc_interpolate_m!(array)]
@@ -753,5 +763,6 @@ impl PyGeometryArray {
             normalized,
             unit,
         )
+        .map_err(|err| note_array_geometry_type_got(err, self))
     }
 }

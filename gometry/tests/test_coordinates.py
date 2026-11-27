@@ -319,7 +319,7 @@ def test_coordinate_extraction_parts_and_rings_helpers() -> None:
     assert coordinates[:3] == [(9.0, 9.0), (0.0, 0.0), (4.0, 0.0)]
     np.testing.assert_array_equal(indexes, [0] + [1] * 10)
     parts = values.parts
-    assert isinstance(parts, gm.Groups)
+    assert isinstance(parts, gm.ListArray)
     assert parts.offsets.tolist() == [0, 1, 2]
     assert [row.to_wkt() for row in parts[0]] == ['POINT (9 9)']
     assert [row.to_wkt() for row in parts[1]] == [values[1].to_wkt()]
@@ -345,7 +345,7 @@ def test_parts_and_rings_collections_keep_groups_and_flat_values() -> None:
     ]
 
     parts = gm.GeometryArray(iter(sources)).parts
-    assert isinstance(parts, gm.Groups)
+    assert isinstance(parts, gm.ListArray)
     assert len(parts) == 5
     assert parts.offsets.tolist() == [0, 2, 3, 4, 4, 4]
     assert parts.values.to_wkt() == [
@@ -364,7 +364,7 @@ def test_parts_and_rings_collections_keep_groups_and_flat_values() -> None:
         .boundary()
         .parts
     )
-    assert isinstance(rings, gm.Groups)
+    assert isinstance(rings, gm.ListArray)
     assert len(rings) == 3
     assert rings.offsets.tolist() == [0, 2, 2, 2]
     assert rings.values.to_wkt() == [
@@ -384,7 +384,7 @@ def test_array_ragged_helpers_retain_empty_missing_rows_and_views() -> None:
         ),
     ])
     rings = polygons.boundary().parts
-    assert isinstance(rings, gm.Groups)
+    assert isinstance(rings, gm.ListArray)
     assert rings.offsets.tolist() == [0, 1, 1, 1, 3]
 
     view = polygons.coords

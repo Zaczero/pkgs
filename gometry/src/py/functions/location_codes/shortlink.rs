@@ -1,7 +1,7 @@
 use crate::geographic::lonlat::{MAX_LATITUDE, MIN_LATITUDE};
 use crate::geometry::numerics::product::exact_power_of_two;
 use crate::py::errors;
-use crate::py::functions::geocode::PyResult;
+use crate::py::functions::location_codes::PyResult;
 
 const SHORTLINK_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_~";

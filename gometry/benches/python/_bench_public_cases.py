@@ -476,9 +476,11 @@ def _compare_to_crs(left: object, right: object | None, context: OracleContext) 
 def _compare_crs_transform(
     left: object, right: object | None, context: OracleContext
 ) -> None:
+    if not isinstance(left, tuple) or not isinstance(right, tuple):
+        raise OracleMismatch('crs_transform must return a tuple of coordinate arrays')
     exact_coordinates(
-        left,
-        right,
+        np.column_stack(left),
+        np.column_stack(right),
         OracleContext(
             operation=context.operation,
             kind=context.kind,
@@ -1202,7 +1204,7 @@ def build_repair() -> PublicCase:
     sh_r = repair_1k_shapely()
 
     def gometry_call():
-        return gm_r.repair(method='linework')
+        return gm_r.make_valid(method='linework')
 
     def competitor_call():
         import shapely
@@ -1399,8 +1401,7 @@ def build_crs_transform() -> PublicCase:
         return gm.crs_transform(4326, 3857, lon, lat)
 
     def competitor_call():
-        x, y = transformer.transform(lon, lat)
-        return np.column_stack([x, y])
+        return transformer.transform(lon, lat)
 
     _reg('gometry.crs_transform/10k_epsg4326_to3857', gometry_call)
     _reg('pyproj.Transformer.transform/10k_epsg4326_to3857', competitor_call)

@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
 
 def to_polars(
-    values: GeometryArray,
+    values: GeometryArray[Geometry | None],
     *,
     name: str = 'geometry',
     drop_crs: bool = False,
@@ -68,6 +68,8 @@ def to_polars(
 
     Raises
     ------
+    ModuleNotFoundError
+        If polars is not installed.
     GeometryError
         If CRS or coordinate epoch metadata would be lost without the
         corresponding acknowledgement.
@@ -125,6 +127,12 @@ def from_polars(
 
     Raises
     ------
+    ModuleNotFoundError
+        If polars is not installed.
+    TypeError
+        If ``series`` is not a Polars binary Series.
+    ParseError
+        If any WKB/EWKB payload is malformed.
     CRSError
         If crs is not a valid CRS identifier or disagrees with an embedded
         EWKB SRID, or if the CRS is absent or does not admit coordinate epochs.

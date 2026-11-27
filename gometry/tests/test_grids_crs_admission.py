@@ -213,11 +213,11 @@ def test_a5_signed_zero_point_identity_in_covers():
 
 def test_a6_tile_rejects_out_of_web_mercator_latitude():
     with pytest.raises(gm.InvalidGeometryError, match='Web Mercator'):
-        gm.Tile(lon=0.0, lat=86.0, zoom=5)
+        gm.Tile(0.0, 86.0, zoom=5)
     with pytest.raises(gm.InvalidGeometryError, match='Web Mercator'):
         gm.tile_cells([0.0], [89.9], zoom=3)
     # Domain edge is still accepted.
-    edge = gm.Tile(lon=0.0, lat=85.0511287798, zoom=5)
+    edge = gm.Tile(0.0, 85.0511287798, zoom=5)
     assert edge.zoom == 5
 
 
@@ -384,7 +384,7 @@ def test_grid_cover_budget_precedes_later_source_error_after_prefix_publication(
     )
     source = gm.GeometryArray([circle, invalid])
 
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.h3_cover(
             source,
             resolution=0,
@@ -492,9 +492,9 @@ def test_identity_transform_rejects_out_of_domain_latitude():
     with pytest.raises((gm.CRSError, gm.InvalidGeometryError, gm.GeometryError)):
         gm.crs_transform('EPSG:4326', 'EPSG:4326', [10.0], [100.0])
     # Valid identity still works.
-    out = gm.crs_transform('EPSG:4326', 'EPSG:4326', [10.0], [50.0])
-    assert out[0][0] == pytest.approx(10.0)
-    assert out[0][1] == pytest.approx(50.0)
+    out_x, out_y = gm.crs_transform('EPSG:4326', 'EPSG:4326', [10.0], [50.0])
+    assert out_x[0] == pytest.approx(10.0)
+    assert out_y[0] == pytest.approx(50.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1043,7 +1043,7 @@ def test_h3_max_cells_charges_realized_cells_not_raw_candidates():
     # Budget equal to realized size must succeed (not charge raw duplicates).
     tight = gm.h3_cover(box, resolution=9, cell_rule='overlap', max_cells=n)
     assert len(list(tight)) == n
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.h3_cover(box, resolution=9, cell_rule='overlap', max_cells=max(1, n // 4))
 
 

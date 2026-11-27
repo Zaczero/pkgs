@@ -31,13 +31,13 @@ use crate::py::cells::{
     PyAnyMethods as _, PyCellArrayIter, PyRef, cell_ops, checked_depth, py_i64_required,
     pyfunction, rect_cells_to_polygon, sort_value_counts,
 };
+use crate::py::list_array::ListArray;
 use crate::py::numpy::{
     FrozenSliceOr, ImmutableSliceOwner, astype_readonly, bool_array, false_bool_array,
     float64_array, frozen_i64_owner, frozen_slice_view_or, int64_array, numpy_module, uint64_array,
 };
 use crate::py::row::{RowContainer, RowGetItemContainer, array_getitem, slice_row_indices};
 use crate::py::sizeof::python_sizeof;
-use crate::py::vectors::Groups;
 
 /// An immutable array of one grid cell type backed by a shared ``uint64`` id
 /// column.
@@ -185,7 +185,7 @@ impl PyCellArray {
     }
 
     /// A contiguous logical sub-range as a new array (zero-copy selection).
-    /// Used by [`crate::py::vectors::Groups`] to view one ragged row of cells.
+    /// Used by [`crate::py::list_array::ListArray`] to view one ragged row of cells.
     pub(crate) fn logical_row_range(&self, range: Range<usize>) -> Self {
         self.select_logical_rows(range)
     }

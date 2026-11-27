@@ -332,12 +332,12 @@ def test_geojson_split_writers_share_the_metric_aware_drawing() -> None:
 
     rows = gm.GeometryArray([source, None], crs=_CRS84)
     array_text = rows.to_geojson()
-    feature = gm.to_feature(source)
-    feature_collection = gm.to_feature_collection([source])
-    array_feature_collection = gm.to_feature_collection(rows)
+    feature = gm.Feature(source).__geo_interface__
+    feature_collection = gm.Features([source]).__geo_interface__
+    array_feature_collection = gm.Features(rows).__geo_interface__
     array_interface = rows.__geo_interface__
     source_features = gm.from_geojson(array_feature_collection, as_features=True)
-    features_feature_collection = gm.to_feature_collection(source_features)
+    features_feature_collection = source_features.__geo_interface__
     scalar_json = json.loads(source.to_geojson())
     assert array_text[1] is None
     assert array_interface['features'][1]['geometry'] is None
@@ -402,17 +402,17 @@ def test_geojson_feature_collection_keeps_crs84_and_rejects_m() -> None:
         crs=_CRS84,
     )
     with pytest.raises(gm.InvalidGeometryError, match='GeoJSON cannot represent M'):
-        gm.to_feature(measured)
+        gm.Feature(measured).to_geojson()
     for values in ([measured], gm.GeometryArray([measured], crs=_CRS84)):
         with pytest.raises(
             gm.InvalidGeometryError,
             match='GeoJSON cannot represent M',
         ):
-            gm.to_feature_collection(values)
+            gm.Features(values).to_geojson()
 
     projected = gm.Point(1.0, 2.0, crs=3857)
     with pytest.raises(gm.CRSError):
-        gm.to_feature(projected)
+        gm.Feature(projected).to_geojson()
     for values in ([projected], gm.GeometryArray([projected], crs=3857)):
         with pytest.raises(gm.CRSError):
-            gm.to_feature_collection(values)
+            gm.Features(values).to_geojson()

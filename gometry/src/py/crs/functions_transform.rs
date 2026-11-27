@@ -198,14 +198,12 @@ pub(crate) fn crs_operations<'py>(
 ///
 /// Returns
 /// -------
-/// tuple or numpy.ndarray
-///     Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Lane input returns
-///     a read-only ``(N, 2)``/``(N, 3)`` ``float64`` matrix (interleaved, the
-///     same shape as a NumPy matrix exported from ``geometry.coords``), so
-///     ``result[:, 0]`` / ``result[:, 1]``
-///     read the transformed columns directly. The input epoch ``t`` is not a
-///     transformed spatial ordinate and is not returned (use `apply` if you
-///     need the raw columns echoed back).
+/// tuple
+///     Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Sequence or array
+///     inputs return a tuple of read-only 1D ``float64`` ``numpy.ndarray``
+///     columns ``(xs, ys)`` or ``(xs, ys, zs)``, matching ``crs_apply``. The
+///     input epoch ``t`` is not a transformed spatial ordinate and is not
+///     returned (use ``crs_apply`` if you need the raw columns echoed back).
 ///
 /// Raises
 /// ------
@@ -221,6 +219,7 @@ pub(crate) fn crs_operations<'py>(
 /// See Also
 /// --------
 /// Geometry.to_crs : Reproject a geometry.
+/// crs_apply : Apply an explicit PROJ operation or pipeline.
 ///
 /// Examples
 /// --------
@@ -270,15 +269,21 @@ pub(crate) fn crs_transform(
         Ok((execution, TransformOutput::from_coordinates(coordinates)))
     })?;
     drain_accuracy_warning(py, &execution)?;
-    let output = output?;
     match output {
         TransformOutput::Xy(x, y) => Ok((x, y).into_pyobject(py)?.unbind().into()),
         TransformOutput::Xyz(x, y, z) => Ok((x, y, z).into_pyobject(py)?.unbind().into()),
-        TransformOutput::Matrix {
-            values,
-            rows,
-            columns,
-        } => float64_matrix(py, values, rows, columns),
+        TransformOutput::ColumnsXy(x, y) => Ok((float64_array(py, x)?, float64_array(py, y)?)
+            .into_pyobject(py)?
+            .unbind()
+            .into()),
+        TransformOutput::ColumnsXyz(x, y, z) => Ok((
+            float64_array(py, x)?,
+            float64_array(py, y)?,
+            float64_array(py, z)?,
+        )
+            .into_pyobject(py)?
+            .unbind()
+            .into()),
     }
 }
 
@@ -357,11 +362,8 @@ pub(crate) fn crs_apply(
 enum TransformOutput {
     Xy(f64, f64),
     Xyz(f64, f64, f64),
-    Matrix {
-        values: Vec<f64>,
-        rows: usize,
-        columns: usize,
-    },
+    ColumnsXy(Vec<f64>, Vec<f64>),
+    ColumnsXyz(Vec<f64>, Vec<f64>, Vec<f64>),
 }
 
 impl TransformOutput {
@@ -370,7 +372,7 @@ impl TransformOutput {
         clippy::indexing_slicing,
         reason = "scalar CrsCoordinateArgs columns contain exactly one ordinate"
     )]
-    fn from_coordinates(coordinates: CrsCoordinateArgs) -> crate::error::Result<Self> {
+    fn from_coordinates(coordinates: CrsCoordinateArgs) -> Self {
         let CrsCoordinateArgs { x, y, zt, scalar } = coordinates;
         let (x, y) = (x.values, y.values);
         let z = match zt {
@@ -378,33 +380,12 @@ impl TransformOutput {
             crate::Zt::Z(z) | crate::Zt::Zt { z, .. } => Some(z.values),
         };
         if scalar {
-            return Ok(z.map_or_else(|| Self::Xy(x[0], y[0]), |z| Self::Xyz(x[0], y[0], z[0])));
+            return z.map_or_else(|| Self::Xy(x[0], y[0]), |z| Self::Xyz(x[0], y[0], z[0]));
         }
-        let rows = x.len();
-        let columns = if z.is_some() { 3 } else { 2 };
-        let capacity =
-            rows.checked_mul(columns)
-                .ok_or(crate::error::ResourceError::SizeOverflowContext(
-                    "coordinate matrix size overflows usize",
-                ))?;
-        let mut values = Vec::with_capacity(capacity);
         match z {
-            None => {
-                for pair in x.into_iter().zip(y) {
-                    values.extend_from_slice(&<[f64; 2]>::from(pair));
-                }
-            },
-            Some(z) => {
-                for ((x, y), z) in x.into_iter().zip(y).zip(z) {
-                    values.extend_from_slice(&[x, y, z]);
-                }
-            },
+            None => Self::ColumnsXy(x, y),
+            Some(z) => Self::ColumnsXyz(x, y, z),
         }
-        Ok(Self::Matrix {
-            values,
-            rows,
-            columns,
-        })
     }
 }
 
@@ -940,11 +921,13 @@ mod tests {
     #[case::empty_xy(false, false, true)]
     #[case::empty_xyz(true, false, true)]
     #[cfg_attr(miri, ignore = "Miri cannot execute Python/NumPy and native PROJ FFI")]
-    fn transform_matrix_preserves_spatial_columns_and_omits_epoch(
+    fn transform_columns_preserve_spatial_columns_and_omit_epoch(
         #[case] with_z: bool,
         #[case] with_t: bool,
         #[case] empty: bool,
     ) {
+        use pyo3::types::{PyTuple, PyTupleMethods as _};
+
         crate::test_support::initialize_python();
         Python::attach(|py| {
             let crs = 4326_i32.into_pyobject(py).expect("EPSG input").into_any();
@@ -978,39 +961,48 @@ mod tests {
                 false,
             )
             .expect("identity transform");
-            let output = output.bind(py);
-            let columns = if with_z { 3 } else { 2 };
-            assert_eq!(
-                output
-                    .getattr("shape")
-                    .expect("matrix shape")
-                    .extract::<(usize, usize)>()
-                    .expect("shape pair"),
-                (if empty { 0 } else { 2 }, columns)
-            );
-            assert!(
-                !output
-                    .getattr("flags")
-                    .expect("matrix flags")
-                    .getattr("writeable")
-                    .expect("writable flag")
-                    .extract::<bool>()
-                    .expect("boolean flag")
-            );
-            let values = output
-                .call_method0("tolist")
-                .expect("matrix rows")
-                .extract::<Vec<Vec<f64>>>()
-                .expect("numeric rows");
+            let output = output.bind(py).cast::<PyTuple>().expect("tuple of columns");
+            let expected_len = if with_z { 3 } else { 2 };
+            assert_eq!(output.len(), expected_len);
+            let expected_rows = if empty { 0 } else { 2 };
+            let mut actual_columns = Vec::with_capacity(expected_len);
+            for idx in 0..expected_len {
+                let col = output.get_item(idx).expect("column");
+                assert_eq!(
+                    col.getattr("shape")
+                        .expect("column shape")
+                        .extract::<(usize,)>()
+                        .expect("1D shape"),
+                    (expected_rows,)
+                );
+                assert!(
+                    !col.getattr("flags")
+                        .expect("column flags")
+                        .getattr("writeable")
+                        .expect("writable flag")
+                        .extract::<bool>()
+                        .expect("boolean flag")
+                );
+                actual_columns.push(
+                    col.call_method0("tolist")
+                        .expect("column list")
+                        .extract::<Vec<f64>>()
+                        .expect("float column"),
+                );
+            }
             let expected = if empty {
-                vec![]
+                if with_z {
+                    vec![vec![], vec![], vec![]]
+                } else {
+                    vec![vec![], vec![]]
+                }
             } else if with_z {
-                vec![vec![0.0, 1.0, 3.0], vec![-0.0, 2.0, 4.0]]
+                vec![vec![0.0, -0.0], vec![1.0, 2.0], vec![3.0, 4.0]]
             } else {
-                vec![vec![0.0, 1.0], vec![-0.0, 2.0]]
+                vec![vec![0.0, -0.0], vec![1.0, 2.0]]
             };
             assert_eq!(
-                values
+                actual_columns
                     .iter()
                     .flatten()
                     .map(|value| value.to_bits())

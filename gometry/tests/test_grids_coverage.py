@@ -59,10 +59,11 @@ def test_scalar_empty_errors_and_array_empty_is_a_group(cover, depth, label) -> 
 def test_array_first_row_budget_beats_later_invalid_latitude(cover, depth) -> None:
     first = gm.box(-2, -2, 2, 2, crs=4326)
     later = gm.Point(0, 95, crs=4326)
-    with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         cover(gm.GeometryArray([first, later], crs=4326), max_cells=1, **depth)
-    assert excinfo.value.param == 'max_cells'
-    assert excinfo.value.value == 1
+    assert excinfo.value.code == 'output_limit'
+    assert excinfo.value.parameter == 'max_cells'
+    assert excinfo.value.limit == 1
 
 
 @pytest.mark.parametrize(
@@ -148,7 +149,7 @@ def test_array_covers_return_groups() -> None:
         gm.tile_cover(polygons, zoom=10),
     ]
     for groups in cases:
-        assert isinstance(groups, gm.Groups)
+        assert isinstance(groups, gm.ListArray)
         assert len(groups) == 2
         assert isinstance(groups[0], gm.CellArray)
         assert len(groups[0]) > 0
@@ -177,7 +178,7 @@ def test_cover_accepts_geometry_iterables_and_keeps_missing_groups(
     empty = gm.from_wkt('POLYGON EMPTY', crs=4326)
     values = (geometry for geometry in (first, None, empty, second))
     groups = cover(values, **options)
-    assert isinstance(groups, gm.Groups)
+    assert isinstance(groups, gm.ListArray)
     assert len(groups) == 4
     assert list(groups[0]) == list(cover(first, **options))
     assert groups[1] is None
@@ -229,7 +230,7 @@ def test_public_grid_order_budget_and_array_parity(cover, depth, bounds) -> None
         assert [
             cell.token if hasattr(cell, 'token') else cell.id for cell in at_limit
         ] == keys
-        with pytest.raises(gm.GeometryError):
+        with pytest.raises(gm.ResourceLimitError):
             cover(polygon, cell_rule=rule, max_cells=len(keys) - 1, **depth)
 
         groups = cover(
@@ -408,7 +409,7 @@ def test_cell_identity_arguments_match_grid_families() -> None:
     cases = [
         (gm.H3Cell(21.0, 52.0, resolution=7),),
         (gm.S2Cell(21.0, 52.0, level=12),),
-        (gm.Tile(lon=21.0, lat=52.0, zoom=10),),
+        (gm.Tile(21.0, 52.0, zoom=10),),
     ]
     for (cell,) in cases:
         assert cell.contains(cell.id)
@@ -496,10 +497,10 @@ def test_tile_cover_polar_cap_matches_exact_rectangular_relations(
         gm.covers(source, rectangle) for rectangle in _tile_rectangles(within, crs=crs)
     )
 
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.tile_cover(source, zoom=4, cell_rule='overlap', max_cells=11)
     assert len(gm.tile_cover(source, zoom=4, cell_rule='overlap', max_cells=12)) == 12
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.tile_cover(source, zoom=4, cell_rule='within', max_cells=3)
     assert len(gm.tile_cover(source, zoom=4, cell_rule='within', max_cells=4)) == 4
 
@@ -637,7 +638,7 @@ def test_default_max_cells_names_knob_on_runaway():
     # Full-longitude world band (not a |Δlon|>180 seam edge — those normalize
     # to a narrow strip and no longer runaway under geographic covering).
     src = gm.box(-180.0, -85.0, 180.0, 85.0, crs=4326)
-    with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.tile_cover(src, zoom=12, cell_rule='bbox')
     _assert_not_panic(excinfo.value)
     assert '1000000' in str(excinfo.value) or '1_000_000' in str(excinfo.value)
@@ -648,7 +649,7 @@ def test_max_cells_none_allows_past_old_wall():
     # A covering that sits just above 1M cells with a tight budget must fail,
     # then succeed with None / a raised budget.
     src = gm.box(-10.0, -10.0, 10.0, 10.0, crs=4326)
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.tile_cover(src, zoom=10, cell_rule='bbox', max_cells=100)
     cov = gm.tile_cover(src, zoom=10, cell_rule='bbox', max_cells=None)
     assert len(cov) > 100
@@ -684,7 +685,7 @@ def test_s2_fixed_level_max_cells_is_a_hard_cap_like_other_grids():
         lambda: gm.tile_cover(area, zoom=8, max_cells=1),
     )
     for factory in factories:
-        with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+        with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
             factory()
         _assert_not_panic(excinfo.value)
 
@@ -707,7 +708,7 @@ def test_within_budget_charges_only_visible_cells(factory):
     assert len(factory(source, cell_rule='within', max_cells=len(visible))) == len(
         visible
     )
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         factory(source, cell_rule='within', max_cells=len(visible) - 1)
 
 
@@ -720,7 +721,7 @@ def test_s2_filtered_rules_budget_visible_emissions_only(rule):
 
     exact = gm.s2_cover(source, level=8, cell_rule=rule, max_cells=len(visible))
     assert list(exact) == list(visible)
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.s2_cover(source, level=8, cell_rule=rule, max_cells=len(visible) - 1)
 
 
@@ -752,7 +753,7 @@ def test_s2_adaptive_filtered_rules_coarsen_against_visible_cap(rule):
 def test_s2_min_level_rejects_unavoidable_visible_overflow(rule):
     source = gm.box(0, 0, 2, 2, crs=4326)
     floor = gm.s2_cover(source, level=8, cell_rule=rule, max_cells=None)
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.s2_cover(
             source,
             cell_rule=rule,
@@ -781,7 +782,7 @@ def test_grouped_cover_budget_is_cumulative(factory):
 
     result = factory(grouped, max_cells=total)
     assert sum(len(group) for group in result) == total
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         factory(grouped, max_cells=total - 1)
 
 
@@ -799,7 +800,7 @@ def test_s2_adaptive_array_cap_is_cumulative_for_point_rows() -> None:
 
     groups = gm.s2_cover(points, max_cells=3, **options)
     assert [len(group) for group in groups] == [1, 1, 1]
-    with pytest.raises(gm.GeometryError, match='max_cells'):
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
         gm.s2_cover(points, max_cells=2, **options)
 
 
@@ -830,7 +831,7 @@ def test_s2_adaptive_max_cells_caps_output():
 def test_s2_adaptive_high_min_level_max_cells_rejects_typed():
     """A high-min-level interior subtree rejects rather than reserving huge space."""
     source = gm.box(-10.0, -10.0, 10.0, 10.0, crs=4326)
-    with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(
             source,
             min_level=20,
@@ -874,10 +875,10 @@ def test_s2_cover_budget_equals_unlimited_fit_threshold():
             assert {c.id for c in got} == unlim_ids
             assert len(got) <= m
         if kk > 1:
-            with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+            with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
                 gm.s2_cover(geom, level=10, max_cells=kk - 1)
             _assert_not_panic(excinfo.value)
-            assert isinstance(excinfo.value, gm.GeometryError)
+            assert isinstance(excinfo.value, gm.ResourceLimitError)
 
 
 def test_h3_within_budget_counts_only_emitted_cells():
@@ -908,7 +909,7 @@ def test_h3_within_budget_counts_only_emitted_cells():
             )
             assert len(actual) <= cap
         if cap > 1:
-            with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+            with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
                 gm.h3_cover(source, 2, cell_rule='within', max_cells=cap - 1)
             _assert_not_panic(excinfo.value)
 
@@ -925,7 +926,7 @@ def test_h3_polygon_budget_stops_in_the_streamed_outline_owner(cell_rule: str) -
     source = gm.Polygon(
         [(-90.0, 0.0), (90.0, 0.0), (90.0, 1.0), (-90.0, 1.0)], crs=4326
     )
-    with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.h3_cover(source, 15, cell_rule=cell_rule, max_cells=1)
     _assert_not_panic(excinfo.value)
 
@@ -1001,7 +1002,7 @@ def test_s2_fixed_level_matrix_only_emits_level_l(level, cell_rule):
     # Array path agrees with scalar for one-row GeometryArray (Groups of cells).
     arr = gm.GeometryArray([src])
     arr_cov = gm.s2_cover(arr, level=level, cell_rule=cell_rule, max_cells=budget)
-    assert isinstance(arr_cov, gm.Groups)
+    assert isinstance(arr_cov, gm.ListArray)
     assert len(arr_cov) == 1
     row = arr_cov[0]
     assert {c.id for c in row} == {c.id for c in unlimited}
@@ -1020,8 +1021,8 @@ def test_s2_target_cells_respects_min_level_and_max_cells_stays_hard():
     assert levels
     assert min(levels) >= 4
     assert max(levels) <= 12
-    # Fixed-level that cannot fit raises a typed GeometryError naming max_cells.
-    with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+    # Fixed-level that cannot fit raises a typed ResourceLimitError naming max_cells.
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(src, level=14, max_cells=1)
     _assert_not_panic(excinfo.value)
 
@@ -1037,7 +1038,7 @@ def test_s2_level30_tiny_budget_rejects_without_frontier_flood():
     # Warm classifier / PROJ paths so the measured call is cover work.
     gm.s2_cover(gm.Point(0.0, 0.0, crs=4326), level=4, max_cells=8)
 
-    with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(line, level=30, max_cells=1)
 
     _assert_not_panic(excinfo.value)
@@ -1046,7 +1047,7 @@ def test_s2_level30_tiny_budget_rejects_without_frontier_flood():
 def test_s2_world_line_l20_tiny_budget_rejects():
     """World-spanning line at L20 + tiny budget raises max_cells (no flood)."""
     line = gm.LineString([(-179.0, 0.0), (179.0, 0.0)], crs=4326)
-    with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(line, level=20, max_cells=1)
     _assert_not_panic(excinfo.value)
 
@@ -1076,7 +1077,7 @@ def test_s2_fixed_level_threshold_n_identical_n_minus_one_raises():
     assert len(exact) == n
     assert {c.id for c in exact} == {c.id for c in unlimited}
     assert all(c.level == 10 for c in exact)
-    with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(src, level=10, max_cells=n - 1)
     _assert_not_panic(excinfo.value)
 
@@ -1104,6 +1105,6 @@ def test_s2_interior_subtree_rejects_before_enumeration():
     """Interior 4^Δ preflight rejects a huge fixed-level areal cover early."""
     # Large box + fine min_level: interior faces expand to 4^Δ terminals.
     src = gm.box(-60.0, -40.0, 60.0, 40.0, crs=4326)
-    with pytest.raises(gm.GeometryError, match='max_cells') as excinfo:
+    with pytest.raises(gm.ResourceLimitError, match='max_cells') as excinfo:
         gm.s2_cover(src, level=16, max_cells=100)
     _assert_not_panic(excinfo.value)

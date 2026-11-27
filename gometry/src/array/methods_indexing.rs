@@ -735,8 +735,9 @@ impl PyGeometryArray {
     /// CRSMismatchError
     ///     If ``value``'s CRS or coordinate-epoch metadata conflicts with the
     ///     array's.
-    /// ValueError
-    ///     If an array fill value has a different length.
+    /// GeometryError
+    ///     If an array fill value has a different length or contains missing
+    ///     geometries at rows this array needs.
     ///
     /// Examples
     /// --------
@@ -753,7 +754,7 @@ impl PyGeometryArray {
         if let Some(fill) = fill_array
             && fill.len() != self.len()
         {
-            return Err(PyValueError::new_err(format!(
+            return Err(GeometryError::new_err(format!(
                 "fill array length {} does not match GeometryArray length {}",
                 fill.len(),
                 self.len()

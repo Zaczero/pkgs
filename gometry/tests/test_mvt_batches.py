@@ -16,7 +16,7 @@ def test_one_shot_batches_encode_once_with_aligned_sparse_attributes() -> None:
     payload = gm.to_mvt(
         batches(),
         layer='items',
-        frame=gm.TileFrame((0, 0, 4, 4), crs=None),
+        frame=gm.TileBounds((0, 0, 4, 4), crs=None),
         extent=4,
         buffer=0,
     )
@@ -34,7 +34,7 @@ def test_prepared_batches_keep_null_and_sparse_properties_through_edits() -> Non
         ),
         gm.Features([gm.Point(3, 1)], properties=[{'b': 'x'}], ids=[2]),
     ])
-    frame = gm.TileFrame((0, 0, 4, 4), crs=None)
+    frame = gm.TileBounds((0, 0, 4, 4), crs=None)
     features = gm.mvt_prepare(batches, frame=frame, extent=4, buffer=0).features
     assert features.properties[:] == (None, {'a': 5}, {'b': 'x'})
     assert features[1:].column('a')[:] == (5, None)
@@ -53,7 +53,7 @@ def test_source_batches_preserve_order_and_validate_each_batch() -> None:
         gm.Features([gm.Point(2, 1)], properties=[{'b': 7}], ids=[2]),
     ]
     source = gm.MVTSource(iter(batches), crs=None, extent=4, buffer=0)
-    frame = gm.TileFrame((0, 0, 4, 4), crs=None)
+    frame = gm.TileBounds((0, 0, 4, 4), crs=None)
     features = gm.mvt_prepare(source, frame=frame).features
     assert features.ids == (0, 2)
     assert features.properties[:] == ({'a': 5}, {'b': 7})

@@ -46,10 +46,10 @@ def main() -> None:
     args = parser.parse_args()
     input_array = build_input(args.mix)
     for _ in range(2):
-        input_array.repair(method='linework')
+        input_array.make_valid(method='linework')
     prepare_measurement()
     started = time.perf_counter()
-    result = input_array.repair(method='linework')
+    result = input_array.make_valid(method='linework')
     elapsed = time.perf_counter() - started
     assert len(result) == 1000
     assert all(result.is_valid)
@@ -66,7 +66,7 @@ def main() -> None:
 
 def validate_case() -> None:
     input_array = gm.GeometryArray([gm.box(0.0, 0.0, 1.0, 1.0)])
-    result = input_array.repair(method='linework')
+    result = input_array.make_valid(method='linework')
     assert len(result) == 1 and all(result.is_valid)
     emit_validation(
         'case_repair_linework',

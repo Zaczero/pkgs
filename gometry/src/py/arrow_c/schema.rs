@@ -89,7 +89,7 @@ fn restore_arrow_schema(
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<OwnedArrowSchema>()?;
-    module.add_function(wrap_pyfunction!(restore_arrow_schema, module)?)?;
+    pyo3_extra::add_classes!(module; OwnedArrowSchema);
+    pyo3_extra::add_functions!(module; restore_arrow_schema);
     Ok(())
 }

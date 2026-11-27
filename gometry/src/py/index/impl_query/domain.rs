@@ -125,13 +125,9 @@ impl PySpatialIndex {
 
     /// Whether this index's shared frame is geographic. All rows and the query
     /// share this frame (`ensure_query_compatible`), so it is an index-level
-    /// property used by the quotient-aware relation path.
-    pub(crate) fn domain(&self) -> Result<TopologyDomain> {
-        self.metadata
-            .as_ref()
-            .map(crate::geometry::topology_domain)
-            .transpose()
-            .map(|domain| domain.unwrap_or(TopologyDomain::Cartesian))
+    /// property cached when the frame is established.
+    pub(crate) const fn domain(&self) -> TopologyDomain {
+        self.cached_domain
     }
 }
 

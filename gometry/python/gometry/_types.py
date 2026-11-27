@@ -23,6 +23,7 @@ and ``PolygonizeResult``.
 from __future__ import annotations
 
 import itertools
+import json
 import math
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -103,10 +104,12 @@ if TYPE_CHECKING:
     PyArrowRecordBatchReader: TypeAlias = pa.RecordBatchReader
     PyArrowCapsule: TypeAlias = object
     PyArrowSchemaCapsule: TypeAlias = object
+    GeoPandasDataFrame: TypeAlias = gpd.GeoDataFrame
     GeoPandasSeries: TypeAlias = gpd.GeoSeries
     PandasDataFrame: TypeAlias = pd.DataFrame
     PandasSeries: TypeAlias = pd.Series
     PandasIndex: TypeAlias = pd.Index
+    PolarsDataFrame: TypeAlias = pl.DataFrame
     PolarsSeries: TypeAlias = pl.Series
 else:
     PyArrowArray: TypeAlias = ForwardRef('pa.Array | pa.ExtensionArray')
@@ -117,10 +120,12 @@ else:
     PyArrowRecordBatchReader: TypeAlias = ForwardRef('pa.RecordBatchReader')
     PyArrowCapsule: TypeAlias = object
     PyArrowSchemaCapsule: TypeAlias = object
+    GeoPandasDataFrame: TypeAlias = ForwardRef('gpd.GeoDataFrame')
     GeoPandasSeries: TypeAlias = ForwardRef('gpd.GeoSeries')
     PandasDataFrame: TypeAlias = ForwardRef('pd.DataFrame')
     PandasSeries: TypeAlias = ForwardRef('pd.Series')
     PandasIndex: TypeAlias = ForwardRef('pd.Index')
+    PolarsDataFrame: TypeAlias = ForwardRef('pl.DataFrame')
     PolarsSeries: TypeAlias = ForwardRef('pl.Series')
     PyprojCrs: TypeAlias = ForwardRef('pyproj.CRS')
     PyprojAreaOfInterest: TypeAlias = ForwardRef('pyproj.aoi.AreaOfInterest')
@@ -130,8 +135,9 @@ from gometry._lib import (
     Geometry,
     GeometryArray,
     GeometryError,
-    Groups,
     LineString,
+    ListArray,
+    ParseError,
     Point,
     Polygon,
     _iter_feature_rows,
@@ -426,22 +432,37 @@ CellRule: TypeAlias = Literal['center', 'within', 'overlap', 'bbox']
 
 class Cell(Protocol):
     """One cell of a discrete global grid — the uniform surface every cell
-    class (``H3Cell``, ``S2Cell``, ...) satisfies structurally, without
-    inheriting it. Annotate grid-system-agnostic code with this protocol::
+    class (``H3Cell``, ``S2Cell``, ``GeohashCell``, ``Tile``) satisfies
+    structurally, without inheriting it. Annotate grid-system-agnostic code
+    with this protocol:
 
-        import gometry as gm
+    ```python
+    import gometry as gm
 
-        def ring_area(cell: gm.Cell) -> float:
-            return sum(neighbor.area for neighbor in cell.neighbors)
+    def ring_area(cell: gm.Cell) -> float:
+        return sum(neighbor.area for neighbor in cell.neighbors)
+    ```
 
-    Each system keeps its own named depth property (``resolution``,
-    ``level``) next to this shared surface; ``parent``/``children`` accept
-    the depth positionally, defaulting to one step coarser/finer.
+    Each system keeps its own named depth property (``resolution``, ``level``,
+    ``precision``, ``zoom``) alongside the uniform ``depth`` property;
+    ``parent``/``children`` accept the depth positionally, defaulting to one
+    step coarser/finer.
 
     ``contains``/``intersects`` are typed to accept a cell or its ``token``.
     Numeric-id systems also accept ``int`` ids on the concrete classes; the
     protocol leaves that out so token-based systems satisfy it too.
     """
+
+    @property
+    def depth(self) -> int:
+        """Hierarchy depth of this cell (resolution, level, precision, or zoom).
+
+        Returns
+        -------
+        int
+            Non-negative hierarchy depth in the cell's grid system.
+        """
+        ...
 
     @property
     def token(self) -> str:
@@ -705,7 +726,7 @@ WktVersion: TypeAlias = Literal[
 ]
 
 WktAxisRule: TypeAlias = Literal['auto', 'yes', 'no']
-#: Repair backend for ``repair``.
+#: Repair backend for ``make_valid``.
 RepairMethod: TypeAlias = Literal['linework', 'structure']
 #: Ordinate layout of a geometry: which of X/Y/Z/M are present.
 CoordinateAxes: TypeAlias = Literal['XY', 'XYZ', 'XYM', 'XYZM']
@@ -812,6 +833,14 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         -------
         Feature
             The immutable feature snapshot.
+
+        Raises
+        ------
+        TypeError
+            If ``geometry``, ``properties``, or ``id`` has an unsupported type.
+        GeometryError
+            If a numeric ``id`` is non-finite or a mapping contains duplicate
+            keys.
         """
         if geometry is not None and not isinstance(geometry, Geometry):
             raise TypeError('geometry must be a Geometry or None')
@@ -958,12 +987,47 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
     def _geojson_property(self) -> dict[str, Any] | None:
         return None if self._properties is None else mutable_value(self._properties)
 
+    def to_geojson(self, *, drop_epoch: bool = False) -> str:
+        """Serialize this feature as an RFC 7946 GeoJSON Feature string.
+
+        Parameters
+        ----------
+        drop_epoch : bool, default False
+            GeoJSON cannot encode coordinate epoch metadata. If ``False``, an
+            epoch-bearing geometry raises ``GeometryError``; pass ``True`` to
+            acknowledge and drop the epoch metadata.
+
+        Returns
+        -------
+        str
+            Compact RFC 7946 GeoJSON Feature JSON string.
+
+        Raises
+        ------
+        GeometryError
+            If coordinate epoch metadata is present without ``drop_epoch=True``.
+        InvalidGeometryError
+            If the geometry has an M ordinate or coordinates outside WGS 84
+            longitude/latitude bounds.
+        CRSError
+            If a CRS-tagged geometry is not WGS 84 longitude/latitude.
+        TypeError
+            If a property value is not JSON-serializable.
+        """
+        from gometry._lib import _to_feature
+
+        return json.dumps(
+            _to_feature(self, drop_epoch=drop_epoch),
+            allow_nan=False,
+            separators=(',', ':'),
+        )
+
     @property
     def __geo_interface__(self) -> GeoJsonFeature:
         """A detached GeoJSON Feature mapping."""
-        from gometry._lib import to_feature
+        from gometry._lib import _to_feature
 
-        return to_feature(self)
+        return _to_feature(self)
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(f'cannot set attribute {name!r} on frozen Feature')
@@ -1118,7 +1182,7 @@ def _snapshot_feature_columns(
         elif isinstance(values, np.ndarray) and values.dtype.kind in 'biufmMSU':
             array = np.asarray(values)
             if array.ndim != 1:
-                raise ValueError(f'column {name!r} must be one-dimensional')
+                raise GeometryError(f'column {name!r} must be one-dimensional')
             if len(array) != rows:
                 raise GeometryError(
                     f'column {name!r} length {len(array)} does not match geometries length {rows}'
@@ -1452,6 +1516,14 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         -------
         Features
             The immutable, aligned feature collection.
+
+        Raises
+        ------
+        TypeError
+            If column names are not strings or inputs have unsupported types.
+        GeometryError
+            If any column or ``ids`` length mismatches ``geometries``, a
+            numeric column is not 1D, or a numeric ID is non-finite.
         """
         if not isinstance(geometries, GeometryArray):
             geometries = GeometryArray(geometries)
@@ -1533,6 +1605,11 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         -------
         Features
             A new collection sharing the existing properties and IDs.
+
+        Raises
+        ------
+        GeometryError
+            If ``geometries`` length does not match the feature count.
         """
         if not isinstance(geometries, GeometryArray):
             geometries = GeometryArray(geometries)
@@ -1576,6 +1653,14 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         -------
         Features
             A new collection with the replacement IDs.
+
+        Raises
+        ------
+        TypeError
+            If ``ids`` has an unsupported type or contains invalid ID values.
+        GeometryError
+            If ``ids`` length does not match the feature count or a numeric ID
+            is non-finite.
         """
         return self._retain_metadata(
             type(self)._from_property_rows(
@@ -1610,6 +1695,14 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         -------
         Features
             A new collection with the supplied columns snapshotted.
+
+        Raises
+        ------
+        TypeError
+            If column names are not strings or values have unsupported types.
+        GeometryError
+            If any column length does not match the feature count or a numeric
+            column is not 1D.
         """
         additions = _snapshot_feature_columns(columns, len(self))
         return self._retain_metadata(
@@ -1648,6 +1741,11 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         -------
         Features
             A new collection with the selected property columns.
+
+        Raises
+        ------
+        TypeError
+            If ``names`` is a string/bytes object or not an iterable of strings.
         """
         if isinstance(names, (str, bytes, bytearray)):
             raise TypeError('column names must be an iterable of strings')
@@ -1710,10 +1808,260 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         -------
         pyarrow.Table
             A geometry-bearing Arrow table with aligned properties and IDs.
+
+        Raises
+        ------
+        ModuleNotFoundError
+            If pyarrow is not installed.
+        TypeError
+            If column names are not strings or a property column cannot be
+            converted to Arrow.
+        GeometryError
+            If ``id_column`` is supplied when features have no ID column, or if
+            the geometry or ID column name conflicts with another column.
         """
         from gometry._feature_arrow import to_arrow
 
         return to_arrow(self, geometry=geometry, id_column=id_column, encoding=encoding)
+
+    def to_geojson(self, *, drop_epoch: bool = False) -> str:
+        """Serialize these features as an RFC 7946 GeoJSON FeatureCollection string.
+
+        Parameters
+        ----------
+        drop_epoch : bool, default False
+            GeoJSON cannot encode coordinate epoch metadata. If ``False``, an
+            epoch-bearing geometry raises ``GeometryError``; pass ``True`` to
+            acknowledge and drop the epoch metadata.
+
+        Returns
+        -------
+        str
+            Compact RFC 7946 GeoJSON FeatureCollection JSON string.
+
+        Raises
+        ------
+        GeometryError
+            If coordinate epoch metadata is present without ``drop_epoch=True``.
+        InvalidGeometryError
+            If a geometry has an M ordinate or coordinates outside WGS 84
+            longitude/latitude bounds.
+        CRSError
+            If a CRS-tagged geometry is not WGS 84 longitude/latitude.
+        TypeError
+            If a property value is not JSON-serializable.
+        """
+        from gometry._lib import _to_feature_collection
+
+        return json.dumps(
+            _to_feature_collection(self, drop_epoch=drop_epoch),
+            allow_nan=False,
+            separators=(',', ':'),
+        )
+
+    def to_pandas(
+        self,
+        *,
+        geometry: str | None = None,
+        id_column: str | None = None,
+    ) -> PandasDataFrame:
+        """Export aligned geometries, properties, and IDs as a pandas DataFrame.
+
+        Geometry columns use ``GeometryExtensionArray`` without copying native
+        storage.
+
+        Parameters
+        ----------
+        geometry : str or None, default None
+            Geometry column name. ``None`` retains the imported name when
+            available, otherwise uses ``'geometry'``.
+        id_column : str or None, default None
+            ID column name. ``None`` retains the existing name when available.
+
+        Returns
+        -------
+        pandas.DataFrame
+            DataFrame containing the geometry column, property columns, and
+            optional feature ID column.
+
+        Raises
+        ------
+        ModuleNotFoundError
+            If pandas is not installed.
+        TypeError
+            If ``geometry`` or ``id_column`` is not a string or ``None``.
+        GeometryError
+            If ``id_column`` is supplied when features have no ID column, or if
+            the geometry or ID column name conflicts with another column.
+        """
+        from gometry._feature_arrow import _property_columns
+        from gometry._lib import _ArrowColumn
+        from gometry._pandas import pd
+
+        geometry_name = (
+            ('geometry' if self._geometry_column is None else self._geometry_column)
+            if geometry is None
+            else geometry
+        )
+        if not isinstance(geometry_name, str):
+            raise TypeError('geometry must be a column name or None')
+        if id_column is not None and not isinstance(id_column, str):
+            raise TypeError('id_column must be a column name or None')
+        role_name = self._id_column if id_column is None else id_column
+        if self._id_column is None and id_column is not None:
+            raise GeometryError('features have no ID column to rename')
+
+        columns = _property_columns(self)
+        if geometry_name in columns:
+            raise GeometryError(
+                f'geometry column {geometry_name!r} conflicts with a property'
+            )
+        if role_name is not None and (
+            role_name == geometry_name or role_name in columns
+        ):
+            raise GeometryError(
+                f'ID column {role_name!r} conflicts with another column'
+            )
+
+        data: dict[str, Any] = {geometry_name: self.geometries.to_pandas()}
+        for name, values in columns.items():
+            if isinstance(values, GeometryArray):
+                data[name] = values.to_pandas()
+            elif isinstance(values, _ArrowColumn):
+                data[name] = pd.Series(list(values), dtype=object)
+            else:
+                data[name] = values
+        if role_name is not None:
+            data[role_name] = pd.Series(list(self.ids), dtype=object)
+        frame = pd.DataFrame(data)
+        if role_name is not None:
+            frame.attrs['gometry:feature_id'] = role_name
+        return frame
+
+    def to_polars(
+        self,
+        *,
+        geometry: str | None = None,
+        id_column: str | None = None,
+        drop_crs: bool = False,
+        drop_epoch: bool = False,
+    ) -> PolarsDataFrame:
+        """Export aligned geometries, properties, and IDs as a Polars DataFrame.
+
+        Geometry columns are encoded as binary WKB/EWKB via :func:`to_polars`.
+
+        Parameters
+        ----------
+        geometry : str or None, default None
+            Geometry column name. ``None`` retains the imported name when
+            available, otherwise uses ``'geometry'``.
+        id_column : str or None, default None
+            ID column name. ``None`` retains the existing name when available.
+        drop_crs : bool, default False
+            Allow encoding without CRS metadata when a CRS cannot be embedded
+            as an EWKB SRID.
+        drop_epoch : bool, default False
+            Allow encoding an epoch-bearing geometry column without epoch
+            metadata.
+
+        Returns
+        -------
+        polars.DataFrame
+            DataFrame containing WKB/EWKB geometry columns, property columns,
+            and optional feature ID column.
+
+        Raises
+        ------
+        ModuleNotFoundError
+            If polars is not installed.
+        TypeError
+            If ``geometry`` or ``id_column`` is not a string or ``None``.
+        GeometryError
+            If ``id_column`` is supplied when features have no ID column, if a
+            column name conflicts, or if CRS or epoch metadata would be lost
+            without acknowledgement.
+        """
+        from gometry._feature_arrow import _property_columns
+        from gometry._lib import _ArrowColumn
+        from gometry._polars import _polars, to_polars
+
+        pl = _polars()
+        geometry_name = (
+            ('geometry' if self._geometry_column is None else self._geometry_column)
+            if geometry is None
+            else geometry
+        )
+        if not isinstance(geometry_name, str):
+            raise TypeError('geometry must be a column name or None')
+        if id_column is not None and not isinstance(id_column, str):
+            raise TypeError('id_column must be a column name or None')
+        role_name = self._id_column if id_column is None else id_column
+        if self._id_column is None and id_column is not None:
+            raise GeometryError('features have no ID column to rename')
+
+        columns = _property_columns(self)
+        if geometry_name in columns:
+            raise GeometryError(
+                f'geometry column {geometry_name!r} conflicts with a property'
+            )
+        if role_name is not None and (
+            role_name == geometry_name or role_name in columns
+        ):
+            raise GeometryError(
+                f'ID column {role_name!r} conflicts with another column'
+            )
+
+        series = [
+            to_polars(
+                self.geometries,
+                name=geometry_name,
+                drop_crs=drop_crs,
+                drop_epoch=drop_epoch,
+            )
+        ]
+        for name, values in columns.items():
+            if isinstance(values, GeometryArray):
+                series.append(
+                    to_polars(
+                        values,
+                        name=name,
+                        drop_crs=drop_crs,
+                        drop_epoch=drop_epoch,
+                    )
+                )
+            elif isinstance(values, _ArrowColumn):
+                series.append(pl.Series(name, list(values)))
+            else:
+                series.append(pl.Series(name, values))
+        if role_name is not None:
+            series.append(pl.Series(role_name, list(self.ids)))
+        return pl.DataFrame(series)
+
+    def to_geopandas(self, *, drop_epoch: bool = False) -> GeoPandasDataFrame:
+        """Export aligned geometries, properties, and IDs as a GeoDataFrame.
+
+        Parameters
+        ----------
+        drop_epoch : bool, default False
+            Allow encoding an epoch-bearing geometry column even though
+            GeoPandas WKB storage cannot represent coordinate epoch metadata.
+
+        Returns
+        -------
+        geopandas.GeoDataFrame
+            GeoDataFrame with CRS retained from the geometry array.
+
+        Raises
+        ------
+        ModuleNotFoundError
+            If geopandas is not installed.
+        GeometryError
+            If a geometry column carries a coordinate epoch and ``drop_epoch``
+            is false, or if column names conflict.
+        """
+        from gometry._geopandas import to_geopandas
+
+        return to_geopandas(self, drop_epoch=drop_epoch)
 
     def to_geoparquet(
         self,
@@ -1737,6 +2085,13 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         -------
         None
             The output is written to the supplied destination.
+
+        Raises
+        ------
+        ModuleNotFoundError
+            If pyarrow is not installed.
+        GeometryError
+            If encoding options or column names are invalid.
         """
         from gometry._geoparquet import to_geoparquet
 
@@ -1841,9 +2196,9 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
     @property
     def __geo_interface__(self) -> GeoJsonFeatureCollection:
         """Return a fresh GeoJSON FeatureCollection with this record's metadata."""
-        from gometry._lib import to_feature_collection
+        from gometry._lib import _to_feature_collection
 
-        return to_feature_collection(self)
+        return _to_feature_collection(self)
 
     def _geojson_properties(self) -> tuple[dict[str, Any] | None, ...]:
         return self._properties.mutable_rows()
@@ -1991,7 +2346,9 @@ def _restore_features_v2(
                 result._id_column,
             )
     else:
-        raise ValueError('unknown feature snapshot representation')
+        error = ParseError('unknown feature snapshot representation')
+        error.format = 'pickle'
+        raise error
     object.__setattr__(result, '_id_column', id_column)
     object.__setattr__(result, '_arrow_schema', arrow_schema)
     object.__setattr__(result, '_geometry_column', geometry_column)
@@ -2036,7 +2393,7 @@ class PolygonizeResult(NamedTuple, Generic[_GroupMissingT_co]):
 
     Returned by `polygonize_all(diagnostics=True)`; unpacks as ``(polygons, cut_edges,
     dangles, invalid_rings)``, or use the named fields. ``polygons`` is the
-    pooled result; each diagnostic is a `Groups` of `GeometryArray[LineString]`
+    pooled result; each diagnostic is a `ListArray` of `GeometryArray[LineString]`
     rows, one per input source. Missing sources yield ``None`` rows, distinct
     from present sources with no diagnostic linework. The generic argument is
     ``None`` when source rows may be missing; it defaults to ``Never`` for dense
@@ -2046,13 +2403,13 @@ class PolygonizeResult(NamedTuple, Generic[_GroupMissingT_co]):
     polygons: GeometryArray[Polygon]
     """The polygons formed from the noded linework."""
 
-    cut_edges: Groups[GeometryArray[LineString] | _GroupMissingT_co]
+    cut_edges: ListArray[GeometryArray[LineString] | _GroupMissingT_co]
     """Noded edges that are not part of a polygon, grouped by source row."""
 
-    dangles: Groups[GeometryArray[LineString] | _GroupMissingT_co]
+    dangles: ListArray[GeometryArray[LineString] | _GroupMissingT_co]
     """Noded edges with at least one free end, grouped by source row."""
 
-    invalid_rings: Groups[GeometryArray[LineString] | _GroupMissingT_co]
+    invalid_rings: ListArray[GeometryArray[LineString] | _GroupMissingT_co]
     """Invalid noded rings or duplicate edges, grouped by source row."""
 
     def __reduce__(
@@ -2063,9 +2420,9 @@ class PolygonizeResult(NamedTuple, Generic[_GroupMissingT_co]):
 
 def _restore_polygonize_result_v1(
     polygons: GeometryArray[Polygon],
-    cut_edges: Groups[GeometryArray[LineString] | _GroupMissingT_co],
-    dangles: Groups[GeometryArray[LineString] | _GroupMissingT_co],
-    invalid_rings: Groups[GeometryArray[LineString] | _GroupMissingT_co],
+    cut_edges: ListArray[GeometryArray[LineString] | _GroupMissingT_co],
+    dangles: ListArray[GeometryArray[LineString] | _GroupMissingT_co],
+    invalid_rings: ListArray[GeometryArray[LineString] | _GroupMissingT_co],
 ) -> PolygonizeResult[_GroupMissingT_co]:
     return PolygonizeResult(polygons, cut_edges, dangles, invalid_rings)
 
@@ -2329,8 +2686,8 @@ class CrsDatumInfo(TypedDict):
 
 class CrsEllipsoidInfo(TypedDict):
     name: str | None
-    semi_major_metre: float
-    semi_minor_metre: float
+    semi_major_meter: float
+    semi_minor_meter: float
     inverse_flattening: float
     is_semi_minor_computed: bool
 

@@ -221,7 +221,7 @@ impl PyCircle {
     /// approximation as geographic Point.buffer. Geographic output is in the source CRS.
     /// Empty circles return POLYGON EMPTY. Finite numeric solutions can exist
     /// even when polygon coordinates cannot be represented, in which case this
-    /// method raises OverflowError without invalidating the numerical solution.
+    /// method raises RepresentabilityError without invalidating the numerical solution.
     ///
     /// Parameters
     /// ----------
@@ -238,7 +238,7 @@ impl PyCircle {
     /// ------
     /// GeometryError
     ///     If the segment count is not positive or cannot be represented.
-    /// OverflowError
+    /// RepresentabilityError
     ///     If the certified polygon cannot be represented with finite coordinates.
     /// CRSError
     ///     If a geographic polygon cannot fit the local projection's accuracy domain.
@@ -663,7 +663,7 @@ impl PyCircleArray {
     /// ------
     /// GeometryError
     ///     If the segment count is not positive or cannot be represented.
-    /// OverflowError
+    /// RepresentabilityError
     ///     If a certified polygon cannot be represented with finite coordinates.
     /// CRSError
     ///     If a geographic realization exceeds the local-projection accuracy domain.

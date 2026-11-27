@@ -2,7 +2,7 @@ use crate::boundary::buffer_endian::{buffer_item_count, try_typed_buffer};
 use crate::boundary::coordinate_input::broadcast_optional_coordinate_input;
 use crate::boundary::metadata::resolve_frame_rows;
 use crate::geometry::{GeometryKind, MOrdinate, Point, Shape, ZOrdinate};
-use crate::py::errors::geometry_type_err;
+use crate::py::errors::geometry_type_err_with;
 use crate::py::functions::constructors::{
     Bound, CoordSeq, Frame, InvalidGeometryError, PyAny, PyAnyMethods as _, PyGeometry,
     PyGeometryArray, PyResult, Python, Typed, broadcast_coordinate_group,
@@ -240,10 +240,11 @@ fn points_from_rows(
                 | Shape::GeometryCollection(_)
                 | Shape::Empty(..)) => {
                     return Err(crate::note_array_row(
-                        geometry_type_err(format!(
-                            "points rows must be Points, got {}",
-                            shape.geometry_type()
-                        )),
+                        geometry_type_err_with(
+                            format!("points rows must be Points, got {}", shape.geometry_type()),
+                            "Point",
+                            Some(shape.geometry_type()),
+                        ),
                         row,
                     ));
                 },

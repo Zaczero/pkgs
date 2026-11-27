@@ -22,6 +22,7 @@ macro_rules! unary_spine_shapes {
         $kernel:expr
     ) => {
         crate::dispatch::unary_scalar_shape($py, $self, $op, $unit, $kernel)
+            .map_err(|err| crate::py::errors::note_scalar_geometry_type_got(err, $self))
     };
     (
         array,
@@ -33,6 +34,7 @@ macro_rules! unary_spine_shapes {
         $kernel:expr
     ) => {
         crate::dispatch::unary_array_shapes($py, $self, $op, $unit, None, $kernel)
+            .map_err(|err| crate::py::errors::note_array_geometry_type_got(err, $self))
     };
     (
         array,
@@ -51,6 +53,7 @@ macro_rules! unary_spine_shapes {
             Some(&crate::dispatch::PackedUnary::Synthesized),
             $kernel,
         )
+        .map_err(|err| crate::py::errors::note_array_geometry_type_got(err, $self))
     };
 }
 
@@ -65,6 +68,7 @@ macro_rules! unary_spine_f64 {
         $kernel:expr
     ) => {
         crate::dispatch::unary_scalar($py, $self, $op, $unit, $kernel)
+            .map_err(|err| crate::py::errors::note_scalar_geometry_type_got(err, $self))
     };
     (
         array,
@@ -75,6 +79,7 @@ macro_rules! unary_spine_f64 {
         $kernel:expr
     ) => {
         crate::dispatch::unary_array($py, $self, $op, $unit, None, $kernel)
+            .map_err(|err| crate::py::errors::note_array_geometry_type_got(err, $self))
     };
 }
 
@@ -90,6 +95,7 @@ macro_rules! unary_spine_shapes_extras {
         $kernel:expr
     ) => {
         crate::dispatch::unary_array_shapes($py, $self, $op, $unit, Some(&$packed), $kernel)
+            .map_err(|err| crate::py::errors::note_array_geometry_type_got(err, $self))
     };
 }
 

@@ -1,6 +1,8 @@
 use pyo3::IntoPyObjectExt as _;
 
 use super::*;
+use crate::error::ParseFormat;
+use crate::py::errors::parse_error;
 
 impl frozen_i64_owner::Sealed for PyCellArray {}
 impl ImmutableSliceOwner<u64> for PyCellArray {}
@@ -447,14 +449,22 @@ pub(crate) fn _unpickle_cell_array_v1(
     grid: &str,
     mask: &Bound<'_, PyAny>,
 ) -> PyResult<PyCellArray> {
-    let kind = GridKind::parse(grid)?;
+    let kind = GridKind::parse(grid).map_err(|_| {
+        parse_error(
+            format!("unknown cell array grid {grid:?}"),
+            ParseFormat::Pickle,
+        )
+    })?;
     let (ids, missing) = if mask.is_none() {
         let collected = super::grid_kind::collect_ids(ids, kind)?;
         (collected.ids, collected.missing)
     } else {
-        let mask = mask
-            .cast::<PyBytes>()
-            .map_err(|_| PyValueError::new_err("CellArray pickle mask must be bytes or None"))?;
+        let mask = mask.cast::<PyBytes>().map_err(|_| {
+            parse_error(
+                "CellArray pickle mask must be bytes or None",
+                ParseFormat::Pickle,
+            )
+        })?;
         let bytes = mask.as_bytes();
         let mut present_count = 0_usize;
         for &value in bytes {
@@ -462,22 +472,25 @@ pub(crate) fn _unpickle_cell_array_v1(
                 0 => present_count = present_count.wrapping_add(1),
                 1 => {},
                 _ => {
-                    return Err(PyValueError::new_err(
+                    return Err(parse_error(
                         "CellArray pickle mask must contain only 0 or 1",
+                        ParseFormat::Pickle,
                     ));
                 },
             }
         }
         let present = super::grid_kind::collect_ids(ids, kind)?;
         if present.missing.is_some() {
-            return Err(PyValueError::new_err(
+            return Err(parse_error(
                 "CellArray pickle identities must not contain missing rows",
+                ParseFormat::Pickle,
             ));
         }
         let present = present.ids;
         if present_count != present.len() {
-            return Err(PyValueError::new_err(
+            return Err(parse_error(
                 "CellArray pickle mask present count does not match identities",
+                ParseFormat::Pickle,
             ));
         }
         let mut logical_ids = Vec::with_capacity(bytes.len());

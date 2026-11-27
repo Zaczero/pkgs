@@ -1,4 +1,5 @@
 use crate::dispatch::{MetricOp, kernels};
+use crate::py::errors::{note_array_geometry_type_got, note_scalar_geometry_type_got};
 use crate::py::methods::unary_constructive_methods::{
     Bound, DefaultedF64Input, DistanceUnit, F64Param, Py, PyAny, PyErr, PyGeometry,
     PyGeometryArray, PyResult, Python, pymethods,
@@ -121,7 +122,8 @@ impl PyGeometry {
             crate::dispatch::Operation::Metric(MetricOp::MaximumInscribedCircle),
             unit,
             move |data, ctx| kernels::unary_circle(data, ctx, tolerance.as_ref(), true, unit)
-        )?;
+        )
+        .map_err(|err| note_scalar_geometry_type_got(err, self))?;
         crate::broadcast::BulkElement::into_py(circle, py, &self.frame)
     }
     #[doc = doc_minimum_bounding_circle!(scalar)]
@@ -206,6 +208,7 @@ impl PyGeometryArray {
             unit,
             move |data, ctx| kernels::unary_circle(data, ctx, tolerance.as_ref(), true, unit)
         )
+        .map_err(|err| note_array_geometry_type_got(err, self))
     }
     #[doc = doc_minimum_bounding_circle!(array)]
     #[pyo3(signature = (*, unit = None))]

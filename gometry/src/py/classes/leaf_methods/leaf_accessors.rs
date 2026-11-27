@@ -4,7 +4,7 @@ use crate::py::classes::leaf_methods::{
     GeometryKind, PyLineString, PyPoint, PyPolygon, PyRef, PyResult, Python, Shape, Typed,
     pymethods,
 };
-use crate::py::errors::geometry_type_err;
+use crate::py::errors::geometry_type_err_with;
 use crate::{Bound, DistanceUnit, NavigationPath, Py, PyAny};
 
 #[derive(Clone, Copy)]
@@ -21,12 +21,20 @@ impl PyPoint {
             Shape::Point(point) => match axis {
                 PointAxis::X => Ok(point.x),
                 PointAxis::Y => Ok(point.y),
-                PointAxis::Z => point
-                    .z()
-                    .ok_or_else(|| geometry_type_err("Point geometry has no Z coordinate")),
-                PointAxis::M => point
-                    .m()
-                    .ok_or_else(|| geometry_type_err("Point geometry has no M coordinate")),
+                PointAxis::Z => point.z().ok_or_else(|| {
+                    geometry_type_err_with(
+                        "Point geometry has no Z coordinate",
+                        "Point Z",
+                        Some("Point"),
+                    )
+                }),
+                PointAxis::M => point.m().ok_or_else(|| {
+                    geometry_type_err_with(
+                        "Point geometry has no M coordinate",
+                        "Point M",
+                        Some("Point"),
+                    )
+                }),
             },
             Shape::Empty(GeometryKind::Point, _) => match axis {
                 PointAxis::X => Err(PyAttributeError::new_err("empty point has no x coordinate")),

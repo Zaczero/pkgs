@@ -29,7 +29,7 @@ def test_line_interpolate_counts_distances_and_index_reuse() -> None:
     rows = gm.GeometryArray([line, gm.LineString([(0, 0), (4, 0)])])
     assert [point.x for point in rows.line_interpolate(at=[2.5, 1.0])] == [2.5, 1.0]
     per_row = rows.line_interpolate(count=2)
-    assert isinstance(per_row, gm.Groups)
+    assert isinstance(per_row, gm.ListArray)
     assert [[p.x for p in part] for part in per_row] == [[0.0, 10.0], [0.0, 4.0]]
     varied = rows.line_interpolate(count=[2, 3])
     assert [[p.x for p in part] for part in varied] == [
@@ -39,7 +39,7 @@ def test_line_interpolate_counts_distances_and_index_reuse() -> None:
     assert [(p.z, p.m) for p in per_row[0]] == [(0.0, 10.0), (10.0, 20.0)]
     geographic_rows = gm.GeometryArray([geographic, geographic])
     geographic_groups = geographic_rows.line_interpolate(count=2)
-    assert isinstance(geographic_groups, gm.Groups)
+    assert isinstance(geographic_groups, gm.ListArray)
     assert geographic_groups[0][0].x == pytest.approx(0.0)
     assert geographic_groups[0][1].x == pytest.approx(1.0, abs=0.01)
     mixed_missing = gm.GeometryArray([line, None, gm.LineString([(0, 0), (4, 0)])])

@@ -39,6 +39,17 @@ macro_rules! grid_cell_common_pymethods {
                 $nbytes
             }
 
+            /// Uniform hierarchy depth of this cell (resolution, level,
+            /// precision, or zoom).
+            ///
+            /// Returns
+            /// -------
+            /// int
+            #[getter]
+            fn depth(&self) -> u8 {
+                $crate::grid::cell::HierarchicalCell::depth(self.cell)
+            }
+
             /// `sys.getsizeof` support for this heap-free scalar cell.
             fn __sizeof__(slf: &pyo3::Bound<'_, Self>) -> pyo3::PyResult<isize> {
                 $crate::py::sizeof::python_sizeof(slf.py(), slf.as_any(), 0)
@@ -361,165 +372,5 @@ macro_rules! grid_cell_common_pymethods {
     };
     (@type_error $repr:ident) => {
         "    If ``other`` is not a valid cell object, id, or token."
-    };
-}
-
-macro_rules! grid_free_functions {
-    (
-        @set_algebra {
-            cell_set_arg: $cell_set_arg:ident,
-            cell_type: $cell_type:ty,
-            label: $label:literal,
-            cell_doc: $cell_doc:literal,
-            item_doc: $item_doc:literal,
-            contract_doc: $contract_doc:literal,
-            parse_error_doc: $parse_error_doc:literal,
-            parse_cell: $parse_cell:expr,
-            array: |$array_cells:ident| $array_expr:expr,
-            union: $union:ident,
-            intersection: $intersection:ident,
-            difference: $difference:ident,
-            example_union: $example_union:literal,
-            example_intersection: $example_intersection:literal,
-            example_difference: $example_difference:literal $(,)?
-        }
-    ) => {
-        #[doc = concat!(
-                            "Collect and normalize one or an iterable of ",
-                            $label,
-                            " cells (sorted, deduplicated, sibling-merged) for the set algebra. ",
-                            "Missing values inside an iterable are skipped."
-                        )]
-        pub(super) fn $cell_set_arg(
-            cells: &pyo3::Bound<'_, pyo3::PyAny>,
-        ) -> pyo3::PyResult<crate::grid::cell_set::CanonicalCellSet<$cell_type>> {
-            use pyo3::types::PyAnyMethods as _;
-
-            if cells.is_none() {
-                return Err(pyo3::exceptions::PyTypeError::new_err(
-                    "a cell set must be a cell or iterable; pass an empty iterable for an empty set",
-                ));
-            }
-            let items = crate::py::cells::cell_items(cells)?;
-            let ids = items
-                .iter()
-                .filter(|cell| !cell.is_none())
-                .map(|cell| $parse_cell(cell))
-                .collect::<pyo3::PyResult<Vec<_>>>()?;
-            Ok(crate::grid::cell_set::CanonicalCellSet::new(ids))
-        }
-
-        #[doc = concat!("Hierarchy-aware union of two ", $label, " cell sets.")]
-        ///
-        /// Returns the normalized cell union in the grid's public identity
-        /// order: contained cells are absorbed by their ancestors and complete
-        /// sibling groups are merged into parents.
-        #[doc = $contract_doc]
-        ///
-        /// Parameters
-        /// ----------
-        #[doc = concat!("left, right : ", $item_doc)]
-        ///     A single cell identity or a collection on either side (any
-        ///     accepted mix of cell objects and identity values for this grid).
-        ///
-        /// Returns
-        /// -------
-        #[doc = concat!("CellArray of ", $cell_doc)]
-        ///
-        /// Raises
-        /// ------
-        /// ParseError
-        #[doc = concat!("    ", $parse_error_doc)]
-        ///
-        /// Examples
-        /// --------
-        #[doc = $example_union]
-        #[pyo3::pyfunction]
-        pub(super) fn $union(
-            left: &pyo3::Bound<'_, pyo3::PyAny>,
-            right: &pyo3::Bound<'_, pyo3::PyAny>,
-        ) -> pyo3::PyResult<crate::py::cells::PyCellArray> {
-            let left = $cell_set_arg(left)?;
-            let right = $cell_set_arg(right)?;
-            let $array_cells = crate::grid::cell_set::union(left, right).into_public_vec();
-            Ok($array_expr)
-        }
-
-        #[doc = concat!("Hierarchy-aware intersection of two ", $label, " cell sets.")]
-        ///
-        /// A cell survives where the two sets overlap; ancestor/descendant overlap
-        /// keeps the finer cell.
-        #[doc = $contract_doc]
-        ///
-        /// Parameters
-        /// ----------
-        #[doc = concat!("left, right : ", $item_doc)]
-        #[doc = grid_free_functions!(@set_input_doc $cell_set_arg)]
-        ///
-        /// Returns
-        /// -------
-        #[doc = concat!("CellArray of ", $cell_doc)]
-        ///
-        /// Raises
-        /// ------
-        /// ParseError
-        #[doc = concat!("    ", $parse_error_doc)]
-        ///
-        /// Examples
-        /// --------
-        #[doc = $example_intersection]
-        #[pyo3::pyfunction]
-        pub(super) fn $intersection(
-            left: &pyo3::Bound<'_, pyo3::PyAny>,
-            right: &pyo3::Bound<'_, pyo3::PyAny>,
-        ) -> pyo3::PyResult<crate::py::cells::PyCellArray> {
-            let left = $cell_set_arg(left)?;
-            let right = $cell_set_arg(right)?;
-            let $array_cells =
-                crate::grid::cell_set::intersection(&left, &right).into_public_vec();
-            Ok($array_expr)
-        }
-
-        #[doc = concat!("Hierarchy-aware difference of two ", $label, " cell sets.")]
-        ///
-        /// Cells of ``left`` partially covered by ``right`` split into children
-        /// until the remainder is exact; the result is normalized in the grid's
-        /// public identity order.
-        #[doc = $contract_doc]
-        ///
-        /// Parameters
-        /// ----------
-        #[doc = concat!("left, right : ", $item_doc)]
-        #[doc = grid_free_functions!(@set_input_doc $cell_set_arg)]
-        ///
-        /// Returns
-        /// -------
-        #[doc = concat!("CellArray of ", $cell_doc)]
-        ///
-        /// Raises
-        /// ------
-        /// ParseError
-        #[doc = concat!("    ", $parse_error_doc)]
-        ///
-        /// Examples
-        /// --------
-        #[doc = $example_difference]
-        #[pyo3::pyfunction]
-        pub(super) fn $difference(
-            left: &pyo3::Bound<'_, pyo3::PyAny>,
-            right: &pyo3::Bound<'_, pyo3::PyAny>,
-        ) -> pyo3::PyResult<crate::py::cells::PyCellArray> {
-            let left = $cell_set_arg(left)?;
-            let right = $cell_set_arg(right)?;
-            let $array_cells =
-                crate::grid::cell_set::difference(&left, &right).into_public_vec();
-            Ok($array_expr)
-        }
-    };
-    (@set_input_doc geohash_cell_set_arg) => {
-        "    The two cell sets (any mix of cell objects or tokens)."
-    };
-    (@set_input_doc $cell_set_arg:ident) => {
-        "    The two cell sets (any mix of cell objects, ids, or tokens)."
     };
 }

@@ -77,7 +77,6 @@ def _embedded_frame_conflicts(
 def _metadata_error(detail: str) -> ParseError:
     error = ParseError(f'malformed GeoParquet geo metadata: {detail}')
     error.format = 'geoparquet'
-    error.category = 'metadata'
     return error
 
 
@@ -94,7 +93,7 @@ def _stored_arrow_schema(pa: Any, serialized: bytes | None) -> Any | None:
 
 def _layout_error(detail: str) -> GeometryError:
     error = GeometryError(detail)
-    error.category = 'layout'
+    error.code = 'geoparquet_layout'
     return error
 
 

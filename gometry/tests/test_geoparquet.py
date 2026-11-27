@@ -119,7 +119,8 @@ def test_geoparquet_error_releases_its_file_with_traceback_retained(
         gm.from_geoparquet(parquet_path, geometry='absent')
 
     assert parquet_path not in {entry.path for entry in psutil.Process().open_files()}
-    assert failure.value.category == 'metadata'
+    assert failure.value.format == 'geoparquet'
+    assert not hasattr(failure.value, 'category')
 
 
 @pytest.mark.parametrize(
@@ -555,12 +556,13 @@ def test_geoparquet_layout_and_metadata_errors_have_typed_categories() -> None:
             None,
             None,
         )
-    assert layout.value.category == 'layout'
+    assert layout.value.code == 'geoparquet_layout'
+    assert not hasattr(layout.value, 'category')
 
     with pytest.raises(gm.ParseError) as metadata:
         _parse_geoparquet_column_frame({'epoch': '2020'}, 'geometry')
-    assert metadata.value.category == 'metadata'
     assert metadata.value.format == 'geoparquet'
+    assert not hasattr(metadata.value, 'category')
 
 
 def test_geoparquet_selected_geometry_preserves_all_declared_columns(

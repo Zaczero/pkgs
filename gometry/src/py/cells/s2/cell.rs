@@ -4,11 +4,6 @@ use crate::py::cells::{
 };
 use crate::py::errors::{ParseFormat, parse_error};
 
-pub(crate) fn s2_cell_array(cells: impl IntoIterator<Item = CellId>) -> PyCellArray {
-    let ids = cells.into_iter().map(CellId::raw).collect();
-    PyCellArray::from_ids(GridKind::S2Cell, ids)
-}
-
 #[pymethods]
 impl PyS2Cell {
     /// One S2 cell from an id, token, lon/lat pair, or point geometry.

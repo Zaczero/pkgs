@@ -16,11 +16,11 @@ class _FeatureId(int):
     """Distinct int object used to prove object-lane identity is retained."""
 
 
-def test_to_feature_uses_geom_keyword_only() -> None:
+def test_feature_to_geojson_and_geo_interface() -> None:
     point = gm.Point(1, 2)
-    assert gm.to_feature(geom=point)['geometry'] == point.__geo_interface__
-    with pytest.raises(TypeError, match="unexpected keyword argument 'geometry'"):
-        gm.to_feature(geometry=point)
+    feature = gm.Feature(point, properties={'name': 'A'}, id=7)
+    assert feature.__geo_interface__['geometry'] == point.__geo_interface__
+    assert json.loads(feature.to_geojson()) == feature.__geo_interface__
 
 
 def test_feature_properties_do_not_alias_input() -> None:
@@ -31,13 +31,13 @@ def test_feature_properties_do_not_alias_input() -> None:
     mutated the caller's dict.
     """
     props = {'a': 1}
-    feature = gm.to_feature(gm.Point(0, 0), properties=props)
+    feature = gm.Feature(gm.Point(0, 0), properties=props).__geo_interface__
     assert feature['properties'] is not props
     assert feature['properties'] == {'a': 1}
     feature['properties']['a'] = 9
     assert props == {'a': 1}
 
-    collection = gm.to_feature_collection([gm.Point(0, 0)], properties=props)
+    collection = gm.Features([gm.Point(0, 0)], properties=props).__geo_interface__
     row = collection['features'][0]['properties']
     assert row is not props
     row['a'] = 9
@@ -51,7 +51,7 @@ def test_feature_properties_do_not_alias_input() -> None:
 
     # Non-dict mapping still accepted and yields a real independent dict.
     proxy = types.MappingProxyType({'k': 2})
-    feature = gm.to_feature(gm.Point(0, 0), properties=proxy)
+    feature = gm.Feature(gm.Point(0, 0), properties=proxy).__geo_interface__
     assert isinstance(feature['properties'], dict)
     assert feature['properties'] == {'k': 2}
     feature['properties']['k'] = 3
@@ -76,33 +76,35 @@ def test_features_sizeof_counts_retained_columns_and_len_counts_rows() -> None:
 def test_feature_helpers_preserve_properties_round_trip() -> None:
     point = gm.Point(1, 2)
     box = gm.box(0, 0, 1, 1)
-    feature = gm.to_feature(point, properties={'name': 'A'}, id=7)
+    feature = gm.Feature(point, properties={'name': 'A'}, id=7).__geo_interface__
     assert feature['type'] == 'Feature'
     assert feature['geometry'] == point.__geo_interface__
     assert feature['properties'] == {'name': 'A'} and feature.get('id') == 7
-    fc = gm.to_feature_collection(
+    fc_obj = gm.Features(
         [point, box], properties=[{'name': 'A'}, {'name': 'B'}], ids=[7, None]
     )
+    fc = fc_obj.__geo_interface__
     assert fc['type'] == 'FeatureCollection' and len(fc['features']) == 2
     assert fc['features'][0].get('id') == 7 and 'id' not in fc['features'][1]
-    bare = gm.to_feature_collection([point, box])
+    assert json.loads(fc_obj.to_geojson()) == fc
+    bare = gm.Features([point, box], properties={}).__geo_interface__
     assert [f['properties'] for f in bare['features']] == [{}, {}]
     assert all('id' not in f for f in bare['features'])
     projected = gm.Point(1_000_000, 1_000_000, crs=3857)
-    with pytest.raises(gm.GeometryError, match=r'to_crs\(4326\)'):
-        gm.to_feature(projected)
-    with pytest.raises(gm.GeometryError, match=r'to_crs\(4326\)'):
-        gm.to_feature_collection([point, projected])
+    with pytest.raises(gm.CRSError, match=r'to_crs\(4326\)'):
+        gm.Feature(projected).to_geojson()
+    with pytest.raises(gm.CRSError, match=r'to_crs\(4326\)'):
+        gm.Features([projected]).to_geojson()
     measured = gm.Point(1, 2, m=3)
     encoders = (
-        lambda: gm.to_feature(measured),
-        lambda: gm.to_feature_collection([measured]),
-        lambda: gm.to_feature_collection(gm.GeometryArray([measured])),
+        lambda: gm.Feature(measured).to_geojson(),
+        lambda: gm.Features([measured]).to_geojson(),
+        lambda: gm.Features(gm.GeometryArray([measured])).to_geojson(),
     )
     for encode in encoders:
         with pytest.raises(gm.InvalidGeometryError, match='GeoJSON cannot represent M'):
             encode()
-    features = gm.from_geojson(json.dumps(fc), as_features=True)
+    features = gm.from_geojson(fc_obj.to_geojson(), as_features=True)
     assert isinstance(features, gm.Features)
     geometries, properties, ids = features.geometries, features.properties, features.ids
     assert isinstance(geometries, gm.GeometryArray)
@@ -116,12 +118,12 @@ def test_feature_helpers_preserve_properties_round_trip() -> None:
         gm.from_geojson(fc, as_features=True).geometries[0].to_wkt() == point.to_wkt()
     )
     assert gm.from_geojson(fc, crs=None, as_features=True).geometries.crs is None
-    with pytest.raises(ValueError, match='does not match'):
-        gm.to_feature_collection([point], properties=[{}, {}])
+    with pytest.raises(gm.GeometryError, match='does not match'):
+        gm.Features([point], properties=[{}, {}])
+    with pytest.raises(TypeError, match='feature id'):
+        gm.Feature(point, id=object())
     with pytest.raises(gm.GeometryError, match='feature id'):
-        gm.to_feature(point, id=object())
-    with pytest.raises(gm.GeometryError, match='feature id'):
-        gm.to_feature(point, id=math.inf)
+        gm.Feature(point, id=math.inf)
     with pytest.raises(ValueError, match='must have a geometry'):
         gm.from_geojson([{'type': 'Feature', 'properties': {}}], as_features=True)
     with pytest.raises(gm.ParseError):
@@ -159,11 +161,11 @@ def test_feature_helpers_preserve_properties_round_trip() -> None:
 
 
 def test_feature_null_geometry_mapping_matches_text_missing_rows() -> None:
-    fc = gm.to_feature_collection(
+    fc = gm.Features(
         gm.GeometryArray([gm.Point(1, 2, crs=4326), None]),
         properties=[{'name': 'point'}, {'name': 'missing'}],
         ids=['a', 'b'],
-    )
+    ).__geo_interface__
     mapping = gm.from_geojson(fc, as_features=True)
     text = gm.from_geojson(json.dumps(fc), as_features=True)
     geojson = gm.from_geojson(fc)
@@ -714,7 +716,7 @@ def test_features_defaults_and_mapping_broadcast_are_independent() -> None:
     assert empty.ids == (None, None)
     explicit_none = gm.Features(geometries, properties=None)
     assert explicit_none.properties == (None, None)
-    exported = gm.to_feature_collection(empty)
+    exported = empty.__geo_interface__
     assert [feature['properties'] for feature in exported['features']] == [None, None]
     restored = gm.from_geojson(exported, as_features=True)
     assert restored.properties == (None, None)
@@ -771,13 +773,13 @@ def test_features_pickle_rebuilds_metadata_independently() -> None:
 def test_feature_collection_broadcasts_mapping_and_bounds_alignment() -> None:
     points = [gm.Point(0, 0), gm.Point(1, 1)]
     nested: list[int] = []
-    collection = gm.to_feature_collection(
+    collection = gm.Features(
         points, properties=types.MappingProxyType({'nested': nested})
-    )
+    ).__geo_interface__
     first, second = collection['features']
-    assert first['properties'] == second['properties'] == {'nested': nested}
+    assert first['properties'] == second['properties'] == {'nested': []}
     assert first['properties'] is not second['properties']
-    assert first['properties']['nested'] is second['properties']['nested'] is nested
+    assert first['properties']['nested'] is not nested
 
     consumed = 0
 
@@ -788,50 +790,12 @@ def test_feature_collection_broadcasts_mapping_and_bounds_alignment() -> None:
             yield {}
 
     with pytest.raises(gm.GeometryError, match='does not match'):
-        gm.to_feature_collection(points, properties=too_many())
+        gm.Features(points, properties=too_many())
     assert consumed == len(points) + 1
 
     for scalar in ('abc', b'abc', bytearray(b'abc'), 3):
         with pytest.raises((TypeError, gm.GeometryError), match=r'ids|iterable'):
-            gm.to_feature_collection(points, ids=scalar)  # type: ignore[arg-type]
-
-
-def test_feature_collection_drains_geometry_provider_before_row_validation() -> None:
-    class GeometryProviderError(RuntimeError):
-        pass
-
-    def rows():
-        yield object()
-        raise GeometryProviderError('later geometry provider failure')
-
-    with pytest.raises(GeometryProviderError, match='later geometry provider failure'):
-        gm.to_feature_collection(rows())
-
-
-def test_feature_collection_validates_rows_before_side_provider() -> None:
-    class SideProviderError(RuntimeError):
-        pass
-
-    class SideRows:
-        def __iter__(self):
-            raise SideProviderError('side iterator must not be acquired')
-
-    with pytest.raises(TypeError, match='expected Geometry'):
-        gm.to_feature_collection([object()], properties=SideRows())
-
-
-def test_feature_collection_aligns_sides_before_geometry_serialization() -> None:
-    class SideProviderError(RuntimeError):
-        pass
-
-    class SideRows:
-        def __iter__(self):
-            raise SideProviderError('side iterator precedes coordinate serialization')
-
-    with pytest.raises(
-        SideProviderError, match='side iterator precedes coordinate serialization'
-    ):
-        gm.to_feature_collection([gm.Point(181, 0)], properties=SideRows())
+            gm.Features(points, ids=scalar)  # type: ignore[arg-type]
 
 
 def test_feature_collection_broadcasts_keys_only_mapping_once() -> None:
@@ -852,15 +816,14 @@ def test_feature_collection_broadcasts_keys_only_mapping_once() -> None:
             return nested
 
     properties = OneShotProperties()
-    features = gm.to_feature_collection(
+    features = gm.Features(
         [gm.Point(0, 0), gm.Point(1, 1)], properties=properties
-    )['features']
+    ).__geo_interface__['features']
 
     assert properties.keys_calls == 1
     first, second = features
     assert first['properties'] is not second['properties']
-    assert first['properties'] == second['properties'] == {'nested': nested}
-    assert first['properties']['nested'] is second['properties']['nested'] is nested
+    assert first['properties'] == second['properties'] == {'nested': []}
 
 
 def test_feature_collection_accepts_exact_4097_row_iterables() -> None:
@@ -888,9 +851,9 @@ def test_feature_collection_accepts_exact_4097_row_iterables() -> None:
         def __iter__(self):
             return iter(range(row_count))
 
-    features = gm.to_feature_collection(
+    features = gm.Features(
         GeometryRows(), properties=PropertyRows(), ids=IdRows()
-    )['features']
+    ).__geo_interface__['features']
 
     assert len(features) == row_count
     assert features[0]['properties'] == {'row': 0}
@@ -915,7 +878,7 @@ def test_feature_collection_accepts_lengthless_advisory_iterators() -> None:
         def __length_hint__(self) -> int:
             return 1 << 40
 
-    features = gm.to_feature_collection(GeometryRows(), properties=PropertyRows())[
+    features = gm.Features(GeometryRows(), properties=PropertyRows()).__geo_interface__[
         'features'
     ]
 
@@ -925,10 +888,12 @@ def test_feature_collection_accepts_lengthless_advisory_iterators() -> None:
 
 def test_feature_collection_accepts_one_geometry_or_null_geometry() -> None:
     point = gm.Point(1, 2)
-    feature = gm.to_feature_collection(point, properties={'name': 'one'})['features'][0]
+    feature = gm.Features([point], properties={'name': 'one'}).__geo_interface__[
+        'features'
+    ][0]
     assert feature['geometry'] == point.__geo_interface__
     assert feature['properties'] == {'name': 'one'}
-    null_feature = gm.to_feature_collection(None)['features'][0]
+    null_feature = gm.Features([None]).__geo_interface__['features'][0]
     assert null_feature['geometry'] is None
 
 
@@ -936,7 +901,9 @@ def test_feature_properties_missing_and_explicit_null_are_distinct() -> None:
     base = {'type': 'Feature', 'geometry': {'type': 'Point', 'coordinates': [1, 2]}}
     parsed = gm.from_geojson([base, {**base, 'properties': None}], as_features=True)
     assert parsed.properties == ({}, None)
-    encoded = gm.to_feature_collection(parsed.geometries, properties=parsed.properties)
+    encoded = gm.Features(
+        parsed.geometries, properties=parsed.properties
+    ).__geo_interface__
     assert encoded['features'][0]['properties'] == {}
     assert encoded['features'][1]['properties'] is None
 
@@ -1079,8 +1046,5 @@ def test_to_feature_collection_accepts_features_without_restatement() -> None:
     }
     features = gm.from_geojson(source, as_features=True)
 
-    assert gm.to_feature_collection(features) == source
-    with pytest.raises(TypeError, match='must be omitted when values is a Features'):
-        gm.to_feature_collection(features, properties={'extra': True})
-    with pytest.raises(TypeError, match='must be omitted when values is a Features'):
-        gm.to_feature_collection(features, ids=['replacement'])
+    assert features.__geo_interface__ == source
+    assert json.loads(features.to_geojson()) == source

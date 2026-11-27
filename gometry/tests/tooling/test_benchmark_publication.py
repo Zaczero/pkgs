@@ -1178,7 +1178,7 @@ def test_publication_accepts_docs_and_summary_commit_with_unchanged_harness(
 
     summary = published.read_text(encoding='utf-8')
     assert f'Benchmark harness commit: `{harness_commit[:8]}`.' in summary
-    assert '../assets/benchmark-runs/' in summary
+    assert 'assets/benchmark-runs/' in summary
     assert '/receipts/index.json' in summary
     evidence = next((tmp_path / 'docs' / 'assets' / 'benchmark-runs').glob('*'))
     retained = json.loads((evidence / 'raw' / 'block-00-00.json').read_text())

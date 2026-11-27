@@ -1,4 +1,4 @@
-//! `Groups` bulk constructors: CSR ingestion from index/kernel row
+//! `ListArray` bulk constructors: CSR ingestion from index/kernel row
 //! outputs (usize ids cast zero-copy to i64) plus the ragged-row
 //! collectors for geometry and cell fan-outs.
 
@@ -9,8 +9,9 @@ use crate::error::{ResourceError, Result};
 use crate::geometry::publication::FinishedGeometry;
 use crate::geometry::storage::ValidityMask;
 use crate::geometry::{GeometryErrorKind, TopologyDomain};
-use crate::py::vectors::{
-    Arc, GridKind, Groups, GroupsValues, PyCellArray, PyGeometryArray, PyResult, Shape,
+use crate::py::list_array::{
+    Arc, GridKind, ListArray, ListArrayValues, PyCellArray, PyGeometryArray, PyResult, Shape,
+    SharedSlice,
 };
 
 pub(super) fn validate_csr_offsets(offsets: &[i64], values_len: usize) -> Result<usize> {
@@ -22,12 +23,12 @@ pub(super) fn validate_csr_offsets(offsets: &[i64], values_len: usize) -> Result
     Ok(offsets.len().wrapping_sub(1))
 }
 
-impl Groups {
+impl ListArray {
     pub(crate) fn from_finished(finished: FinishedGeometry) -> Result<Self> {
         let (groups, frame) = finished.into_groups()?;
         let row_count = groups.offsets.len().checked_sub(1).ok_or_else(|| {
             crate::geometry::GeometryErrorKind::Invalid(
-                "finished Groups storage has no terminal offset".into(),
+                "finished ListArray storage has no terminal offset".into(),
             )
         })?;
         let values = PyGeometryArray::from_admitted_rows(
@@ -36,8 +37,8 @@ impl Groups {
             crate::array::ComputedCaches::fresh(),
         );
         Ok(Self {
-            values: GroupsValues::Geometry(Arc::new(values)),
-            offsets: groups.offsets.into(),
+            values: ListArrayValues::Geometry(Arc::new(values)),
+            offsets: SharedSlice::from_vec(groups.offsets),
             rows: 0..row_count,
             missing: groups.missing,
         })
@@ -46,8 +47,8 @@ impl Groups {
     pub(super) fn from_int64_values_csr(ids: Vec<i64>, offsets: Vec<i64>) -> Result<Self> {
         let row_count = validate_csr_offsets(&offsets, ids.len())?;
         Ok(Self {
-            values: GroupsValues::Int64(ids.into()),
-            offsets: offsets.into(),
+            values: ListArrayValues::Int64(SharedSlice::from_vec(ids)),
+            offsets: SharedSlice::from_vec(offsets),
             rows: 0..row_count,
             missing: None,
         })
@@ -77,8 +78,8 @@ impl Groups {
     pub(super) fn from_geometry_csr(values: PyGeometryArray, offsets: Vec<i64>) -> Result<Self> {
         let row_count = validate_csr_offsets(&offsets, values.len())?;
         Ok(Self {
-            values: GroupsValues::Geometry(Arc::new(values)),
-            offsets: offsets.into(),
+            values: ListArrayValues::Geometry(Arc::new(values)),
+            offsets: SharedSlice::from_vec(offsets),
             rows: 0..row_count,
             missing: None,
         })
@@ -136,11 +137,11 @@ impl Groups {
         let invalid_rings = diagnostic_csr(invalid_rings)?;
         let adopt = |(shapes, offsets, row_count): (Vec<Shape>, Vec<i64>, usize)| -> Result<Self> {
             Ok(Self {
-                values: GroupsValues::Geometry(Arc::new(PyGeometryArray::from_shapes(
+                values: ListArrayValues::Geometry(Arc::new(PyGeometryArray::from_shapes(
                     shapes,
                     frame.clone(),
                 )?)),
-                offsets: offsets.into(),
+                offsets: SharedSlice::from_vec(offsets),
                 rows: 0..row_count,
                 missing: None,
             }
@@ -183,8 +184,8 @@ impl Groups {
     pub(super) fn from_cell_csr(values: PyCellArray, offsets: Vec<i64>) -> Result<Self> {
         let row_count = validate_csr_offsets(&offsets, values.len())?;
         Ok(Self {
-            values: GroupsValues::Cells(Arc::new(values)),
-            offsets: offsets.into(),
+            values: ListArrayValues::Cells(Arc::new(values)),
+            offsets: SharedSlice::from_vec(offsets),
             rows: 0..row_count,
             missing: None,
         })
@@ -227,7 +228,7 @@ fn self_intersection_csr(
 mod self_intersection_csr_tests {
     use pyo3::prelude::*;
 
-    use super::{Groups, GroupsValues, self_intersection_csr};
+    use super::{ListArray, ListArrayValues, self_intersection_csr};
     use crate::array::PyGeometryArray;
     use crate::crs::frame::{Frame, crs_arc_static};
     use crate::geometry::Shape;
@@ -243,11 +244,11 @@ mod self_intersection_csr_tests {
             invalid_rings: vec![Vec::new(), Vec::new(), Vec::new()],
         };
         let (polygons, cuts, dangles, invalid) =
-            Groups::polygonize_full_parts(full, &Frame::None, None).unwrap();
+            ListArray::polygonize_full_parts(full, &Frame::None, None).unwrap();
         assert_eq!(polygons.len(), 0);
-        assert_eq!(cuts.offsets.as_ref(), &[0, 0, 1, 1]);
-        assert_eq!(dangles.offsets.as_ref(), &[0, 0, 0, 0]);
-        assert_eq!(invalid.offsets.as_ref(), &[0, 0, 0, 0]);
+        assert_eq!(cuts.offsets.as_slice(), &[0, 0, 1, 1]);
+        assert_eq!(dangles.offsets.as_slice(), &[0, 0, 0, 0]);
+        assert_eq!(invalid.offsets.as_slice(), &[0, 0, 0, 0]);
     }
 
     fn line(wkt: &str) -> Shape {
@@ -307,12 +308,12 @@ mod self_intersection_csr_tests {
         let array =
             PyGeometryArray::from_shapes(vec![line("LINESTRING (0 0, 1 0)")], frame.clone())
                 .unwrap();
-        let groups =
-            Python::attach(|py| Groups::from_self_intersection_rows(py, &array)).expect("groups");
-        let GroupsValues::Geometry(values) = &groups.values else {
+        let groups = Python::attach(|py| ListArray::from_self_intersection_rows(py, &array))
+            .expect("groups");
+        let ListArrayValues::Geometry(values) = &groups.values else {
             panic!("geometry groups");
         };
         assert_eq!(values.frame, frame);
-        assert_eq!(groups.offsets.as_ref(), &[0, 0]);
+        assert_eq!(groups.offsets.as_slice(), &[0, 0]);
     }
 }

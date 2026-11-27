@@ -9,41 +9,10 @@ use crate::py::cells::coverage_ops::{
     GridCoverError, GridSourceAdmission, SortedCells, admit_grid_geometry,
 };
 use crate::py::cells::input::geometry_iterable_array;
-use crate::py::cells::{
-    Bound, GridKind, Point, Py, PyAny, PyAnyMethods as _, PyCellArray, PyResult, Python, Shape,
-};
+use crate::py::cells::{Bound, GridKind, Point, Py, PyAny, PyCellArray, PyResult, Python, Shape};
 use crate::py::errors::{GeometryError, InvalidGeometryError};
-use crate::py::vectors::Groups;
+use crate::py::list_array::ListArray;
 use crate::{PyGeometry, Typed, exact_geometry, exact_geometry_array, expected_geometry_or_array};
-
-/// Collect one cell identity or any iterable of identities.
-///
-/// Strings are atomic grid tokens, and non-iterable cell objects / integer
-/// ids are singleton sets. This keeps the set algebra pleasant for the common
-/// one-cell case without weakening per-grid validation in the caller.
-pub(super) fn cell_items<'py>(cells: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    if cells.is_instance_of::<pyo3::types::PyBytes>()
-        || cells.is_instance_of::<pyo3::types::PyByteArray>()
-        || (cells.is_instance_of::<pyo3::types::PyMemoryView>()
-            && matches!(
-                cells.getattr("format")?.extract::<String>()?.as_str(),
-                "B" | "b" | "c"
-            ))
-    {
-        return Err(PyTypeError::new_err(
-            "byte payloads are not cell collections; use payload.decode() for one textual token or a list/uint64 array for numeric ids",
-        ));
-    }
-    if cells.cast::<pyo3::types::PyString>().is_ok() {
-        return Ok(vec![cells.clone()]);
-    }
-    // Only plain non-iterables are scalar singleton inputs; errors raised by
-    // a supplied iterable protocol belong to that provider.
-    let Some(iter) = crate::py_iter_or_none(cells)? else {
-        return Ok(vec![cells.clone()]);
-    };
-    crate::collect_py_iter_from_iter(cells, iter, Ok)
-}
 
 /// Resolve a bounding-cell query into validated lon/lat bounds: a Geometry
 /// or `GeometryArray` (grid input policy — non-WGS84 frames reproject), or a
@@ -156,7 +125,7 @@ pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<Boundi
 /// Scalar/array coverage dispatch shared by all four grid families.
 ///
 /// A scalar returns a flat cell array. An array returns one ragged cell row per
-/// input geometry; missing source rows remain missing Groups rows.
+/// input geometry; missing source rows remain missing ListArray rows.
 pub(crate) fn grid_cover_dispatch<'py>(
     py: Python<'py>,
     geom: &Bound<'py, PyAny>,
@@ -202,7 +171,7 @@ pub(crate) fn grid_cover_dispatch<'py>(
             cover_array_rows(admitted, max_cells, build)
         })?;
         let (ids, offsets) = result.finish();
-        Groups::from_cell_flat(kind, ids, offsets, missing).map_err(GridCoverError::from)
+        ListArray::from_cell_flat(kind, ids, offsets, missing).map_err(GridCoverError::from)
     });
     groups?.into_py_any(py)
 }
@@ -220,7 +189,7 @@ fn cover_array_rows(
             Some(geometry) => {
                 // Scalar factories reject empty sources, but an array retains
                 // row alignment. Both this row and a missing row have an empty
-                // CSR window; Groups validity distinguishes their meanings.
+                // CSR window; ListArray validity distinguishes their meanings.
                 if geometry.shape.is_empty() {
                     Vec::new()
                 } else {

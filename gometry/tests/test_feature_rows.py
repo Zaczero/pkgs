@@ -566,20 +566,18 @@ def test_chained_property_selections_preserve_order_and_export() -> None:
     assert selected.ids == (1, 2, 1)
     assert list(selected.properties) == [{'value': (1,)}, None, {'value': (1,)}]
     assert pickle.loads(pickle.dumps(selected)) == selected
-    assert gm.to_feature_collection(selected)['features'][0]['properties'] == {
-        'value': [1]
-    }
+    assert selected.__geo_interface__['features'][0]['properties'] == {'value': [1]}
     with pytest.raises(IndexError):
         selected.properties._take((3,))
 
 
 def test_feature_geojson_export_preserves_null_and_detaches_values() -> None:
     feature = gm.Feature(gm.Point(1, 2), properties={'nested': [1]}, id=0)
-    exported = gm.to_feature(feature)
+    exported = feature.__geo_interface__
     assert exported['id'] == 0
     exported['properties']['nested'].append(2)
     assert feature.properties['nested'] == (1,)
-    assert gm.to_feature(gm.Feature(None))['properties'] is None
+    assert gm.Feature(None).__geo_interface__['properties'] is None
 
 
 def test_property_views_expose_read_only_mapping_protocols() -> None:
@@ -732,7 +730,7 @@ def test_property_and_iterator_cycles_are_collectable(storage: str) -> None:
         if storage == 'batches':
             rows = gm.mvt_prepare(
                 gm.MVTSource([rows, rows], crs=None),
-                frame=gm.TileFrame((0, 0, 4, 4), crs=None),
+                frame=gm.TileBounds((0, 0, 4, 4), crs=None),
             ).features
     iterator = iter(rows)
     key.owner = iterator

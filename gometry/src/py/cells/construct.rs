@@ -1,8 +1,8 @@
 //! Callable cell constructors (`H3Cell(...)`, `S2Cell(...)`, ...).
 
 use pyo3::PyErr;
-use pyo3::exceptions::PyTypeError;
-use pyo3::types::PyAny;
+use pyo3::exceptions::{PyOverflowError, PyTypeError};
+use pyo3::types::{PyAny, PyAnyMethods as _};
 
 use super::grid_kind::append_cell_row;
 use crate::geographic::lonlat as geographic;
@@ -15,7 +15,7 @@ use crate::py::cells::input::{PointCellInput, point_cell_input};
 use crate::py::cells::s2::{PyS2Cell, parse_s2_level_validated, s2_cell_from_xy, s2_cell_id};
 use crate::py::cells::tiles::{PyTile, parse_tile_zoom, tile_arg};
 use crate::py::cells::{
-    Bound, CellArrayError, GeometryError, GridKind, PyCellArray, PyResult, Python, py_i64_required,
+    Bound, CellArrayError, GeometryError, GridKind, PyCellArray, PyResult, Python,
 };
 use crate::py::errors::InvalidGeometryError;
 use crate::{
@@ -171,9 +171,15 @@ pub(crate) fn construct_geohash_cell(
     )
 }
 
-fn tile_from_xyz(lon: &Bound<'_, PyAny>, lat: &Bound<'_, PyAny>, zoom: u8) -> PyResult<PyTile> {
-    let x = crate::non_negative_int("tile", "x", py_i64_required("x", lon)?)?;
-    let y = crate::non_negative_int("tile", "y", py_i64_required("y", lat)?)?;
+fn tile_from_xyz(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>, zoom: u8) -> PyResult<PyTile> {
+    let x = crate::py_index_object("x", x)?
+        .extract::<i64>()
+        .map_err(|_| PyOverflowError::new_err("x is too large"))?;
+    let y = crate::py_index_object("y", y)?
+        .extract::<i64>()
+        .map_err(|_| PyOverflowError::new_err("y is too large"))?;
+    let x = crate::non_negative_int("tile", "x", x)?;
+    let y = crate::non_negative_int("tile", "y", y)?;
     let limit = 1_i64 << i64::from(zoom);
     if x >= limit || y >= limit {
         return Err(GeometryError::new_err(format!(
@@ -191,19 +197,15 @@ fn tile_from_xyz(lon: &Bound<'_, PyAny>, lat: &Bound<'_, PyAny>, zoom: u8) -> Py
 
 pub(crate) fn construct_tile(
     value: Option<&Bound<'_, PyAny>>,
-    lon: Option<&Bound<'_, PyAny>>,
     lat: Option<&Bound<'_, PyAny>>,
     zoom: Option<&Bound<'_, PyAny>>,
     x: Option<&Bound<'_, PyAny>>,
     y: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyTile> {
-    // Explicit tile coordinates are keyword-only (`x=`, `y=`, `zoom=`), and
-    // geographic coordinates are named too. Two numeric values do not carry a
-    // coordinate-frame tag, so neither form may be inferred from their shape.
     if x.is_some() || y.is_some() {
-        if value.is_some() || lon.is_some() || lat.is_some() {
+        if value.is_some() || lat.is_some() {
             return Err(PyTypeError::new_err(
-                "pass either value/lon=/lat= or keyword x=/y=/zoom=, not both",
+                "pass either value/lon, lat or keyword x=/y=/zoom=, not both",
             ));
         }
         let (Some(x), Some(y), Some(zoom)) = (x, y, zoom) else {
@@ -213,42 +215,24 @@ pub(crate) fn construct_tile(
         };
         return tile_from_xyz(x, y, parse_tile_zoom(zoom)?);
     }
-    if let Some(value) = value {
-        if lon.is_some() || lat.is_some() {
-            return Err(PyTypeError::new_err(
-                "pass either value or lon=/lat=/zoom=, not both",
-            ));
-        }
-        if let Some(zoom) = zoom {
-            let geometry = exact_geometry(value).ok_or_else(|| {
-                PyTypeError::new_err(
-                    "zoom with value requires a Point geometry; use lon=/lat=/zoom= for geographic coordinates",
-                )
-            })?;
-            let admitted = admit_grid_geometry(geometry)?;
-            let shape = admitted.shape.as_ref();
-            let (lon, lat) = point_xy(shape)?;
-            return tile_from_lonlat(lon, lat, parse_tile_zoom(zoom)?);
-        }
-        return Ok(PyTile {
-            cell: tile_arg(value)?,
-        });
-    }
-    let Some(lon) = lon else {
+    let Some(value) = value else {
         return Err(PyTypeError::new_err(
-            "Tile requires a tile id/quadkey, a Point with zoom=, lon=/lat=/zoom=, or x=/y=/zoom=",
+            "Tile requires a tile id/quadkey, a Point or lon, lat with zoom=, or x=/y=/zoom=",
         ));
     };
-    let (Some(lat), Some(zoom)) = (lat, zoom) else {
-        return Err(PyTypeError::new_err(
-            "geographic tile coordinates require lon=, lat=, and zoom=",
-        ));
-    };
-    let lon = finite_coordinate_required("longitude", lon)?;
-    let lat = finite_coordinate_required("latitude", lat)?;
-    let (lon, lat) = crate::grid::canonical_lonlat(lon, lat);
-    geographic::validate_lonlat_xy(lon, lat)?;
-    tile_from_lonlat(lon, lat, parse_tile_zoom(zoom)?)
+    construct_cell(
+        value,
+        lat,
+        zoom,
+        "zoom",
+        parse_tile_zoom,
+        tile_from_lonlat,
+        |cell| {
+            Ok(PyTile {
+                cell: tile_arg(cell)?,
+            })
+        },
+    )
 }
 
 fn tile_from_lonlat(lon: f64, lat: f64, zoom: u8) -> PyResult<PyTile> {

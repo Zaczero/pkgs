@@ -48,7 +48,7 @@ def test_geojson_export_and_pickle_do_not_alias_snapshot() -> None:
         properties={'nested': [{'value': 2}]},
         ids=[7],
     )
-    exported = gm.to_feature_collection(rows)
+    exported = rows.__geo_interface__
     exported['features'][0]['properties']['nested'][0]['value'] = 9
     assert rows.properties[0]['nested'][0]['value'] == 2
     restored = pickle.loads(pickle.dumps(rows))

@@ -94,7 +94,7 @@ def test_a3_mixed_axis_multilinestring_rejects_at_construction() -> None:
 
 def test_b1_to_feature_rejects_out_of_range_lonlat() -> None:
     with pytest.raises(gm.InvalidGeometryError, match=r'outside the WGS84 domain'):
-        gm.to_feature(gm.Point(181, 91, crs=4326))
+        gm.Feature(gm.Point(181, 91, crs=4326)).to_geojson()
 
 
 def test_crs_free_geojson_rejects_out_of_domain_scalar() -> None:
@@ -111,9 +111,9 @@ def test_crs_free_geojson_rejects_out_of_domain_array() -> None:
 def test_crs_free_geojson_rejects_out_of_domain_feature_writers() -> None:
     point = gm.Point(181.0, 0.0)
     with pytest.raises(gm.InvalidGeometryError, match=r'outside the WGS84 domain'):
-        gm.to_feature(point)
+        gm.Feature(point).to_geojson()
     with pytest.raises(gm.InvalidGeometryError, match=r'outside the WGS84 domain'):
-        gm.to_feature_collection([point])
+        gm.Features([point]).to_geojson()
 
 
 def test_crs_free_geojson_round_trip_declares_crs84() -> None:
@@ -125,7 +125,7 @@ def test_crs_free_geojson_round_trip_declares_crs84() -> None:
     assert isinstance(decoded, gm.GeometryArray)
     assert decoded.crs == gm.CRS('OGC:CRS84')
 
-    feature = gm.to_feature(point)
+    feature = gm.Feature(point).__geo_interface__
     assert gm.from_geojson(feature, as_features=True).geometries.crs == gm.CRS(
         'OGC:CRS84'
     )
@@ -140,9 +140,11 @@ def test_crs_free_geojson_uses_wgs84_antimeridian_rules() -> None:
     assert (
         array.__geo_interface__['features'][0]['geometry']['type'] == 'MultiLineString'
     )
-    assert gm.to_feature(crossing)['geometry']['type'] == 'MultiLineString'
     assert (
-        gm.to_feature_collection([crossing])['features'][0]['geometry']['type']
+        gm.Feature(crossing).__geo_interface__['geometry']['type'] == 'MultiLineString'
+    )
+    assert (
+        gm.Features([crossing]).__geo_interface__['features'][0]['geometry']['type']
         == 'MultiLineString'
     )
 
@@ -159,7 +161,7 @@ def test_geojson_split_preserves_banks_across_nullable_gathered_routes() -> None
 
     assert json.loads(crossing.to_geojson()) == expected
     assert crossing.__geo_interface__ == expected
-    assert gm.to_feature(crossing)['geometry'] == expected
+    assert gm.Feature(crossing).__geo_interface__['geometry'] == expected
 
     rows = gm.GeometryArray([crossing, None, crossing])[[2, 1, 0, 2]]
     expected_rows = [expected, None, expected, expected]
@@ -170,7 +172,8 @@ def test_geojson_split_preserves_banks_across_nullable_gathered_routes() -> None
         feature['geometry'] for feature in rows.__geo_interface__['features']
     ] == expected_rows
     assert [
-        feature['geometry'] for feature in gm.to_feature_collection(rows)['features']
+        feature['geometry']
+        for feature in gm.Features(rows).__geo_interface__['features']
     ] == expected_rows
 
 
@@ -191,26 +194,27 @@ def test_b1_to_feature_splits_antimeridian_seam() -> None:
         'POLYGON((170 0, -170 0, -170 10, 170 10, 170 0))',
         crs=4326,
     )
-    feature = gm.to_feature(poly)
+    feature = gm.Feature(poly).__geo_interface__
     assert feature['geometry']['type'] == 'MultiPolygon'
     # Seam-cut: both halves appear (same contract as to_geojson).
     assert len(feature['geometry']['coordinates']) >= 2
 
 
 def test_b1_to_feature_requires_explicit_epoch_drop() -> None:
-    """Feature mappings require explicit acknowledgement of epoch loss."""
+    """Feature serialization requires explicit acknowledgement of epoch loss."""
     point = gm.Point(0, 0, crs=4326, epoch=2020.0)
     with pytest.raises(
         gm.GeometryError,
-        match=r'to_feature cannot encode coordinate epoch metadata; '
+        match=r'cannot encode coordinate epoch metadata; '
         r'pass drop_epoch=True to acknowledge the loss',
     ):
-        gm.to_feature(point)
+        gm.Feature(point).to_geojson()
 
-    feature = gm.to_feature(point, drop_epoch=True)
+    feature_text = gm.Feature(point).to_geojson(drop_epoch=True)
+    feature = json.loads(feature_text)
     assert 'epoch' not in feature
     assert set(feature) >= {'type', 'geometry', 'properties'}
-    decoded = gm.from_geojson(feature, as_features=True)
+    decoded = gm.from_geojson(feature_text, as_features=True)
     assert decoded.geometries[0].epoch is None
 
 
@@ -264,8 +268,8 @@ def test_geojson_writers_resolve_metric_for_constant_z_polar_annulus() -> None:
         annulus.__geo_interface__,
         array.to_geojson()[0],
         array.__geo_interface__['features'][0]['geometry'],
-        gm.to_feature(annulus)['geometry'],
-        gm.to_feature_collection([annulus])['features'][0]['geometry'],
+        gm.Feature(annulus).__geo_interface__['geometry'],
+        gm.Features([annulus]).__geo_interface__['features'][0]['geometry'],
     ]
 
     for output in outputs:

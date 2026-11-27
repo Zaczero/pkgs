@@ -116,13 +116,13 @@ pub(crate) use py::classes::{
 };
 use py::functions::polyline::from_polyline;
 use py::functions::{
-    _unpickle_geometry_array_v1, _unpickle_geometry_v1, _unpickle_packed_array_v1,
-    _unpickle_validation_report_v1, OverlayOp, PyValidationReport, coverage_clean,
-    coverage_invalid_edges, coverage_is_valid, coverage_simplify, coverage_union_all, difference,
-    from_geojson, from_wkb, from_wkt, intersection, intersection_all, osm_shortlink_encode,
-    osm_shortlink_location, overlay_operator, pluscode_encode, pluscode_polygon, pluscode_recover,
-    pluscode_shorten, polygonize_all, require, symmetric_difference, symmetric_difference_all,
-    to_feature, to_feature_collection, union, union_all, unpickle_coordinates_v1,
+    _to_feature, _to_feature_collection, _unpickle_geometry_array_v1, _unpickle_geometry_v1,
+    _unpickle_packed_array_v1, _unpickle_validation_report_v1, OverlayOp, PyValidationReport,
+    coverage_clean, coverage_invalid_edges, coverage_is_valid, coverage_simplify,
+    coverage_union_all, difference, from_geojson, from_wkb, from_wkt, intersection,
+    intersection_all, osm_shortlink_encode, osm_shortlink_location, overlay_operator,
+    pluscode_encode, pluscode_polygon, pluscode_recover, pluscode_shorten, polygonize_all, require,
+    symmetric_difference, symmetric_difference_all, union, union_all, unpickle_coordinates_v1,
 };
 mod grid;
 mod predicates;
@@ -260,7 +260,7 @@ fn lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
         coverage_is_valid, coverage_invalid_edges, coverage_simplify, coverage_clean,
         coverage_union_all, polygonize_all,
         // IO, validation, and coordinate access.
-        from_wkt, from_wkb, from_geojson, to_feature, to_feature_collection,
+        from_wkt, from_wkb, from_geojson, _to_feature, _to_feature_collection,
         from_polyline, require,
         // Pickle payload rebuilders (private; see the `__reduce__` impls).
          _unpickle_geometry_v1, _unpickle_geometry_array_v1, _unpickle_packed_array_v1,
@@ -276,7 +276,7 @@ fn lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     mvt::register(m)?;
     py::arrow_c::values::register(m)?;
     py::crs::register(m)?;
-    py::vectors::register(m)?;
+    py::list_array::register(m)?;
     py::errors::register(m)?;
     py::circles::register(m)?;
     py::cells::register(m)?;

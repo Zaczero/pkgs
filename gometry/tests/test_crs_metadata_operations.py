@@ -378,29 +378,27 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
     assert gm.crs_transform(4326, 3857, -1.0, 50.0) == pytest.approx(
         tuple(gm.Point(-1.0, 50.0, crs=4326).to_crs(3857).coords.to_nested())
     )
-    raw_matrix = gm.crs_transform(4326, 3857, [-1.0, 1.0], [50.0, 51.0])
-    assert raw_matrix.shape == (2, 2)
-    raw_xs, raw_ys = raw_matrix[:, 0], raw_matrix[:, 1]
+    raw_xs, raw_ys = gm.crs_transform(4326, 3857, [-1.0, 1.0], [50.0, 51.0])
+    assert raw_xs.shape == raw_ys.shape == (2,)
     transformed_points = gm.points([-1.0, 1.0], [50.0, 51.0], crs=4326).to_crs(3857)
     assert raw_xs == pytest.approx([point.x for point in transformed_points])
     assert raw_ys == pytest.approx([point.y for point in transformed_points])
-    broadcast_matrix = gm.crs_transform(4326, 3857, -1.0, [50.0, 51.0])
-    repeated_matrix = gm.crs_transform(4326, 3857, [-1.0, -1.0], [50.0, 51.0])
-    assert broadcast_matrix.shape == repeated_matrix.shape == (2, 2)
-    broadcast_xs, broadcast_ys = broadcast_matrix[:, 0], broadcast_matrix[:, 1]
-    repeated_xs, repeated_ys = repeated_matrix[:, 0], repeated_matrix[:, 1]
+    broadcast_xs, broadcast_ys = gm.crs_transform(4326, 3857, -1.0, [50.0, 51.0])
+    repeated_xs, repeated_ys = gm.crs_transform(4326, 3857, [-1.0, -1.0], [50.0, 51.0])
+    assert broadcast_xs.shape == repeated_xs.shape == (2,)
+    assert broadcast_ys.shape == repeated_ys.shape == (2,)
     assert broadcast_xs == pytest.approx(repeated_xs)
     assert broadcast_ys == pytest.approx(repeated_ys)
-    broadcast_z = gm.crs_transform(4979, 4978, [-73.0, -72.0], 41.0, 10.0)
-    assert broadcast_z.shape == (2, 3)
+    bz_x, bz_y, bz_z = gm.crs_transform(4979, 4978, [-73.0, -72.0], 41.0, 10.0)
+    assert bz_x.shape == bz_y.shape == bz_z.shape == (2,)
     broadcast_from_z = gm.crs_transform(4979, 4978, -73.0, 41.0, [10.0, 20.0])
     repeated_from_z = gm.crs_transform(
         4979, 4978, [-73.0, -73.0], [41.0, 41.0], [10.0, 20.0]
     )
-    assert broadcast_from_z.shape == repeated_from_z.shape == (2, 3)
-    assert broadcast_from_z[:, 0] == pytest.approx(repeated_from_z[:, 0])
-    assert broadcast_from_z[:, 1] == pytest.approx(repeated_from_z[:, 1])
-    assert broadcast_from_z[:, 2] == pytest.approx(repeated_from_z[:, 2])
+    assert len(broadcast_from_z) == len(repeated_from_z) == 3
+    assert broadcast_from_z[0] == pytest.approx(repeated_from_z[0])
+    assert broadcast_from_z[1] == pytest.approx(repeated_from_z[1])
+    assert broadcast_from_z[2] == pytest.approx(repeated_from_z[2])
     broadcast_apply = cast(
         'tuple[list[float], list[float], list[float], list[float]]',
         gm.crs_apply(
@@ -427,24 +425,22 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
     assert broadcast_apply_from_z[0] == pytest.approx([2.0, 2.0])
     assert broadcast_apply_from_z[1] == pytest.approx([7.0, 7.0])
     assert broadcast_apply_from_z[2] == pytest.approx([13.0, 23.0])
-    numpy_matrix = gm.crs_transform(
+    numpy_xs, numpy_ys = gm.crs_transform(
         4326,
         3857,
         np.array([-1.0, 1.0], dtype='float64'),
         np.array([50.0, 51.0], dtype='float64'),
     )
-    assert numpy_matrix.shape == (2, 2)
-    numpy_xs, numpy_ys = numpy_matrix[:, 0], numpy_matrix[:, 1]
+    assert numpy_xs.shape == numpy_ys.shape == (2,)
     assert numpy_xs == pytest.approx(raw_xs)
     assert numpy_ys == pytest.approx(raw_ys)
-    buffer_matrix = gm.crs_transform(
+    buffer_xs, buffer_ys = gm.crs_transform(
         4326,
         3857,
         memoryview(array('d', [-1.0, 1.0])),
         memoryview(array('d', [50.0, 51.0])),
     )
-    assert buffer_matrix.shape == (2, 2)
-    buffer_xs, buffer_ys = buffer_matrix[:, 0], buffer_matrix[:, 1]
+    assert buffer_xs.shape == buffer_ys.shape == (2,)
     assert buffer_xs == pytest.approx(raw_xs)
     assert buffer_ys == pytest.approx(raw_ys)
     with pytest.raises(ValueError, match='x and y must have the same length'):
@@ -452,7 +448,11 @@ def _assert_crs_namespace_operations_geodesic_and_transforms() -> None:
     with pytest.raises(ValueError, match='x, y, and z must have the same length'):
         gm.crs_transform(4979, 4978, [0.0], [0.0], [0.0, 1.0])
     time_only = cast('Any', gm.crs_transform)(4979, 4978, [0.0], [0.0], t=[2020.0])
-    assert time_only.shape == (1, 2)
+    assert (
+        len(time_only) == 2
+        and time_only[0].shape == (1,)
+        and time_only[1].shape == (1,)
+    )
     with pytest.raises(ValueError, match='x, y, z, and t must have the same length'):
         gm.crs_transform(4979, 4978, [0.0], [0.0], [0.0], t=[2020.0, 2021.0])
     with pytest.raises(gm.GeometryError, match='area_of_interest must be'):
@@ -662,8 +662,8 @@ def test_crs_direct_metadata_properties(
     assert crs.celestial_body == 'Earth'
     assert crs.ellipsoid is not None
     assert isinstance(crs.ellipsoid, dict)
-    assert 'semi_major_metre' in crs.ellipsoid
-    assert crs.ellipsoid['semi_major_metre'] > 0.0
+    assert 'semi_major_meter' in crs.ellipsoid
+    assert crs.ellipsoid['semi_major_meter'] > 0.0
     assert crs.datum is not None
     assert isinstance(crs.datum, dict)
     assert crs.datum.get('name')

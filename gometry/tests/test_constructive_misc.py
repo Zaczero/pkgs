@@ -818,7 +818,7 @@ def test_subdivide_bounds_complexity_and_covers_input() -> None:
     array = gm.GeometryArray([ring, gm.box(0, 0, 1, 1, crs=4326)])
     # Array subdivide is per-row Groups: one group of parts per input geometry.
     groups = array.subdivide(max_vertices=64)
-    assert isinstance(groups, gm.Groups) and len(groups) == 2
+    assert isinstance(groups, gm.ListArray) and len(groups) == 2
     assert len(groups[0]) == len(parts)
     assert len(groups[1]) == 1
     assert len(ring.subdivide(max_vertices=64)) == len(parts)
@@ -1103,7 +1103,7 @@ def test_sample_points_is_deterministic_and_area_weighted() -> None:
     assert all(p.y == 0 for p in long_line.sample_points(4, seed=2))
     rows = gm.GeometryArray([gm.box(0, 0, 1, 1), gm.box(0, 0, 1, 1)])
     per_row = rows.sample_points(5, seed=7)
-    assert isinstance(per_row, gm.Groups)
+    assert isinstance(per_row, gm.ListArray)
     assert [(p.x, p.y) for p in per_row[0]] != [(p.x, p.y) for p in per_row[1]]
     assert [(p.x, p.y) for p in rows.sample_points(5, seed=7)[0]] == [
         (p.x, p.y) for p in per_row[0]
@@ -1289,8 +1289,8 @@ def test_vertex_inventing_ops_have_fixed_2d_results() -> None:
     assert polygons[0].coordinate_axes == 'XYZ'
     assert dangles[0] and all(d.coordinate_axes == 'XYZ' for d in dangles[0])
     bowtie_z = gm.from_wkt('POLYGON Z ((0 0 1, 2 2 5, 2 0 3, 0 2 7, 0 0 1))')
-    assert bowtie_z.repair().coordinate_axes == 'XY'
-    assert bowtie_z.repair().force_2d().coordinate_axes == 'XY'
+    assert bowtie_z.make_valid().coordinate_axes == 'XY'
+    assert bowtie_z.make_valid().force_2d().coordinate_axes == 'XY'
 
 
 def test_normalize_is_the_smallest_presentation() -> None:

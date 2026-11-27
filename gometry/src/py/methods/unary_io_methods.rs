@@ -209,22 +209,27 @@ list of ValidationReport
     One report per row; missing rows are ``None``.
 
 ";
-    tail: r"See Also
+    tail: r"Raises
+------
+CRSError
+    If the declared CRS cannot be resolved to a topology frame.
+
+See Also
 --------
 is_valid : Boolean-only test.
-repair : Fix what the report diagnoses.
+make_valid : Fix what the report diagnoses.
 
 Examples
 --------
 >>> import gometry as gm
 >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
 >>> report = bowtie.validate()
->>> (report.valid, report.reason)
+>>> (report.is_valid, report.reason)
 (False, 'exterior ring has a self-intersection')";
 }
 
 method_doc! {
-    doc_repair;
+    doc_make_valid;
     body: r"Repair invalid geometry, returning corrected result(s) (OGC). Already-valid
 input is returned unchanged at validation cost. Geographic repair checks exact
 quotient validity before rebuilding; when output construction needs seam
@@ -264,7 +269,7 @@ GeometryArray
     tail: r"
 Raises
 ------
-OverflowError
+RepresentabilityError
     If no adjacent binary64 assignment preserves the exact repaired geometry.
 ResourceLimitError
     If the bounded embedding search is exhausted.
@@ -280,7 +285,7 @@ Examples
 --------
 >>> import gometry as gm
 >>> bowtie = gm.from_wkt('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')
->>> fixed = bowtie.repair()
+>>> fixed = bowtie.make_valid()
 >>> (fixed.is_valid, fixed.geometry_type)
 (True, 'MultiPolygon')";
 }
@@ -325,12 +330,12 @@ impl PyGeometry {
         self.validate_impl(py)
     }
 
-    #[doc = doc_repair!(scalar)]
+    #[doc = doc_make_valid!(scalar)]
     #[pyo3(
         signature = (*, method = RepairMethod::Linework),
         text_signature = "($self, *, method='linework')"
     )]
-    pub fn repair(&self, py: Python<'_>, method: RepairMethod) -> PyResult<crate::Typed> {
+    pub fn make_valid(&self, py: Python<'_>, method: RepairMethod) -> PyResult<crate::Typed> {
         self.repair_impl(py, method)
     }
 }
@@ -378,12 +383,12 @@ impl PyGeometryArray {
         self.validate_impl(py)
     }
 
-    #[doc = doc_repair!(array)]
+    #[doc = doc_make_valid!(array)]
     #[pyo3(
         signature = (*, method = RepairMethod::Linework),
         text_signature = "($self, *, method='linework')"
     )]
-    pub fn repair(&self, py: Python<'_>, method: RepairMethod) -> PyResult<Self> {
+    pub fn make_valid(&self, py: Python<'_>, method: RepairMethod) -> PyResult<Self> {
         self.repair_impl(py, method)
     }
 }

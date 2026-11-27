@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyDictMethods as _};
 
 use crate::HeapSize;
 use crate::py::crs::{
@@ -169,7 +169,15 @@ impl PyCrs {
         }
         // Build outside the lock (IntoPyObject may take the GIL / call Python).
         let info = (*self.cached_info_at(py, state)?).clone();
+        let ellipsoid = info
+            .ellipsoid
+            .as_ref()
+            .map(|ellipsoid| ellipsoid_info_to_dict(py, ellipsoid))
+            .transpose()?;
         let built = info.into_pyobject(py)?;
+        if let Some(ellipsoid) = ellipsoid {
+            built.set_item("ellipsoid", ellipsoid)?;
+        }
         let owned = super::list_cache::freeze_top_dict(py, &built)?;
         let out = super::list_cache::isolation_copy_dict(py, &owned)?;
         let retired = {
@@ -319,6 +327,21 @@ impl HeapSize for crs::DatumInfo {
             + code.heap_bytes()
             + ensemble_members.heap_bytes()
     }
+}
+
+/// Convert `crs::EllipsoidInfo` to a Python dict with American-spelling meter
+/// keys (`semi_major_meter` / `semi_minor_meter`), keeping `src/crs/` untouched.
+pub(super) fn ellipsoid_info_to_dict<'py>(
+    py: Python<'py>,
+    info: &crs::EllipsoidInfo,
+) -> PyResult<Bound<'py, PyDict>> {
+    Ok(pyo3_extra::dict!(py, {
+        "name" => info.name.as_deref(),
+        "semi_major_meter" => info.semi_major_metre,
+        "semi_minor_meter" => info.semi_minor_metre,
+        "inverse_flattening" => info.inverse_flattening,
+        "is_semi_minor_computed" => info.is_semi_minor_computed,
+    }))
 }
 
 impl HeapSize for crs::EllipsoidInfo {

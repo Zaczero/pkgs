@@ -37,7 +37,7 @@ InvalidGeometryError
     If a geographic coordinate read by boundary is outside its CRS domain.
 ResourceLimitError
     If exact work exceeds the generated-item or embedding-search budget.
-OverflowError
+RepresentabilityError
     If emitted cells cannot preserve the exact topology in binary64.
 
 ";
@@ -62,7 +62,7 @@ InvalidGeometryError
     If a geographic coordinate read by boundary is outside its CRS domain.
 ResourceLimitError
     If exact work exceeds the generated-item or embedding-search budget.
-OverflowError
+RepresentabilityError
     If emitted cells cannot preserve the exact topology in binary64.
 
 ";
@@ -440,7 +440,7 @@ InvalidGeometryError
     If invalid polygonal topology prevents the circle calculation.
 GeometryError
     If tolerance is not positive and finite, or meters are requested without a CRS.
-OverflowError
+RepresentabilityError
     If the requested inradius accuracy has no representable center/radius result.
 CRSError
     If a geographic working frame cannot be prepared.
@@ -517,7 +517,7 @@ GeometryError
 CRSError
     If a geographic local-projection solution cannot fit its accuracy domain.
     One-/two-point ellipsoidal solutions do not require a local frame.
-OverflowError
+RepresentabilityError
     If input coordinates cannot support a finite-coordinate circle calculation.
 
 Examples
@@ -567,7 +567,7 @@ GeometryError
     If meters are requested without a CRS.
 CRSError
     If a geographic working frame cannot fit its accuracy domain.
-OverflowError
+RepresentabilityError
     If non-finite coordinates prevent the support calculation.
 
 Examples
@@ -715,7 +715,7 @@ GeometryArray
     tail: r"
 Raises
 ------
-OverflowError
+RepresentabilityError
     If no adjacent binary64 assignment preserves the exact noded linework.
 ResourceLimitError
     If the bounded embedding search is exhausted.
@@ -796,7 +796,7 @@ GeometryArray
 
 Returns
 -------
-Groups of GeometryArray
+ListArray of GeometryArray
     One ragged group of polygons per input geometry, in input order; missing
     rows yield ``None`` groups and present empty rows yield empty groups. Each
     input's OWN linework is polygonized independently (row ``i`` is
@@ -811,7 +811,7 @@ polygonize_all : Pool linework across all supplied geometries.
 
 Raises
 ------
-OverflowError
+RepresentabilityError
     If no adjacent binary64 assignment preserves the exact polygonized output.
 ResourceLimitError
     If the bounded embedding search is exhausted.
@@ -930,7 +930,7 @@ unit : {'meters', 'planar'} or None, default None
 
 Returns
 -------
-Groups
+ListArray
     One ``GeometryArray`` of ``count`` sampled points per row.
 
 ", doc_sample_points!(@tail))
@@ -1011,7 +1011,7 @@ GeometryArray
 
 Returns
 -------
-Groups
+ListArray
     One ``GeometryArray`` of distinct self-intersection points per
     element; missing rows yield ``None`` groups.
 
@@ -1043,7 +1043,7 @@ the ring's enclosed pole; a pole-free band does not acquire a polar cap.
 
 Geometries that do not cross are returned unchanged. A split
 ``LineString`` becomes a ``MultiLineString`` and a split ``Polygon`` a
-``MultiPolygon``, like repair. On a geographic CRS, the split subdivides
+``MultiPolygon``, like ``make_valid``. On a geographic CRS, the split subdivides
 existing chart edges, so ellipsoidal area and perimeter are conserved to
 rounding.";
     scalar: r"
@@ -1166,13 +1166,13 @@ GeometryArray[Polygon] or GeometryArray[LineString]
 
 Returns
 -------
-Groups[GeometryArray[Polygon]] or Groups[GeometryArray[LineString]]
+ListArray[GeometryArray[Polygon]] or ListArray[GeometryArray[LineString]]
     One ragged group of the selected output per input geometry, in input order.
 ";
     tail: r"
 Raises
 ------
-OverflowError
+RepresentabilityError
     If the output cannot be represented in binary64. ``operation`` is
     ``'voronoi_cells'`` for polygon output and ``'voronoi_edge_lines'`` for edges.
 ResourceLimitError
@@ -1255,7 +1255,7 @@ Raises
 GeometryError
     If a quality constraint is invalid or method-specific options are used
     with the wrong algorithm.
-OverflowError
+RepresentabilityError
     If a boundary Steiner point cannot be represented at float resolution;
     ``operation`` is ``'triangulate'``.
 ResourceLimitError
@@ -1313,7 +1313,7 @@ max_area : float or sequence of float, optional
 
 Returns
 -------
-Groups of GeometryArray[Polygon]
+ListArray of GeometryArray[Polygon]
     One ragged triangle group per input geometry. Delaunay methods return
     counter-clockwise triangles starting at their smallest XY corner,
     sorted by corner coordinates within each group.
@@ -1323,7 +1323,7 @@ Raises
 GeometryError
     If a quality constraint is invalid or method-specific options are used
     with the wrong algorithm.
-OverflowError
+RepresentabilityError
     If a boundary Steiner point cannot be represented at float resolution;
     ``operation`` is ``'triangulate'``.
 ResourceLimitError

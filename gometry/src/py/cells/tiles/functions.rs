@@ -3,8 +3,7 @@
 use pyo3::types::PyAny;
 
 use crate::grid::tile::{TILE_MAX_LATITUDE, TILE_MAX_ZOOM, Tile, root as tile_root};
-use crate::py::cells::tiles::cell::{PyTile, tile_arg};
-use crate::py::cells::tiles::coverage::tile_cell_array;
+use crate::py::cells::tiles::cell::PyTile;
 use crate::py::cells::{
     Bound, CellArrayError, GridKind, PyCellArray, PyResult, Python, bounding_query_region,
     dispatch_grid_cell_array, pyfunction,
@@ -161,40 +160,5 @@ pub(super) fn tile_bounding_cell(value: &Bound<'_, PyAny>) -> PyResult<PyTile> {
             return Ok(PyTile { cell: tile_root() });
         }
         cell = cell.parent_at(cell.z.wrapping_sub(1));
-    }
-}
-
-grid_free_functions! {
-    @set_algebra {
-        cell_set_arg: tile_cell_set_arg,
-        cell_type: Tile,
-        label: "tile",
-        cell_doc: "Tile",
-        item_doc: "Tile, int, str, or iterable of those with missing values skipped",
-        contract_doc: "",
-        parse_error_doc: "If an id or token is not a valid tile cell.",
-        parse_cell: tile_arg,
-        array: |cells| tile_cell_array(cells),
-        union: tile_union,
-        intersection: tile_intersection,
-        difference: tile_difference,
-        example_union: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cells = [cell for cell in gm.tile_cover(p, zoom=10) if cell is not None]
->>> len(gm.tile_union(cells, cells))
-1
-",
-        example_intersection: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cells = [cell for cell in gm.tile_cover(p, zoom=10) if cell is not None]
->>> len(gm.tile_intersection(cells, cells))
-1
-",
-        example_difference: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cells = [cell for cell in gm.tile_cover(p, zoom=10) if cell is not None]
->>> len(gm.tile_difference(cells, []))
-1
-",
     }
 }

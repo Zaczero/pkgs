@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, TypeAlias, cast, overload
 
 from gometry._arrow import _pyarrow
 from gometry._lib import (
     Geometry,
     GeometryArray,
+    GeometryError,
+    ParseError,
     _arrow_stream_reader,
     _ArrowColumn,
     _ArrowSchema,
@@ -26,7 +28,31 @@ if TYPE_CHECKING:
 
     import pyarrow as pa
 
-    from gometry._types import ArrowEncoding, CrsInput, Features, _EpochInput
+    from gometry._types import (
+        ArrowEncoding,
+        CrsInput,
+        Features,
+        SupportsArrowArray,
+        SupportsArrowStream,
+        _EpochInput,
+    )
+
+    _ArrowInput: TypeAlias = (
+        pa.Array
+        | pa.ChunkedArray
+        | pa.Table
+        | pa.RecordBatch
+        | pa.RecordBatchReader
+        | SupportsArrowArray
+        | SupportsArrowStream
+    )
+    _ArrowStreamInput: TypeAlias = pa.RecordBatchReader | SupportsArrowStream
+
+
+def _geoarrow_parse_error(message: str) -> ParseError:
+    error = ParseError(message)
+    error.format = 'geoarrow'
+    return error
 
 
 def _declared_geometry(pa: Any, field: Any) -> bool:
@@ -45,25 +71,27 @@ def _table_roles(
     candidates: list[str],
     geoarrow_columns: list[str],
     geometry: str | None,
-    id_column: Any,
+    id_column: str | EllipsisType | None,
 ) -> tuple[str, str | None, set[str]]:
     if len(set(names)) != len(names):
-        raise ValueError('Arrow feature tables require unique column names')
+        raise GeometryError('Arrow feature tables require unique column names')
     geo = None
     if b'geo' in metadata:
         try:
             geo = json.loads(metadata[b'geo'])
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError('invalid geometry schema metadata') from error
+            raise _geoarrow_parse_error('invalid geometry schema metadata') from error
         if not isinstance(geo, dict):
-            raise ValueError('invalid geometry schema metadata')
+            raise _geoarrow_parse_error('invalid geometry schema metadata')
     if geometry is not None and not isinstance(geometry, str):
         raise TypeError('geometry must be a column name or None')
     if geometry is None:
         primary = geo.get('primary_column') if geo is not None else None
         if primary is not None:
             if not isinstance(primary, str) or primary not in candidates:
-                raise ValueError('declared primary geometry column is invalid')
+                raise _geoarrow_parse_error(
+                    'declared primary geometry column is invalid'
+                )
             geometry = primary
         elif len(geoarrow_columns) == 1:
             geometry = geoarrow_columns[0]
@@ -74,24 +102,28 @@ def _table_roles(
         elif not candidates:
             raise TypeError('Arrow table has no geometry-like column')
         else:
-            raise ValueError(
+            raise GeometryError(
                 'select a geometry column when none or several are present'
             )
     elif geometry not in candidates and geometry not in geoarrow_columns:
-        raise ValueError(f'geometry column {geometry!r} is missing or unsupported')
+        raise GeometryError(f'geometry column {geometry!r} is missing or unsupported')
     if id_column is ...:
         encoded_id = metadata.get(b'gometry:feature_id')
         if encoded_id is not None:
             try:
                 id_column = encoded_id.decode('utf-8')
             except UnicodeDecodeError as error:
-                raise ValueError('invalid feature ID column metadata') from error
+                raise _geoarrow_parse_error(
+                    'invalid feature ID column metadata'
+                ) from error
         else:
             id_column = None
     if id_column is not None and not isinstance(id_column, str):
         raise TypeError('id_column must be a column name or None')
     if id_column is not None and (id_column not in names or id_column == geometry):
-        raise ValueError(f'feature ID column {id_column!r} is missing or is geometry')
+        raise GeometryError(
+            f'feature ID column {id_column!r} is missing or is geometry'
+        )
     declared = set(geo.get('columns', {})) if geo is not None else set()
     return geometry, id_column, declared
 
@@ -171,7 +203,7 @@ def from_arrow(
 
 @overload
 def from_arrow(
-    data: object,
+    data: _ArrowInput,
     *,
     geometry: str | None = None,
     id_column: str | EllipsisType | None = ...,
@@ -181,13 +213,13 @@ def from_arrow(
 
 
 def from_arrow(
-    data: Any,
+    data: _ArrowInput,
     *,
     geometry: str | None = None,
-    id_column: Any = ...,
-    crs: Any = None,
-    epoch: Any = None,
-) -> Any:
+    id_column: str | EllipsisType | None = ...,
+    crs: CrsInput | None = None,
+    epoch: _EpochInput | None = None,
+) -> GeometryArray[Geometry | None] | Features:
     """Import a geometry array or a geometry-bearing Arrow feature table.
 
     Parameters
@@ -229,11 +261,11 @@ def from_arrow(
     """
     if isinstance(data, (Geometry, GeometryArray)):
         raise TypeError('from_arrow expects Arrow data; geometry is already decoded')
-    pa = sys.modules.get('pyarrow')
-    if pa is None or not isinstance(
-        data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)
+    pa_mod = sys.modules.get('pyarrow')
+    if pa_mod is None or not isinstance(
+        data, (pa_mod.Table, pa_mod.RecordBatch, pa_mod.RecordBatchReader)
     ):
-        if pa is None or not isinstance(data, (pa.Array, pa.ChunkedArray)):
+        if pa_mod is None or not isinstance(data, (pa_mod.Array, pa_mod.ChunkedArray)):
             native = _snapshot_arrow_c(data)
             if isinstance(native, _ArrowTable):
                 return _native_table(
@@ -248,17 +280,19 @@ def from_arrow(
         if geometry is not None or id_column is not ...:
             raise TypeError('geometry and id_column require an Arrow feature table')
         return _geometry_from_arrow(data, crs=crs, epoch=epoch)
-    if isinstance(data, pa.RecordBatchReader):
-        data = data.read_all()
-    if isinstance(data, pa.RecordBatch):
-        data = pa.Table.from_batches([data])
-    schema = data.schema
+    if isinstance(data, pa_mod.RecordBatchReader):
+        table: pa.Table = cast('pa.RecordBatchReader', data).read_all()
+    elif isinstance(data, pa_mod.RecordBatch):
+        table = pa_mod.Table.from_batches([cast('pa.RecordBatch', data)])
+    else:
+        table = cast('pa.Table', data)
+    schema = table.schema
     names = schema.names
     metadata = schema.metadata or {}
     candidates = [
         name
         for index, name in enumerate(names)
-        if _is_arrow_geometry(data.column(index), schema.field(index))
+        if _is_arrow_geometry(table.column(index), schema.field(index))
     ]
     geometry, id_column, declared = _table_roles(
         names,
@@ -267,7 +301,7 @@ def from_arrow(
         [
             name
             for index, name in enumerate(names)
-            if _declared_geometry(pa, schema.field(index))
+            if _declared_geometry(pa_mod, schema.field(index))
         ],
         geometry,
         id_column,
@@ -275,18 +309,18 @@ def from_arrow(
 
     geometry_index = names.index(geometry)
     geometries = _geometry_from_arrow(
-        data.select([geometry_index]), crs=crs, epoch=epoch
+        table.select([geometry_index]), crs=crs, epoch=epoch
     )
     columns: dict[str, Any] = {}
     for index, name in enumerate(names):
         if name in (geometry, id_column):
             continue
         field = schema.field(index)
-        if name in declared or _declared_geometry(pa, field):
-            columns[name] = _geometry_from_arrow(data.select([index]))
+        if name in declared or _declared_geometry(pa_mod, field):
+            columns[name] = _geometry_from_arrow(table.select([index]))
         else:
-            columns[name] = data.column(index)
-    ids = None if id_column is None else data.column(names.index(id_column))
+            columns[name] = table.column(index)
+    ids = None if id_column is None else table.column(names.index(id_column))
     from gometry._types import (
         Features,
         _snapshot_feature_columns,
@@ -304,7 +338,12 @@ def from_arrow(
 
 
 def from_arrow_batches(
-    reader: Any, *, geometry: str | None = None, id_column: Any = ...
+    reader: _ArrowStreamInput,
+    *,
+    geometry: str | None = None,
+    id_column: str | EllipsisType | None = ...,
+    crs: CrsInput | None = None,
+    epoch: _EpochInput | None = None,
 ) -> Generator[Features, None, None]:
     """Yield feature snapshots from a caller-owned Arrow record-batch stream.
 
@@ -318,19 +357,46 @@ def from_arrow_batches(
     id_column : str, Ellipsis or None, default ...
         Feature ID column. The default uses recorded ID metadata when present;
         ``None`` treats non-geometry columns as properties.
+    crs : CrsInput or None, default None
+        Coordinate reference system to apply to each imported geometry batch.
+    epoch : float or None, default None
+        Coordinate epoch to apply to each imported geometry batch.
 
     Returns
     -------
     generator of Features
         Immutable snapshots in stream order. Close the generator when stopping
         early to release its stream resources.
+
+    Raises
+    ------
+    TypeError
+        If ``reader`` is not an Arrow record-batch stream or yields non-table
+        batches.
+    CRSError
+        If coordinate reference system or epoch metadata is invalid.
+    GeometryError
+        If a batch's column roles or geometry data violate an invariant.
+    ParseError
+        If Arrow buffers, geometry metadata, or encoded geometry are malformed.
+    OSError
+        If an Arrow stream callback fails.
+    MemoryError
+        If an Arrow stream callback reports allocation failure.
     """
-    pa = sys.modules.get('pyarrow')
-    if pa is not None and isinstance(reader, pa.RecordBatchReader):
+    pa_mod = sys.modules.get('pyarrow')
+    if pa_mod is not None and isinstance(reader, pa_mod.RecordBatchReader):
+        pa_reader = cast('pa.RecordBatchReader', reader)
 
         def pyarrow_batches() -> Generator[Features, None, None]:
-            for batch in reader:
-                yield from_arrow(batch, geometry=geometry, id_column=id_column)
+            for batch in pa_reader:
+                yield from_arrow(
+                    batch,
+                    geometry=geometry,
+                    id_column=id_column,
+                    crs=crs,
+                    epoch=epoch,
+                )
 
         return pyarrow_batches()
     if not callable(getattr(reader, '__arrow_c_stream__', None)):
@@ -343,7 +409,11 @@ def from_arrow_batches(
                 if not isinstance(batch, _ArrowTable):
                     raise TypeError('feature batches require an Arrow table stream')
                 yield _native_table(
-                    batch, geometry=geometry, id_column=id_column, crs=None, epoch=None
+                    batch,
+                    geometry=geometry,
+                    id_column=id_column,
+                    crs=crs,
+                    epoch=epoch,
                 )
         finally:
             stream.close()
@@ -470,12 +540,14 @@ def _feature_table(
         raise TypeError('id_column must be a column name or None')
     role_name = features._id_column if id_column is None else id_column
     if features._id_column is None and id_column is not None:
-        raise ValueError('features have no ID column to rename')
+        raise GeometryError('features have no ID column to rename')
 
     if geometry_name in columns:
-        raise ValueError(f'geometry column {geometry_name!r} conflicts with a property')
+        raise GeometryError(
+            f'geometry column {geometry_name!r} conflicts with a property'
+        )
     if role_name is not None and (role_name == geometry_name or role_name in columns):
-        raise ValueError(f'ID column {role_name!r} conflicts with another column')
+        raise GeometryError(f'ID column {role_name!r} conflicts with another column')
 
     source_geometry = features._geometry_column
     entries = [

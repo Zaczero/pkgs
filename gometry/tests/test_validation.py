@@ -61,7 +61,7 @@ def test_collapsed_line_is_invalid_and_repairs_to_its_first_coordinate() -> None
         (3.0, 4.0),
         '$',
     )
-    repaired = collapsed.repair()
+    repaired = collapsed.make_valid()
     assert repaired.to_wkt() == 'POINT ZM (3 4 8 9)'
     assert repaired.crs == gm.CRS('EPSG:3857')
     assert repaired.is_valid
@@ -72,7 +72,7 @@ def test_collapsed_line_is_invalid_and_repairs_to_its_first_coordinate() -> None
     ])
     np.testing.assert_array_equal(values.is_valid, [False, True])
     assert [report.code for report in values.validate()] == ['line_collapsed', None]
-    assert [geometry.to_wkt() for geometry in values.repair()] == [
+    assert [geometry.to_wkt() for geometry in values.make_valid()] == [
         'POINT ZM (3 4 8 9)',
         'LINESTRING (0 0, 0 0, 1 0)',
     ]
@@ -110,7 +110,7 @@ def test_collapsed_multiline_members_repair_to_geos_geometry_types(
     geometry = gm.from_wkt(source)
 
     assert not geometry.is_valid
-    repaired = geometry.repair()
+    repaired = geometry.make_valid()
     assert repaired.to_wkt() == expected
     assert repaired.is_valid
 
@@ -118,7 +118,7 @@ def test_collapsed_multiline_members_repair_to_geos_geometry_types(
 def test_geometry_collection_repair_keeps_its_outer_type() -> None:
     geometry = gm.from_wkt('GEOMETRYCOLLECTION (LINESTRING (0 0, 0 0), POINT (4 5))')
 
-    repaired = geometry.repair()
+    repaired = geometry.make_valid()
 
     assert repaired.to_wkt() == ('GEOMETRYCOLLECTION (POINT (0 0), POINT (4 5))')
     assert repaired.is_valid
@@ -185,7 +185,7 @@ def test_validation_reports_wkb_boundary_ring_location_and_path() -> None:
     )
     closed = gm.from_wkb(unclosed)
     assert closed.is_valid
-    assert closed.validate().valid
+    assert closed.validate().is_valid
     # Bowtie shell: content-level self-intersection after a closed ring.
     bowtie_wkb = gm.Polygon([(0, 0), (2, 2), (0, 2), (2, 0), (0, 0)]).to_wkb()
     report = gm.from_wkb(bowtie_wkb).validate()
@@ -220,25 +220,25 @@ def test_validation_reports_and_repairs_self_intersecting_polygons() -> None:
     assert not report
     assert report.reason is not None
     assert 'self-intersection' in report.reason.lower()
-    planar_repaired = planar_bowtie.repair()
+    planar_repaired = planar_bowtie.make_valid()
     assert planar_repaired.geometry_type == 'MultiPolygon'
-    assert planar_repaired.validate().valid
+    assert planar_repaired.validate().is_valid
     assert planar_repaired.area == pytest.approx(2)
     geographic_bowtie = gm.Polygon([(0, 0), (2, 2), (0, 2), (2, 0), (0, 0)], crs=4326)
-    geographic_repaired = geographic_bowtie.repair()
+    geographic_repaired = geographic_bowtie.make_valid()
     assert geographic_repaired.crs == gm.CRS('EPSG:4326')
-    assert geographic_repaired.validate().valid
+    assert geographic_repaired.validate().is_valid
 
 
 def test_repair_accepts_geometry_directly_and_preserves_crs() -> None:
     bowtie = gm.Polygon([(0, 0), (2, 2), (0, 2), (2, 0), (0, 0)], crs=3857)
-    repaired = bowtie.repair()
+    repaired = bowtie.make_valid()
     assert repaired.crs == gm.CRS('EPSG:3857')
     assert repaired.geometry_type == 'MultiPolygon'
-    assert repaired.validate().valid
+    assert repaired.validate().is_valid
     assert repaired.area == pytest.approx(2)
     with pytest.raises(gm.GeometryError, match='unknown repair method'):
-        bowtie.repair(method=cast('Any', 'unknown'))
+        bowtie.make_valid(method=cast('Any', 'unknown'))
 
 
 def test_rejects_non_finite_coordinates() -> None:
@@ -511,7 +511,7 @@ def test_is_valid_is_uniform_across_scalar_and_array() -> None:
     reports = array.validate()
     np.testing.assert_array_equal([bool(report) for report in reports], [True, False])
     assert reports[1].reason
-    repaired = bowtie.repair()
+    repaired = bowtie.make_valid()
     assert repaired.is_valid and repaired.crs == gm.CRS('EPSG:4326')
 
 
@@ -596,7 +596,7 @@ def test_geographic_latitude_domain_is_a_validity_issue_and_operations_still_rai
     ):
         _ = rows.is_ring
     with pytest.raises(gm.InvalidGeometryError, match='geometry repair failed'):
-        polygon.repair()
+        polygon.make_valid()
 
 
 def test_ambiguous_full_turn_ring_is_reported_and_rejected_at_admission() -> None:
@@ -623,7 +623,7 @@ def test_ambiguous_full_turn_ring_is_reported_and_rejected_at_admission() -> Non
     with pytest.raises(gm.InvalidGeometryError, match=message):
         gm.SpatialIndex([polygon])
     with pytest.raises(gm.InvalidGeometryError, match='geometry repair failed'):
-        polygon.repair()
+        polygon.make_valid()
 
 
 @pytest.mark.parametrize('crs', [4326, 'OGC:CRS84'], ids=['epsg4326', 'crs84'])
@@ -651,7 +651,7 @@ def test_geographic_seam_hole_touches_keep_planar_ogc_validity(crs: int | str) -
     shared_segment_polygon = gm.Polygon(shell, [shared_segment], crs=crs)
 
     assert point_touch_polygon.is_valid and point_touch_polygon.is_simple
-    assert point_touch_polygon.validate().valid
+    assert point_touch_polygon.validate().is_valid
     assert not shared_segment_polygon.is_valid
     assert not shared_segment_polygon.is_simple
     report = shared_segment_polygon.validate()
@@ -681,7 +681,7 @@ def test_geographic_seam_hole_touches_keep_planar_ogc_validity(crs: int | str) -
     rows = gm.GeometryArray([point_touch_polygon, shared_segment_polygon], crs=crs)
     np.testing.assert_array_equal(rows.is_valid, [True, False])
     np.testing.assert_array_equal(rows.is_simple, [True, False])
-    assert [item.valid for item in rows.validate()] == [True, False]
+    assert [item.is_valid for item in rows.validate()] == [True, False]
 
 
 def test_geographic_ring_self_touch_and_line_crossing_are_not_simple_at_seam() -> None:
@@ -815,11 +815,11 @@ def test_one_ulp_distinct_touching_holes_are_valid_in_every_row_order() -> None:
     polygons = [gm.Polygon(shell, holes) for holes in hole_sets]
 
     assert all(polygon.is_valid for polygon in polygons)
-    assert all(polygon.validate().valid for polygon in polygons)
+    assert all(polygon.validate().is_valid for polygon in polygons)
 
     values = gm.GeometryArray(polygons)
     np.testing.assert_array_equal(values.is_valid, [True] * len(polygons))
-    assert all(report.valid for report in values.validate())
+    assert all(report.is_valid for report in values.validate())
 
 
 BOWTIE_WKT = 'POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))'
@@ -832,8 +832,8 @@ def test_repair_is_deterministic() -> None:
         gm.LineString([(1, 0), (1, 1)]),
         gm.LineString([(1, 1), (0, 0)]),
     ])
-    assert len({bowtie.repair().to_wkt() for _ in range(20)}) == 1
-    assert len({bowtie.repair(method='structure').to_wkt() for _ in range(20)}) == 1
+    assert len({bowtie.make_valid().to_wkt() for _ in range(20)}) == 1
+    assert len({bowtie.make_valid(method='structure').to_wkt() for _ in range(20)}) == 1
     assert (
         len({'|'.join(gm.polygonize_all(list(lines)).to_wkt()) for _ in range(20)}) == 1
     )
@@ -843,16 +843,16 @@ def test_repair_methods_union_distinct_polygon_members() -> None:
     overlap = gm.from_wkt(
         'MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0)), ((2 2, 6 2, 6 6, 2 6, 2 2)))'
     )
-    linework = overlap.repair()
-    structure = overlap.repair(method='structure')
+    linework = overlap.make_valid()
+    structure = overlap.make_valid(method='structure')
     assert linework.geometry_type == 'Polygon'
     assert linework.area == pytest.approx(28)
     assert structure.geometry_type == 'Polygon'
     assert structure.area == pytest.approx(28)
     square = '((0 0, 1 0, 1 1, 0 1, 0 0))'
     duplicated = gm.from_wkt(f'MULTIPOLYGON ({square}, {square})')
-    assert duplicated.repair().area == pytest.approx(1)
-    assert duplicated.repair(method='structure').area == pytest.approx(1)
+    assert duplicated.make_valid().area == pytest.approx(1)
+    assert duplicated.make_valid(method='structure').area == pytest.approx(1)
 
 
 def test_repair_structure_fills_wound_shells() -> None:
@@ -865,8 +865,8 @@ def test_repair_structure_fills_wound_shells() -> None:
         r = 1.0 + 0.4 * math.sin(k * 60 * math.pi / n)
         ring.append((math.cos(a) * r * 50 + 50, math.sin(a) * r * 30 + 50))
     poly = gm.Polygon(ring)
-    linework = poly.repair()
-    structure = poly.repair(method='structure')
+    linework = poly.make_valid()
+    structure = poly.make_valid(method='structure')
     assert linework.is_valid and structure.is_valid
     assert structure.area > linework.area * 1.3
     assert gm.covers(structure, linework)
@@ -875,17 +875,17 @@ def test_repair_structure_fills_wound_shells() -> None:
 def test_repair_parity_and_valid_fast_path() -> None:
     bowtie = gm.from_wkt(BOWTIE_WKT, crs=4326)
     square = gm.box(0, 0, 1, 1, crs=4326)
-    expected = bowtie.repair().to_wkt()
-    assert bowtie.repair().to_wkt() == expected
-    assert bowtie.repair().to_wkt() == expected
+    expected = bowtie.make_valid().to_wkt()
+    assert bowtie.make_valid().to_wkt() == expected
+    assert bowtie.make_valid().to_wkt() == expected
     array = gm.GeometryArray([bowtie, square], crs=4326)
-    repaired = array.repair()
+    repaired = array.make_valid()
     assert repaired[0].to_wkt() == expected
     assert all(repaired.is_valid)
-    assert array.repair().to_wkt() == repaired.to_wkt()
-    assert square.repair() == square
+    assert array.make_valid().to_wkt() == repaired.to_wkt()
+    assert square.make_valid() == square
     valid = gm.GeometryArray([square, gm.box(2, 2, 3, 3)], crs=4326)
-    assert list(valid.repair()) == list(valid)
+    assert list(valid.make_valid()) == list(valid)
 
 
 def test_linework_repair_keeps_bowtie_and_nested_hole_regions() -> None:
@@ -896,7 +896,7 @@ def test_linework_repair_keeps_bowtie_and_nested_hole_regions() -> None:
         '(4 4, 6 4, 6 6, 4 6, 4 4))'
     )
 
-    repaired = gm.GeometryArray([bowtie, nested_holes]).repair()
+    repaired = gm.GeometryArray([bowtie, nested_holes]).make_valid()
 
     assert all(repaired.is_valid)
     assert repaired[0].geometry_type == 'MultiPolygon'
@@ -908,7 +908,7 @@ def test_linework_repair_keeps_bowtie_and_nested_hole_regions() -> None:
 
 def test_repair_drops_conflicting_z_from_the_rebuild() -> None:
     bowtie_z = gm.from_wkt('POLYGON Z ((0 0 1, 2 2 5, 2 0 3, 0 2 7, 0 0 1))')
-    repaired = bowtie_z.repair()
+    repaired = bowtie_z.make_valid()
     assert repaired.coordinate_axes == 'XY'
 
 
@@ -931,7 +931,7 @@ def test_polygonize_assembles_one_universe_across_array_rows() -> None:
     # The per-row array method polygonizes each edge alone — a lone segment
     # closes nothing, so every group is empty (contrast with the aggregate).
     per_row = lines.polygonize()
-    assert isinstance(per_row, gm.Groups)
+    assert isinstance(per_row, gm.ListArray)
     assert [len(per_row[i]) for i in range(len(per_row))] == [0, 0, 0]
     # Diagnostics preserve the pooled polygons and add source-row linework.
     result = gm.polygonize_all(lines, diagnostics=True)
@@ -1263,7 +1263,7 @@ def test_validity_reports_indexed_witnesses() -> None:
         'POLYGON ((0 0, 8 0, 8 8, 0 8, 0 0), (0 4, 4 2, 8 4, 4 6, 0 4))'
     )
     report = disconnected.validate()
-    assert not report.valid
+    assert not report.is_valid
     assert report.reason == 'interior is disconnected'
     assert report.location is not None
     crossing = gm.from_wkt(
@@ -1282,5 +1282,5 @@ def test_validity_reports_indexed_witnesses() -> None:
         'MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0)), ((2 2, 6 2, 6 6, 2 6, 2 2)))',
     ):
         issue = gm.from_wkt(wkt).validate()
-        assert not issue.valid
+        assert not issue.is_valid
         assert issue.location is not None, wkt

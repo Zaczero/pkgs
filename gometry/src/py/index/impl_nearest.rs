@@ -8,7 +8,7 @@ use crate::py::index::{
     index_envelopes, nearest_candidates_from_heap, pair_distance_geodesic, pair_distance_planar,
     push_nearest_candidate, resolve_metric,
 };
-use crate::py::vectors::Groups;
+use crate::py::list_array::ListArray;
 
 fn append_nearest_candidates(
     builder: &mut crate::CsrBuilder<usize>,
@@ -312,12 +312,12 @@ impl PySpatialIndex {
             return Ok(Vec::new());
         };
         let exclude = exclusive.then_some(query.shape());
-        let Some(frame) = self.metadata.as_ref() else {
+        if self.metadata.is_none() {
             return Ok(Vec::new());
-        };
+        }
         // A part cover only tightens a lower bound: the query lies inside its
         // parts, so the nearest of them is no further than the whole box.
-        let domain = crate::geometry::topology_domain(frame)?;
+        let domain = self.domain();
         let cover = index_envelopes(query.shape(), query_bounds, domain)?;
         let query_envelopes = cover.entries();
         let mut rows = self.rows.operation();
@@ -330,7 +330,7 @@ impl PySpatialIndex {
                 * to_metre
         };
         let exact = |idx| {
-            let mut source = rows.resolve(idx)?;
+            let mut source = rows.resolve_live(idx)?;
             if let Some(exclude) = exclude
                 && source.row().with_shape(|other| *other == *exclude)?
             {
@@ -448,7 +448,7 @@ impl PySpatialIndex {
             let mut rows = self.rows.operation();
             let bound = |envelope: &AABB<[f64; 2]>| pruner.lower_bound(envelope);
             let exact = |idx| {
-                let mut source = rows.resolve(idx)?;
+                let mut source = rows.resolve_live(idx)?;
                 if let Some(exclude) = exclude
                     && source.row().with_shape(|other| *other == *exclude)?
                 {
@@ -522,7 +522,7 @@ impl PySpatialIndex {
         let query_cache_owner = query_cache();
         let mut rows = self.rows.operation();
         let mut exact = |idx| {
-            let mut source = rows.resolve(idx)?;
+            let mut source = rows.resolve_live(idx)?;
             if let Some(exclude) = exclude
                 && source.row().with_shape(|other| *other == *exclude)?
             {
@@ -711,7 +711,7 @@ impl PySpatialIndex {
         return_distance: bool,
         unit: Option<DistanceUnit>,
         options: NearestOptions,
-    ) -> crate::error::BatchResult<(Groups, Option<Vec<f64>>)> {
+    ) -> crate::error::BatchResult<(ListArray, Option<Vec<f64>>)> {
         // One frame check and metric resolution for the whole array;
         // every storage's rows drive `nearest_core` on stack handles —
         // no per-row `PyGeometry` materialization anywhere.
@@ -813,7 +813,7 @@ impl PySpatialIndex {
         }
         let (ids, offsets) = builder.finish();
         let matches =
-            Groups::from_int64_csr(ids, offsets)?.with_row_missing(array.missing().cloned());
+            ListArray::from_int64_csr(ids, offsets)?.with_row_missing(array.missing().cloned());
         Ok((matches, return_distance.then_some(distances)))
     }
 }

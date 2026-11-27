@@ -102,7 +102,7 @@ def test_many_disjoint_holes_valid():
     p = _poly_with_n_holes(n)
     assert p.is_valid is True
     report = p.validate()
-    assert report is None or bool(getattr(report, 'valid', False))
+    assert report is None or bool(getattr(report, 'is_valid', False))
 
 
 def test_many_disjoint_parts_valid():
@@ -111,7 +111,7 @@ def test_many_disjoint_parts_valid():
     m = _multi_n_disjoint(n)
     assert m.is_valid is True
     report = m.validate()
-    assert report is None or bool(getattr(report, 'valid', False))
+    assert report is None or bool(getattr(report, 'is_valid', False))
 
 
 # Wall-clock for many-disjoint validity lives in
@@ -151,10 +151,10 @@ def test_validity_verdicts_unchanged_on_corpus():
         report = geom.validate()
         assert (
             (report is None) == expected
-            or bool(getattr(report, 'valid', report is None)) == expected
+            or bool(getattr(report, 'is_valid', report is None)) == expected
             or (expected is False and report is not None)
         )
-        repaired = geom.repair()
+        repaired = geom.make_valid()
         assert repaired is not None
 
 

@@ -293,7 +293,7 @@ pub(in crate::py::cells) fn h3_cell_index(cell: &Bound<'_, PyAny>) -> PyResult<C
 ///
 /// Returns
 /// -------
-/// CellArray or Groups of CellArray
+/// CellArray or ListArray of CellArray
 ///     A scalar returns its coverage; an array returns one cell group per row.
 ///
 /// Raises

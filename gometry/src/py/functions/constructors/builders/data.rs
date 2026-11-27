@@ -152,10 +152,14 @@ pub(super) fn geometry_from_data_item(
         let shape = geometry.shape.shape();
         if GeometryKind::of(shape) != kind {
             let expected = kind.geometry_type();
-            return Err(geometry_type_err(format!(
-                "{expected} array factories require {expected} rows, got {}",
-                shape.geometry_type()
-            )));
+            return Err(geometry_type_err_with(
+                format!(
+                    "{expected} array factories require {expected} rows, got {}",
+                    shape.geometry_type()
+                ),
+                expected,
+                Some(shape.geometry_type()),
+            ));
         }
         return Ok((shape.clone(), geometry.frame.clone()));
     }

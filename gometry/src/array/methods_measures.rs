@@ -82,6 +82,14 @@ impl PyGeometryArray {
     /// -------
     /// GeometryArray
     ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If any argument is not a ``GeometryArray``.
+    /// CRSMismatchError
+    ///     If any array's CRS or coordinate-epoch metadata differs from this
+    ///     array's.
+    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
@@ -272,6 +280,14 @@ impl PyGeometryArray {
     ///     A new array with the same rows in curve-key order; empty and
     ///     missing rows sort last.
     ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``curve`` is unknown, ``level`` is outside ``1``-``32``, or
+    ///     ``bounds`` is not a valid four-value finite rectangle.
+    /// TypeError
+    ///     If ``level`` is not an integer or ``bounds`` is not iterable.
+    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
@@ -300,6 +316,19 @@ impl PyGeometryArray {
     /// -------
     /// tuple of (GeometryArray, list)
     ///     One union per distinct key plus the parallel keys in first-occurrence order.
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``by`` does not provide one key per row.
+    /// CRSError
+    ///     If the CRS cannot be resolved to a topology frame.
+    /// InvalidGeometryError
+    ///     If a geometry has coordinates outside its geographic CRS domain.
+    /// RepresentabilityError
+    ///     If no adjacent binary64 assignment preserves the exact union topology.
+    /// ResourceLimitError
+    ///     If the bounded embedding search is exhausted.
     ///
     /// Examples
     /// --------

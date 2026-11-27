@@ -3,18 +3,16 @@
 use crate::grid::tile::{self as kernel, Tile, ensure_cover_shape_in_tile_domain};
 use crate::py::cells::coverage_ops::{
     GridCoverError, RectCoverSpec, build_rect_coverage_ids, coverage_factory_shapes,
-    parse_max_cells, rect_cell_array_for,
+    parse_max_cells,
 };
 use crate::py::cells::tiles::cell::parse_tile_zoom;
 use crate::py::cells::{
-    Bound, CellRule, GridKind, Py, PyAny, PyCellArray, PyResult, Python, grid_cover_dispatch,
-    pyfunction,
+    Bound, CellRule, GridKind, Py, PyAny, PyResult, Python, grid_cover_dispatch, pyfunction,
 };
 
 struct TileCoverSpec;
 impl RectCoverSpec for TileCoverSpec {
     type Cell = Tile;
-    const KIND: GridKind = GridKind::Tile;
     fn roots() -> Vec<Tile> {
         vec![kernel::root()]
     }
@@ -22,13 +20,10 @@ impl RectCoverSpec for TileCoverSpec {
         cell.id()
     }
 }
-pub(super) fn tile_cell_array(cells: impl IntoIterator<Item = Tile>) -> PyCellArray {
-    rect_cell_array_for::<TileCoverSpec>(cells)
-}
 
 /// Cover a geometry with Web Mercator tiles at a fixed zoom.
 ///
-/// The result is a ``CellArray`` for scalar input or ``Groups[CellArray]`` for
+/// The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
 /// array input, with tiles selected by ``cell_rule``. Keep the source geometry
 /// separately and use the free ``gm.*`` predicates for exact geometry
 /// questions.
@@ -61,7 +56,7 @@ pub(super) fn tile_cell_array(cells: impl IntoIterator<Item = Tile>) -> PyCellAr
 ///
 /// Returns
 /// -------
-/// CellArray or Groups[CellArray]
+/// CellArray or ListArray[CellArray]
 ///     A scalar returns a ``CellArray``; an array returns one ``CellArray``
 ///     group per input geometry.
 ///

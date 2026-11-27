@@ -45,11 +45,7 @@ _CONFORMANCE = _ROOT / 'tests/typing/test_conformance.py'
 _NEGATIVES = _ROOT / 'tests/typing/negatives.py'
 _PYRIGHT_PRECISION = _ROOT / 'tests/typing/pyright_precision.py'
 
-_TOP_LEVEL_HINT_TARGETS = (
-    'from_geojson',
-    'to_feature',
-    'to_feature_collection',
-)
+_TOP_LEVEL_HINT_TARGETS = ('from_geojson',)
 
 
 def _hintable_names(module: object, names: tuple[str, ...]) -> list[str]:

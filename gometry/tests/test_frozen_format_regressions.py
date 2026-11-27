@@ -232,7 +232,7 @@ def test_v1_python_records_keep_field_meanings() -> None:
 def test_v1_validation_report_recomputes_the_verdict() -> None:
     point = pickle.loads(bytes.fromhex(_V1_PICKLES['point']))
     report = _restore('gometry._lib._unpickle_validation_report_v1', point)
-    assert report.valid
+    assert report.is_valid
 
 
 def test_v1_pandas_reader_preserves_shared_views_and_readonly_state() -> None:

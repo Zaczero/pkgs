@@ -10,6 +10,7 @@ use crate::py::index::{
     PyGeometryArray, PySpatialIndex, QueryDomain, RowMatches, Shape, ShapeData, ShapeRow,
     bounds_envelope, crs, csr_rows, global_geographic_candidate_envelope, index_envelopes,
     pair_dwithin_geodesic, pair_dwithin_planar, point_from_bounds, retain_row, sort_unique_row_ids,
+    sort_unique_row_ids_with_scratch,
 };
 
 mod candidates;

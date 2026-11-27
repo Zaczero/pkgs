@@ -29,9 +29,9 @@ def main() -> None:
     prepare_measurement()
     start = time.perf_counter()
     for _ in range(REPEATS):
-        result = gm.crs_transform(4326, 3857, longitudes, latitudes)
+        xs, ys = gm.crs_transform(4326, 3857, longitudes, latitudes)
     elapsed = time.perf_counter() - start
-    if not np.isfinite(result).all():
+    if not (np.isfinite(xs).all() and np.isfinite(ys).all()):
         raise RuntimeError('Web Mercator result must remain finite')
     emit(
         metric='duration',
@@ -46,8 +46,13 @@ def main() -> None:
 def validate_case() -> None:
     longitudes = np.asarray([-1.0, 1.0])
     latitudes = np.asarray([0.0, 0.0])
-    result = gm.crs_transform(4326, 3857, longitudes, latitudes)
-    assert np.isfinite(result).all() and len(result) == 2
+    xs, ys = gm.crs_transform(4326, 3857, longitudes, latitudes)
+    assert (
+        np.isfinite(xs).all()
+        and np.isfinite(ys).all()
+        and len(xs) == 2
+        and len(ys) == 2
+    )
     emit_validation(
         'case_webmerc_exact_zero',
         useful_output={'count': 2, 'unit': 'coordinates-transformed'},

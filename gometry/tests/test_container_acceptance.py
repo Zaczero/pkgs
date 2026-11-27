@@ -23,8 +23,9 @@ def test_float_lanes_accept_iterators_and_buffers() -> None:
     np.testing.assert_array_equal(
         gm.contains(box, x=iter([0.5, 9.0]), y=iter([0.5, 9.0])), [True, False]
     )
-    out = gm.crs_transform(4326, 4326, iter([1.0]), iter([2.0]))
-    assert out[:, 0].tolist() == [1.0]
+    out_x, out_y = gm.crs_transform(4326, 4326, iter([1.0]), iter([2.0]))
+    assert out_x.tolist() == [1.0]
+    assert out_y.tolist() == [2.0]
 
 
 def test_lanes_and_batches_accept_generators() -> None:

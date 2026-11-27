@@ -5,14 +5,14 @@ use std::collections::{HashMap, HashSet};
 
 use prost::Message as _;
 use pyo3::IntoPyObjectExt as _;
-use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple};
 
 use super::{geometry, wire};
 use crate::array::{ArrayRow, StreamingShapes};
 use crate::error::ParseFormat;
-use crate::py::errors::{GeometryError, parse_error};
+use crate::py::errors::{CRSError, GeometryError, geometry_type_err_with, parse_error};
 use crate::py::feature_views::FeaturePropertyRows;
 use crate::py::support::{OwnedBytes, exact_backed_bytes, features_type};
 use crate::{Frame, PyGeometryArray, copy_one_byte_buffer};
@@ -75,7 +75,7 @@ impl MVTSpatialIndex {
         periodic: bool,
     ) -> PyResult<Vec<usize>> {
         if periodic && !self.periodic {
-            return Err(PyValueError::new_err("source index has no periodic frame"));
+            return Err(GeometryError::new_err("source index has no periodic frame"));
         }
         if regions.iter().any(|[minx, miny, maxx, maxy]| {
             !minx.is_finite()
@@ -85,7 +85,7 @@ impl MVTSpatialIndex {
                 || minx > maxx
                 || miny > maxy
         }) {
-            return Err(PyValueError::new_err("invalid source query bounds"));
+            return Err(GeometryError::new_err("invalid source query bounds"));
         }
         Ok(py.detach(|| self.index.candidates(&regions, periodic)))
     }
@@ -120,7 +120,7 @@ impl<'a> Scalar<'a> {
                 .map(Self::Unsigned)
                 .map(Some)
                 .map_err(|_| {
-                    PyTypeError::new_err(format!("{}: integer is outside MVT range", path()))
+                    PyOverflowError::new_err(format!("{}: integer is outside MVT range", path()))
                 });
         }
         if let Ok(value) = value.cast::<PyFloat>() {
@@ -128,7 +128,7 @@ impl<'a> Scalar<'a> {
         }
         if let Ok(value) = value.cast::<PyString>() {
             let value = value.to_str().map_err(|_| {
-                PyTypeError::new_err(format!("{}: string must be valid UTF-8", path()))
+                PyValueError::new_err(format!("{}: string must be valid UTF-8", path()))
             })?;
             return Ok(Some(Self::String(Cow::Borrowed(value))));
         }
@@ -189,10 +189,9 @@ fn feature_id(value: &Bound<'_, PyAny>, row: usize) -> PyResult<Option<u64>> {
             "feature {row} ID must be an unsigned integer"
         )));
     }
-    value
-        .extract::<u64>()
-        .map(Some)
-        .map_err(|_| PyTypeError::new_err(format!("feature {row} ID is outside the uint64 range")))
+    value.extract::<u64>().map(Some).map_err(|_| {
+        PyOverflowError::new_err(format!("feature {row} ID is outside the uint64 range"))
+    })
 }
 
 #[pyfunction(name = "_mvt_validate_inputs")]
@@ -215,9 +214,11 @@ fn validate_inputs(
                         crate::geometry::Shape::GeometryCollection(_)
                     ))
                 })? {
-                    return Err(GeometryError::new_err(format!(
-                        "feature {logical} is a GeometryCollection"
-                    )));
+                    return Err(geometry_type_err_with(
+                        format!("feature {logical} is a GeometryCollection"),
+                        "Point, MultiPoint, LineString, MultiLineString, Polygon, or MultiPolygon",
+                        Some("GeometryCollection"),
+                    ));
                 }
             }
         }
@@ -229,7 +230,7 @@ fn validate_inputs(
         feature_id(&ids.get_item(row)?, row)?;
         properties.visit_values(py, row, |key, value| {
             let key = key.cast::<PyString>()?.to_str().map_err(|_| {
-                PyTypeError::new_err(format!("row {row}: property key must be valid UTF-8"))
+                PyValueError::new_err(format!("row {row}: property key must be valid UTF-8"))
             })?;
             Scalar::from_python(value, || format!("row {row}, field {key:?}"))?;
             Ok(())
@@ -285,9 +286,8 @@ fn prepare_grid(
                         },
                     )?
                 };
-                let encoded = geometry::encode_shape(&shape).map_err(|error| {
-                    GeometryError::new_err(format!("feature {logical}: {error}"))
-                })?;
+                let encoded = geometry::encode_shape(&shape)
+                    .map_err(|error| map_encode_shape_error(logical, &error))?;
                 if let Some(encoded) = encoded {
                     wire::validate_geometry(&encoded).map_err(|error| {
                         GeometryError::new_err(format!("feature {logical}: {error}"))
@@ -404,6 +404,18 @@ fn locate_grid(
     Py::new(py, output)
 }
 
+fn map_encode_shape_error(logical: usize, error: &str) -> PyErr {
+    if error == "MVT does not encode GeometryCollection" {
+        geometry_type_err_with(
+            format!("feature {logical}: {error}"),
+            "Point, MultiPoint, LineString, MultiLineString, Polygon, or MultiPolygon",
+            Some("GeometryCollection"),
+        )
+    } else {
+        GeometryError::new_err(format!("feature {logical}: {error}"))
+    }
+}
+
 fn encode_geometry_rows(
     geometries: &PyGeometryArray,
     emit: bool,
@@ -419,7 +431,7 @@ fn encode_geometry_rows(
         let geometry = row
             .row()
             .try_with_shape(|shape| Ok::<_, crate::error::Error>(geometry::encode_shape(shape)))?
-            .map_err(|error| GeometryError::new_err(format!("feature {logical}: {error}")))?;
+            .map_err(|error| map_encode_shape_error(logical, &error))?;
         let Some(geometry) = geometry else {
             continue;
         };
@@ -451,10 +463,10 @@ fn encode_layer(
     emit: bool,
 ) -> PyResult<wire::Layer> {
     if extent == 0 {
-        return Err(PyTypeError::new_err("MVT extent must be positive"));
+        return Err(GeometryError::new_err("MVT extent must be positive"));
     }
     if geometries.crs_str().is_some() || geometries.epoch().is_some() {
-        return Err(GeometryError::new_err(
+        return Err(CRSError::new_err(
             "local MVT geometry must not have a CRS or epoch",
         ));
     }
@@ -487,7 +499,7 @@ fn encode_layer(
         }
         properties.visit_values(py, logical, |key, value| {
             let field = key.cast::<PyString>()?.to_str().map_err(|_| {
-                PyTypeError::new_err(format!(
+                PyValueError::new_err(format!(
                     "layer {name:?}, row {logical}: property key must be valid UTF-8"
                 ))
             })?;
@@ -504,7 +516,7 @@ fn encode_layer(
                 *index
             } else {
                 let index = u32::try_from(layer.keys.len())
-                    .map_err(|_| GeometryError::new_err("MVT key dictionary is too large"))?;
+                    .map_err(|_| PyOverflowError::new_err("MVT key dictionary is too large"))?;
                 layer.keys.push(field.to_owned());
                 keys.insert(field.to_owned(), index);
                 index
@@ -513,7 +525,7 @@ fn encode_layer(
                 *index
             } else {
                 let index = u32::try_from(layer.values.len())
-                    .map_err(|_| GeometryError::new_err("MVT value dictionary is too large"))?;
+                    .map_err(|_| PyOverflowError::new_err("MVT value dictionary is too large"))?;
                 layer.values.push(value.wire());
                 values.insert(value.into_owned(), index);
                 index

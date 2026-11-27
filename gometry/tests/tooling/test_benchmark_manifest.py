@@ -126,7 +126,7 @@ def test_release_operations_name_canonical_public_endpoints() -> None:
         'GeometryArray.area',
         'SpatialIndex.join',
         'SpatialIndex.candidates',
-        'Groups.to_pairs',
+        'ListArray.to_pairs',
     } <= PUBLIC_API_SYMBOLS
     assert all(
         symbol in PUBLIC_API_SYMBOLS

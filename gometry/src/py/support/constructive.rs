@@ -5,12 +5,12 @@ use crate::geometry::publication::PublicationRows;
 use crate::geometry::storage::ValidityMask;
 use crate::geometry::storage::builder::concat_packed_line_columns;
 use crate::py::errors;
+use crate::py::list_array::ListArray;
 use crate::py::support::{
     Bound, Crs, Frame, FromPyObject, Polygon, PolygonizeFull, Py, PyAny, PyAnyMethods as _, PyErr,
     PyGeometryArray, PyResult, PyTypeError, Python, Result, VoronoiBoundary, exact_geometry,
     polygonize_result_type,
 };
-use crate::py::vectors::Groups;
 
 /// Non-optional Voronoi `clip` input: Rust default is padded; explicit Python
 /// ``None`` is rejected.
@@ -46,8 +46,10 @@ pub(crate) fn voronoi_boundary_from_value<'a>(
 ) -> PyResult<VoronoiBoundary<'a>> {
     if let Some(geometry) = exact_geometry(clip) {
         let Shape::Polygon(polygon) = geometry.shape.shape() else {
-            return Err(errors::geometry_type_err(
+            return Err(errors::geometry_type_err_with(
                 "Voronoi clip geometry must be a Polygon",
+                "Polygon",
+                Some(geometry.shape.geometry_type()),
             ));
         };
         // A `Polygon` clip is a second operand: it must share the subject's
@@ -337,7 +339,7 @@ pub(crate) fn py_polygonize_full(
         },
     };
     let result_type = polygonize_result_type(py)?;
-    let parts = Groups::polygonize_full_parts(full, &frame, missing)?;
+    let parts = ListArray::polygonize_full_parts(full, &frame, missing)?;
     let result = result_type.call1(parts)?;
     Ok(result.unbind())
 }

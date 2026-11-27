@@ -439,7 +439,10 @@ def _check_epoch_input_families(
     reveal_type(_dense_h3.__array__())
     reveal_type(_nullable_h3.__array__())
 
-    reveal_type(gm.h3_union([_dense_h3[0], None], [None]))
+    reveal_type(_dense_h3.union(_nullable_h3))
+    reveal_type(_dense_h3 | _nullable_h3)
+    reveal_type(_dense_h3 & _nullable_h3)
+    reveal_type(_dense_h3 - _nullable_h3)
 
 
 class _RowIndex:
@@ -465,8 +468,8 @@ def _drop_missing_generic(
 
 def _check_require_row_types(
     nullable_array: gm.GeometryArray[gm.Point | None],
-    nullable_groups: gm.Groups[gm.GeometryArray[gm.Point | None]],
-    nullable_group_rows: gm.Groups[gm.GeometryArray[gm.Point] | None],
+    nullable_groups: gm.ListArray[gm.GeometryArray[gm.Point | None]],
+    nullable_group_rows: gm.ListArray[gm.GeometryArray[gm.Point] | None],
     nullable_rows: Iterable[gm.Point | None],
     foreign_rows: Iterable[gm.Point | str | None],
 ) -> None:
@@ -620,7 +623,7 @@ def _check_fixed_output_nullability(
         gm.coverage_clean(values),
         gm.GeometryArray[gm.Polygon | gm.MultiPolygon | None],
     )
-    assert_type(values.repair(), gm.GeometryArray[gm.Geometry | None])
+    assert_type(values.make_valid(), gm.GeometryArray[gm.Geometry | None])
     assert_type(values.line_interpolate(distances), gm.GeometryArray[gm.Point | None])
     assert_type(
         values.maximum_inscribed_circle(tolerance=distances).to_polygon(),
@@ -694,19 +697,19 @@ def _check_kind_narrowing(
         geometry.boundary(),
         gm.MultiPoint | gm.LineString | gm.MultiLineString | gm.GeometryCollection,
     )
-    assert_type(point.repair(), gm.Point)
+    assert_type(point.make_valid(), gm.Point)
     assert_type(
-        multiline.repair(),
+        multiline.make_valid(),
         gm.Point
         | gm.MultiPoint
         | gm.LineString
         | gm.MultiLineString
         | gm.GeometryCollection,
     )
-    assert_type(collection.repair(), gm.GeometryCollection)
-    assert_type(line.repair(), gm.Point | gm.LineString | gm.MultiLineString)
-    assert_type(multipolygon.repair(), gm.Polygon | gm.MultiPolygon)
-    assert_type(geometry.repair(), gm.Geometry)
+    assert_type(collection.make_valid(), gm.GeometryCollection)
+    assert_type(line.make_valid(), gm.Point | gm.LineString | gm.MultiLineString)
+    assert_type(multipolygon.make_valid(), gm.Polygon | gm.MultiPolygon)
+    assert_type(geometry.make_valid(), gm.Geometry)
     assert_type(polygon.snap_to_grid(1.0), gm.Polygon)
     assert_type(point.snap_to_grid(1.0, repair=True), gm.Point)
     assert_type(line.snap_to_grid(1.0, repair=True), gm.LineString | gm.MultiLineString)
@@ -758,18 +761,18 @@ def _check_kind_narrowing(
     )
     assert_type(points.buffer(1.0), gm.GeometryArray[gm.Polygon])
     assert_type(nullable_points.buffer(1.0), gm.GeometryArray[gm.Polygon | None])
-    assert_type(points.repair(), gm.GeometryArray[gm.Point])
-    assert_type(nullable_points.repair(), gm.GeometryArray[gm.Point | None])
+    assert_type(points.make_valid(), gm.GeometryArray[gm.Point])
+    assert_type(nullable_points.make_valid(), gm.GeometryArray[gm.Point | None])
     assert_type(
-        lines.repair(),
+        lines.make_valid(),
         gm.GeometryArray[gm.Point | gm.LineString | gm.MultiLineString],
     )
     assert_type(
-        nullable_lines.repair(),
+        nullable_lines.make_valid(),
         gm.GeometryArray[gm.Point | gm.LineString | gm.MultiLineString | None],
     )
     assert_type(
-        multilines.repair(),
+        multilines.make_valid(),
         gm.GeometryArray[
             gm.Point
             | gm.MultiPoint
@@ -779,7 +782,7 @@ def _check_kind_narrowing(
         ],
     )
     assert_type(
-        nullable_multilines.repair(),
+        nullable_multilines.make_valid(),
         gm.GeometryArray[
             gm.Point
             | gm.MultiPoint
@@ -790,10 +793,10 @@ def _check_kind_narrowing(
         ],
     )
     assert_type(
-        nullable_polygons.repair(),
+        nullable_polygons.make_valid(),
         gm.GeometryArray[gm.Polygon | gm.MultiPolygon | None],
     )
-    assert_type(mixed.repair(), gm.GeometryArray[gm.Geometry])
+    assert_type(mixed.make_valid(), gm.GeometryArray[gm.Geometry])
     assert_type(polygons.snap_to_grid(1.0), gm.GeometryArray[gm.Polygon])
     assert_type(
         nullable_lines.snap_to_grid(1.0, repair=True),
@@ -1044,35 +1047,35 @@ def _check_linework_group_types(
     routes: gm.GeometryArray[gm.LineString],
     nullable_routes: gm.GeometryArray[gm.LineString | None],
 ) -> None:
-    stations = gm.Groups(np.array([0.25, 0.75, 0.5], dtype=np.float64), [0, 2, 3])
-    nullable_stations = gm.Groups(
+    stations = gm.ListArray(np.array([0.25, 0.75, 0.5], dtype=np.float64), [0, 2, 3])
+    nullable_stations = gm.ListArray(
         np.array([0.25], dtype=np.float64), [0, 1, 1], missing=[False, True]
     )
-    assert_type(stations, gm.Groups[npt.NDArray[np.float64]])
-    assert_type(nullable_stations, gm.Groups[npt.NDArray[np.float64] | None])
+    assert_type(stations, gm.ListArray[npt.NDArray[np.float64]])
+    assert_type(nullable_stations, gm.ListArray[npt.NDArray[np.float64] | None])
     assert_type(stations.values, npt.NDArray[np.float64])
-    assert_type(routes.segments(), gm.Groups[gm.GeometryArray[gm.LineString]])
+    assert_type(routes.segments(), gm.ListArray[gm.GeometryArray[gm.LineString]])
     assert_type(
-        nullable_routes.segments(), gm.Groups[gm.GeometryArray[gm.LineString] | None]
+        nullable_routes.segments(), gm.ListArray[gm.GeometryArray[gm.LineString] | None]
     )
     assert_type(
         routes.map_coordinate_sequences(lambda coords: coords),
         gm.GeometryArray[gm.LineString],
     )
     assert_type(
-        routes.line_interpolate(stations), gm.Groups[gm.GeometryArray[gm.Point]]
+        routes.line_interpolate(stations), gm.ListArray[gm.GeometryArray[gm.Point]]
     )
     assert_type(
         nullable_routes.line_interpolate(stations),
-        gm.Groups[gm.GeometryArray[gm.Point] | None],
+        gm.ListArray[gm.GeometryArray[gm.Point] | None],
     )
     assert_type(
         routes.line_interpolate(nullable_stations),
-        gm.Groups[gm.GeometryArray[gm.Point] | None],
+        gm.ListArray[gm.GeometryArray[gm.Point] | None],
     )
     assert_type(
         routes.line_interpolate(stations, basis='m'),
-        gm.Groups[gm.GeometryArray[gm.Point]],
+        gm.ListArray[gm.GeometryArray[gm.Point]],
     )
 
 
@@ -1082,27 +1085,29 @@ def _check_groups_construction_types(
     numeric: npt.NDArray[np.int64] | npt.NDArray[np.float64],
     missing: list[bool] | None,
 ) -> None:
-    integers = gm.Groups(np.array([2**53 + 1], dtype=np.int64), [0, 1])
-    assert_type(integers, gm.Groups[npt.NDArray[np.int64]])
+    integers = gm.ListArray(np.array([2**53 + 1], dtype=np.int64), [0, 1])
+    assert_type(integers, gm.ListArray[npt.NDArray[np.int64]])
     assert_type(integers.values, npt.NDArray[np.int64])
     assert_type(
-        gm.Groups(geometries, [0, 0], missing=[True]),
-        gm.Groups[gm.GeometryArray[gm.Point | None] | None],
-    )
-    assert_type(gm.Groups(cells, [0, 0]), gm.Groups[gm.CellArray[gm.H3Cell | None]])
-    assert_type(
-        gm.Groups(geometries, [0, 0], missing=missing),
-        gm.Groups[gm.GeometryArray[gm.Point | None] | None],
+        gm.ListArray(geometries, [0, 0], missing=[True]),
+        gm.ListArray[gm.GeometryArray[gm.Point | None] | None],
     )
     assert_type(
-        gm.GeometryArray([LINE]).line_interpolate(gm.Groups(numeric, [0, 0])),
-        gm.Groups[gm.GeometryArray[gm.Point]],
+        gm.ListArray(cells, [0, 0]), gm.ListArray[gm.CellArray[gm.H3Cell | None]]
+    )
+    assert_type(
+        gm.ListArray(geometries, [0, 0], missing=missing),
+        gm.ListArray[gm.GeometryArray[gm.Point | None] | None],
+    )
+    assert_type(
+        gm.GeometryArray([LINE]).line_interpolate(gm.ListArray(numeric, [0, 0])),
+        gm.ListArray[gm.GeometryArray[gm.Point]],
     )
 
 
 assert_type(gm.snap(LINE, POINT, 0.5), gm.LineString)
 assert_type(
-    gm.GeometryArray([LINE]).polygonize(), gm.Groups[gm.GeometryArray[gm.Polygon]]
+    gm.GeometryArray([LINE]).polygonize(), gm.ListArray[gm.GeometryArray[gm.Polygon]]
 )
 assert_type(gm.polygonize_all([LINE]), gm.GeometryArray[gm.Polygon])
 assert_type(
@@ -1120,7 +1125,7 @@ def _check_polygonize_diagnostics_bool_overload(diagnostics: bool) -> None:
 
 assert_type(
     gm.polygonize_all([LINE], diagnostics=True).dangles,
-    gm.Groups[gm.GeometryArray[gm.LineString]],
+    gm.ListArray[gm.GeometryArray[gm.LineString]],
 )
 assert_type(POINTS.simplify(0.1, method='vw'), gm.GeometryArray[gm.Point])
 assert_type(POINT.buffer(1.0), gm.Polygon)
@@ -1141,17 +1146,19 @@ assert_type(
     POINTS.convex_hull(),
     gm.GeometryArray[gm.Point | gm.LineString | gm.Polygon],
 )
-assert_type(POLYS.triangulate(method='earcut'), gm.Groups[gm.GeometryArray[gm.Polygon]])
 assert_type(
-    POINTS.triangulate(method='delaunay'), gm.Groups[gm.GeometryArray[gm.Polygon]]
+    POLYS.triangulate(method='earcut'), gm.ListArray[gm.GeometryArray[gm.Polygon]]
+)
+assert_type(
+    POINTS.triangulate(method='delaunay'), gm.ListArray[gm.GeometryArray[gm.Polygon]]
 )
 assert_type(
     POLYS.triangulate(method='constrained', min_angle=25.0, max_area=1.0),
-    gm.Groups[gm.GeometryArray[gm.Polygon]],
+    gm.ListArray[gm.GeometryArray[gm.Polygon]],
 )
 assert_type(
     POLYS.triangulate(method='constrained', min_angle=[25.0], max_area=[1.0]),
-    gm.Groups[gm.GeometryArray[gm.Polygon]],
+    gm.ListArray[gm.GeometryArray[gm.Polygon]],
 )
 buffered = POINTS.buffer(1.0)[0]
 assert buffered is not None
@@ -1236,23 +1243,23 @@ assert_type(
 )
 assert_type(
     gm.split(LINES, POINT),
-    gm.Groups[gm.GeometryArray[gm.LineString]],
+    gm.ListArray[gm.GeometryArray[gm.LineString]],
 )
 assert_type(
     gm.split(NULLABLE_LINES, POINT),
-    gm.Groups[gm.GeometryArray[gm.LineString] | None],
+    gm.ListArray[gm.GeometryArray[gm.LineString] | None],
 )
 assert_type(
     gm.split(NULLABLE_LINES, NULLABLE_POINTS),
-    gm.Groups[gm.GeometryArray[gm.LineString] | None],
+    gm.ListArray[gm.GeometryArray[gm.LineString] | None],
 )
 assert_type(
     gm.split(LINES2, POINTS),
-    gm.Groups[gm.GeometryArray[gm.LineString]],
+    gm.ListArray[gm.GeometryArray[gm.LineString]],
 )
 assert_type(
     gm.split(LINES2, NULLABLE_POINTS),
-    gm.Groups[gm.GeometryArray[gm.LineString] | None],
+    gm.ListArray[gm.GeometryArray[gm.LineString] | None],
 )
 assert_type(gm.from_wkt('POINT (0 0)'), gm.Geometry)
 assert_type(gm.from_wkt(['POINT (0 0)']), gm.GeometryArray[gm.Geometry])
@@ -1430,9 +1437,13 @@ if TYPE_CHECKING:
             gm.from_geojson(features.__geo_interface__, as_features=True),
             gm.Features,
         )
-        assert_type(gm.from_geojson(gm.to_feature(None), as_features=True), gm.Features)
         assert_type(
-            gm.from_geojson(gm.to_feature(POINT), as_features=True), gm.Features
+            gm.from_geojson(gm.Feature(None).__geo_interface__, as_features=True),
+            gm.Features,
+        )
+        assert_type(
+            gm.from_geojson(gm.Feature(POINT).__geo_interface__, as_features=True),
+            gm.Features,
         )
         assert_type(gm.from_geojson(nullable_feature, as_features=True), gm.Features)
         assert_type(gm.from_geojson([nullable_feature], as_features=True), gm.Features)
@@ -1560,8 +1571,8 @@ if TYPE_CHECKING:
         assert_type(POINTS.to_geoparquet(parquet_path, encoding='geometry'), None)
         assert parquet_path.is_file()
     assert_type(
-        gm.to_feature_collection(features, properties=None, ids=None),
-        sht.GeoJsonFeatureCollection,
+        features.to_geojson(),
+        str,
     )
     geometry_like_rows: list[
         gm.Geometry | bytes | Mapping[str, Any] | _GeoInterfaceObject | None
@@ -1603,53 +1614,53 @@ if TYPE_CHECKING:
         point_coordinate_view.row_index,
         _Int64Array1D,
     )
-    assert_type(POINTS.parts, gm.Groups[gm.GeometryArray[gm.Point]])
-    assert_type(MULTIPOINTS.parts, gm.Groups[gm.GeometryArray[gm.Point]])
-    assert_type(LINES.parts, gm.Groups[gm.GeometryArray[gm.LineString]])
-    assert_type(MULTILINES.parts, gm.Groups[gm.GeometryArray[gm.LineString]])
-    assert_type(POLYS.parts, gm.Groups[gm.GeometryArray[gm.Polygon]])
-    assert_type(MULTIPOLYGONS.parts, gm.Groups[gm.GeometryArray[gm.Polygon]])
+    assert_type(POINTS.parts, gm.ListArray[gm.GeometryArray[gm.Point]])
+    assert_type(MULTIPOINTS.parts, gm.ListArray[gm.GeometryArray[gm.Point]])
+    assert_type(LINES.parts, gm.ListArray[gm.GeometryArray[gm.LineString]])
+    assert_type(MULTILINES.parts, gm.ListArray[gm.GeometryArray[gm.LineString]])
+    assert_type(POLYS.parts, gm.ListArray[gm.GeometryArray[gm.Polygon]])
+    assert_type(MULTIPOLYGONS.parts, gm.ListArray[gm.GeometryArray[gm.Polygon]])
     assert_type(
         COLLECTIONS.parts,
-        gm.Groups[gm.GeometryArray[gm.Geometry]],
+        gm.ListArray[gm.GeometryArray[gm.Geometry]],
     )
     assert_type(
         NULLABLE_POINTS.parts,
-        gm.Groups[gm.GeometryArray[gm.Point] | None],
+        gm.ListArray[gm.GeometryArray[gm.Point] | None],
     )
     assert_type(
         NULLABLE_MULTIPOINTS.parts,
-        gm.Groups[gm.GeometryArray[gm.Point] | None],
+        gm.ListArray[gm.GeometryArray[gm.Point] | None],
     )
     assert_type(
         NULLABLE_LINES.parts,
-        gm.Groups[gm.GeometryArray[gm.LineString] | None],
+        gm.ListArray[gm.GeometryArray[gm.LineString] | None],
     )
     assert_type(
         NULLABLE_MULTILINES.parts,
-        gm.Groups[gm.GeometryArray[gm.LineString] | None],
+        gm.ListArray[gm.GeometryArray[gm.LineString] | None],
     )
     assert_type(
         NULLABLE_POLYGONS.parts,
-        gm.Groups[gm.GeometryArray[gm.Polygon] | None],
+        gm.ListArray[gm.GeometryArray[gm.Polygon] | None],
     )
     assert_type(
         NULLABLE_MULTIPOLYGONS.parts,
-        gm.Groups[gm.GeometryArray[gm.Polygon] | None],
+        gm.ListArray[gm.GeometryArray[gm.Polygon] | None],
     )
     assert_type(
         NULLABLE_COLLECTIONS.parts,
-        gm.Groups[gm.GeometryArray[gm.Geometry] | None],
+        gm.ListArray[gm.GeometryArray[gm.Geometry] | None],
     )
     assert_type(
         GENERAL_GEOMETRIES.parts,
-        gm.Groups[gm.GeometryArray[gm.Geometry]],
+        gm.ListArray[gm.GeometryArray[gm.Geometry]],
     )
     assert_type(
         NULLABLE_GENERAL_GEOMETRIES.parts,
-        gm.Groups[gm.GeometryArray[gm.Geometry] | None],
+        gm.ListArray[gm.GeometryArray[gm.Geometry] | None],
     )
-    assert_type(MIXED_PARTS.parts, gm.Groups[gm.GeometryArray[gm.Geometry]])
+    assert_type(MIXED_PARTS.parts, gm.ListArray[gm.GeometryArray[gm.Geometry]])
     assert_type(
         NULLABLE_MULTIPOINTS.parts[1],
         gm.GeometryArray[gm.Point] | None,
@@ -1680,83 +1691,83 @@ if TYPE_CHECKING:
     )
     assert_type(
         POINTS.self_intersections(),
-        gm.Groups[gm.GeometryArray[gm.Point]],
+        gm.ListArray[gm.GeometryArray[gm.Point]],
     )
     assert_type(
         NULLABLE_POINTS.self_intersections(),
-        gm.Groups[gm.GeometryArray[gm.Point] | None],
+        gm.ListArray[gm.GeometryArray[gm.Point] | None],
     )
     assert_type(
         POINTS.triangulate(method='earcut'),
-        gm.Groups[gm.GeometryArray[gm.Polygon]],
+        gm.ListArray[gm.GeometryArray[gm.Polygon]],
     )
     assert_type(
         NULLABLE_POINTS.triangulate(method='earcut'),
-        gm.Groups[gm.GeometryArray[gm.Polygon] | None],
+        gm.ListArray[gm.GeometryArray[gm.Polygon] | None],
     )
     assert_type(
         POINTS.triangulate(method='delaunay'),
-        gm.Groups[gm.GeometryArray[gm.Polygon]],
+        gm.ListArray[gm.GeometryArray[gm.Polygon]],
     )
     assert_type(
         NULLABLE_POINTS.triangulate(method='delaunay'),
-        gm.Groups[gm.GeometryArray[gm.Polygon] | None],
+        gm.ListArray[gm.GeometryArray[gm.Polygon] | None],
     )
     assert_type(
         POINTS.triangulate(method='constrained'),
-        gm.Groups[gm.GeometryArray[gm.Polygon]],
+        gm.ListArray[gm.GeometryArray[gm.Polygon]],
     )
     assert_type(
         NULLABLE_POINTS.triangulate(method='constrained'),
-        gm.Groups[gm.GeometryArray[gm.Polygon] | None],
+        gm.ListArray[gm.GeometryArray[gm.Polygon] | None],
     )
     assert_type(
         LINES.line_interpolate(count=2),
-        gm.Groups[gm.GeometryArray[gm.Point]],
+        gm.ListArray[gm.GeometryArray[gm.Point]],
     )
     assert_type(
         NULLABLE_LINES.line_interpolate(count=2),
-        gm.Groups[gm.GeometryArray[gm.Point] | None],
+        gm.ListArray[gm.GeometryArray[gm.Point] | None],
     )
     assert_type(
         LINES.subdivide(),
-        gm.Groups[gm.GeometryArray[gm.Geometry]],
+        gm.ListArray[gm.GeometryArray[gm.Geometry]],
     )
     assert_type(
         NULLABLE_LINES.subdivide(),
-        gm.Groups[gm.GeometryArray[gm.Geometry] | None],
+        gm.ListArray[gm.GeometryArray[gm.Geometry] | None],
     )
     assert_type(
         POINTS.voronoi(),
-        gm.Groups[gm.GeometryArray[gm.Polygon]],
+        gm.ListArray[gm.GeometryArray[gm.Polygon]],
     )
     assert_type(
         NULLABLE_POINTS.voronoi(),
-        gm.Groups[gm.GeometryArray[gm.Polygon] | None],
+        gm.ListArray[gm.GeometryArray[gm.Polygon] | None],
     )
     assert_type(
         POINTS.voronoi(output='edges'),
-        gm.Groups[gm.GeometryArray[gm.LineString]],
+        gm.ListArray[gm.GeometryArray[gm.LineString]],
     )
     assert_type(
         NULLABLE_POINTS.voronoi(output='edges'),
-        gm.Groups[gm.GeometryArray[gm.LineString] | None],
+        gm.ListArray[gm.GeometryArray[gm.LineString] | None],
     )
     assert_type(
         POLYS.sample_points(2, seed=5),
-        gm.Groups[gm.GeometryArray[gm.Point]],
+        gm.ListArray[gm.GeometryArray[gm.Point]],
     )
     assert_type(
         NULLABLE_POLYGONS.sample_points(2, seed=5),
-        gm.Groups[gm.GeometryArray[gm.Point] | None],
+        gm.ListArray[gm.GeometryArray[gm.Point] | None],
     )
     assert_type(
         LINES.polygonize(),
-        gm.Groups[gm.GeometryArray[gm.Polygon]],
+        gm.ListArray[gm.GeometryArray[gm.Polygon]],
     )
     assert_type(
         NULLABLE_LINES.polygonize(),
-        gm.Groups[gm.GeometryArray[gm.Polygon] | None],
+        gm.ListArray[gm.GeometryArray[gm.Polygon] | None],
     )
     assert_type(POINTS.bounds, npt.NDArray[np.float64])
     assert_type(POLY.parts, gm.GeometryParts[gm.Polygon])
@@ -1775,11 +1786,11 @@ if TYPE_CHECKING:
     )
     assert_type(
         gm.polygonize_all(LINES, diagnostics=True).dangles,
-        gm.Groups[gm.GeometryArray[gm.LineString]],
+        gm.ListArray[gm.GeometryArray[gm.LineString]],
     )
     assert_type(
         gm.polygonize_all(NULLABLE_LINES, diagnostics=True).dangles,
-        gm.Groups[gm.GeometryArray[gm.LineString] | None],
+        gm.ListArray[gm.GeometryArray[gm.LineString] | None],
     )
     assert_type(gm.coverage_is_valid([POLY.to_wkb()]), bool)
     assert_type(POINT.scale(2.0, origin=[0.0, 0.0]), gm.Point)
@@ -1790,7 +1801,7 @@ if TYPE_CHECKING:
     )
     assert_type(
         POINTS.triangulate(method='delaunay', min_angle=None, max_area=None),
-        gm.Groups[gm.GeometryArray[gm.Polygon]],
+        gm.ListArray[gm.GeometryArray[gm.Polygon]],
     )
     assert_type(LINE.segmentize(1.0, fraction=None), gm.LineString)
     assert_type(LINE.segmentize(None, fraction=0.5), gm.LineString)
@@ -1897,7 +1908,7 @@ assert_type(gm.h3_cells(POINTS, resolution=9), gm.CellArray[gm.H3Cell])
 # resolution value, so pyright checks exactly the same thing at 2.
 assert_type(
     gm.h3_cover(gm.GeometryArray([POLY]), resolution=2),
-    gm.Groups[gm.CellArray[gm.H3Cell]],
+    gm.ListArray[gm.CellArray[gm.H3Cell]],
 )
 assert_type(gm.h3_cover(POLY, resolution=2), gm.CellArray[gm.H3Cell])
 h3_cell = gm.H3Cell(POINT, resolution=9)
@@ -1960,8 +1971,8 @@ assert_type(h3_cells.contains(h3_cell), npt.NDArray[np.bool_])
 assert_type(h3_cells[row_index], gm.H3Cell)
 assert_type(h3_cells[integer_index_0d], gm.H3Cell)
 assert_type(h3_cells[integer_index_1d], gm.CellArray[gm.H3Cell])
-assert_type(h3_cells.neighbors, gm.Groups[gm.CellArray[gm.H3Cell]])
-assert_type(h3_cells.children(), gm.Groups[gm.CellArray[gm.H3Cell]])
+assert_type(h3_cells.neighbors, gm.ListArray[gm.CellArray[gm.H3Cell]])
+assert_type(h3_cells.children(), gm.ListArray[gm.CellArray[gm.H3Cell]])
 assert_type(h3_cells.intersects(h3_cells), npt.NDArray[np.bool_])
 assert_type(
     gm.h3_cells([1.0, 2.0], [2.0, 3.0], resolution=9).value_counts(),
@@ -1992,60 +2003,60 @@ assert_type(
 assert_type(tile_cells.contains(gm.Tile(POINT, zoom=10)), npt.NDArray[np.bool_])
 assert_type(
     gm.s2_cover(gm.GeometryArray([POLY]), level=12),
-    gm.Groups[gm.CellArray[gm.S2Cell]],
+    gm.ListArray[gm.CellArray[gm.S2Cell]],
 )
 assert_type(gm.s2_cover(POLY, level=12), gm.CellArray[gm.S2Cell])
 assert_type(
     gm.s2_cover(gm.GeometryArray([POLY])),
-    gm.Groups[gm.CellArray[gm.S2Cell]],
+    gm.ListArray[gm.CellArray[gm.S2Cell]],
 )
 assert_type(gm.s2_cover(POLY), gm.CellArray[gm.S2Cell])
 assert_type(
     gm.geohash_cover(gm.GeometryArray([POLY]), precision=5),
-    gm.Groups[gm.CellArray[gm.GeohashCell]],
+    gm.ListArray[gm.CellArray[gm.GeohashCell]],
 )
 assert_type(gm.geohash_cover(POLY, precision=5), gm.CellArray[gm.GeohashCell])
 assert_type(
     gm.tile_cover(gm.GeometryArray([POLY]), zoom=10),
-    gm.Groups[gm.CellArray[gm.Tile]],
+    gm.ListArray[gm.CellArray[gm.Tile]],
 )
 assert_type(gm.tile_cover(POLY, zoom=10), gm.CellArray[gm.Tile])
 H3_GROUPS = gm.h3_cover(gm.GeometryArray([POLY]), resolution=2)
-assert_type(H3_GROUPS, gm.Groups[gm.CellArray[gm.H3Cell]])
+assert_type(H3_GROUPS, gm.ListArray[gm.CellArray[gm.H3Cell]])
 H3_NULLABLE_GROUPS = gm.h3_cover(gm.GeometryArray([POLY, None]), resolution=2)
 assert_type(
     H3_NULLABLE_GROUPS,
-    gm.Groups[gm.CellArray[gm.H3Cell] | None],
+    gm.ListArray[gm.CellArray[gm.H3Cell] | None],
 )
 assert_type(
     gm.s2_cover(gm.GeometryArray([POLY]), level=2),
-    gm.Groups[gm.CellArray[gm.S2Cell]],
+    gm.ListArray[gm.CellArray[gm.S2Cell]],
 )
 assert_type(
     gm.s2_cover(gm.GeometryArray([POLY, None]), level=2),
-    gm.Groups[gm.CellArray[gm.S2Cell] | None],
+    gm.ListArray[gm.CellArray[gm.S2Cell] | None],
 )
 assert_type(
     gm.geohash_cover(gm.GeometryArray([POLY]), precision=3),
-    gm.Groups[gm.CellArray[gm.GeohashCell]],
+    gm.ListArray[gm.CellArray[gm.GeohashCell]],
 )
 assert_type(
     gm.geohash_cover(gm.GeometryArray([POLY, None]), precision=3),
-    gm.Groups[gm.CellArray[gm.GeohashCell] | None],
+    gm.ListArray[gm.CellArray[gm.GeohashCell] | None],
 )
 assert_type(
     gm.tile_cover(gm.GeometryArray([POLY]), zoom=3),
-    gm.Groups[gm.CellArray[gm.Tile]],
+    gm.ListArray[gm.CellArray[gm.Tile]],
 )
 assert_type(
     gm.tile_cover(gm.GeometryArray([POLY, None]), zoom=3),
-    gm.Groups[gm.CellArray[gm.Tile] | None],
+    gm.ListArray[gm.CellArray[gm.Tile] | None],
 )
 assert_type(H3_GROUPS.index(H3_GROUPS[0]), int)
 assert_type(H3_GROUPS.count(H3_GROUPS[0]), int)
 assert_type(H3_GROUPS[0], gm.CellArray[gm.H3Cell])
 assert_type(H3_GROUPS[0][0], gm.H3Cell)
-assert_type(H3_GROUPS[:1], gm.Groups[gm.CellArray[gm.H3Cell]])
+assert_type(H3_GROUPS[:1], gm.ListArray[gm.CellArray[gm.H3Cell]])
 assert_type(H3_GROUPS.to_list(), list[list[gm.H3Cell]])
 assert_type(
     H3_NULLABLE_GROUPS[1],
@@ -2058,15 +2069,15 @@ assert_type(
 nullable_h3_cells = gm.CellArray([h3_cell, None])
 assert_type(
     h3_cells.neighbors,
-    gm.Groups[gm.CellArray[gm.H3Cell]],
+    gm.ListArray[gm.CellArray[gm.H3Cell]],
 )
 assert_type(
     nullable_h3_cells.neighbors,
-    gm.Groups[gm.CellArray[gm.H3Cell] | None],
+    gm.ListArray[gm.CellArray[gm.H3Cell] | None],
 )
 assert_type(
     h3_cells.children(),
-    gm.Groups[gm.CellArray[gm.H3Cell]],
+    gm.ListArray[gm.CellArray[gm.H3Cell]],
 )
 assert_type(
     gm.h3_cover(POLY, resolution=2).to_numpy(),
@@ -2078,11 +2089,11 @@ assert_type(INDEX.epoch, float | None)
 assert_type(INDEX.query(POINT), _Int64Array1D)
 assert_type(
     INDEX.query(POINTS),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     INDEX.query(NULLABLE_POINTS),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
 )
 assert_type(
     INDEX.query(NULLABLE_POINTS).to_list(),
@@ -2094,54 +2105,54 @@ assert_type(
 )
 assert_type(
     INDEX.query(POINTS, predicate='dwithin', distance=1.0),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     INDEX.query(NULLABLE_POINTS, predicate='dwithin', distance=1.0),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
 )
 assert_type(
     INDEX.candidates(POINTS),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     INDEX.candidates(NULLABLE_POINTS),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
 )
 assert_type(
     INDEX.nearest(POINTS),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     INDEX.nearest(NULLABLE_POINTS),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
 )
 assert_type(
     INDEX.nearest(POINTS, return_distance=True),
     tuple[
-        gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+        gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
         npt.NDArray[np.float64],
     ],
 )
 assert_type(
     INDEX.nearest(NULLABLE_POINTS, return_distance=True),
     tuple[
-        gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
         npt.NDArray[np.float64],
     ],
 )
 assert_type(
     gm.nearest(POINTS, POINTS),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]]],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]]],
 )
 assert_type(
     gm.nearest(NULLABLE_POINTS, POINTS),
-    gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+    gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
 )
 assert_type(
     gm.nearest(NULLABLE_POINTS, POINTS, return_distance=True),
     tuple[
-        gm.Groups[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+        gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
         npt.NDArray[np.float64],
     ],
 )
@@ -2409,10 +2420,10 @@ if TYPE_CHECKING:
 
     assert_type(
         INDEX.query(POINTS),
-        gm.Groups[_Int64Array1D],
+        gm.ListArray[_Int64Array1D],
     )
 else:
-    assert isinstance(INDEX.query(POINTS), gm.Groups)
+    assert isinstance(INDEX.query(POINTS), gm.ListArray)
 assert_type(INDEX.self_join(), tuple[_Int64Array1D, _Int64Array1D])
 assert_type(
     INDEX.nearest(POINT, return_distance=True),
@@ -2421,7 +2432,7 @@ assert_type(
 if TYPE_CHECKING:
     assert_type(
         INDEX.nearest(POINTS, return_distance=True),
-        tuple[gm.Groups[_Int64Array1D], npt.NDArray[np.float64]],
+        tuple[gm.ListArray[_Int64Array1D], npt.NDArray[np.float64]],
     )
 assert_type(gm.join(POINTS, POINTS), tuple[_Int64Array1D, _Int64Array1D])
 assert_type(
@@ -2431,7 +2442,7 @@ assert_type(
 if TYPE_CHECKING:
     assert_type(
         gm.nearest(POINTS, POINTS, return_distance=True),
-        tuple[gm.Groups[_Int64Array1D], npt.NDArray[np.float64]],
+        tuple[gm.ListArray[_Int64Array1D], npt.NDArray[np.float64]],
     )
 assert_type(POINTS.length, npt.NDArray[np.float64])
 assert_type(POINTS.is_empty, npt.NDArray[np.bool_])
@@ -2531,11 +2542,11 @@ assert_type(
 )
 assert_type(MEASURED_LINE.line_substring(5.0, 10.0), gm.LineString | gm.Point)
 assert_type(LINES.line_interpolate(0.5), gm.GeometryArray[gm.Point])
-assert_type(LINES.line_interpolate(count=3), gm.Groups[gm.GeometryArray[gm.Point]])
-assert_type(LINES.line_interpolate(count=[3]), gm.Groups[gm.GeometryArray[gm.Point]])
+assert_type(LINES.line_interpolate(count=3), gm.ListArray[gm.GeometryArray[gm.Point]])
+assert_type(LINES.line_interpolate(count=[3]), gm.ListArray[gm.GeometryArray[gm.Point]])
 assert_type(
     LINES.line_interpolate(count=[3], unit='planar'),
-    gm.Groups[gm.GeometryArray[gm.Point]],
+    gm.ListArray[gm.GeometryArray[gm.Point]],
 )
 assert_type(POINT.sample_points(3, seed=7), gm.GeometryArray[gm.Point])
 assert_type(POINT.sample_points(3), gm.GeometryArray[gm.Point])
@@ -2545,7 +2556,7 @@ assert_type(
 )
 assert_type(
     POINTS.sample_points([2, 3], seed=[11, 12]),
-    gm.Groups[gm.GeometryArray[gm.Point]],
+    gm.ListArray[gm.GeometryArray[gm.Point]],
 )
 assert_type(GEOGRAPHIC_LINES.line_locate(GEOGRAPHIC_POINT), npt.NDArray[np.float64])
 assert_type(LINES.line_locate(POINT), npt.NDArray[np.float64])
@@ -2778,7 +2789,7 @@ assert_type(
 )
 assert_type(
     NULLABLE_H3.neighbors,
-    gm.Groups[gm.CellArray[gm.H3Cell] | None],
+    gm.ListArray[gm.CellArray[gm.H3Cell] | None],
 )
 assert_type(
     NULLABLE_H3.value_counts(),
@@ -2814,16 +2825,18 @@ assert_type(gm.intersection_all(NULLABLE_POINTS), gm.Point | gm.MultiPoint)
 assert_type(gm.symmetric_difference_all(POINT), gm.Point | gm.MultiPoint)
 assert_type(gm.symmetric_difference_all(POINTS), gm.Point | gm.MultiPoint)
 assert_type(gm.symmetric_difference_all(NULLABLE_POINTS), gm.Point | gm.MultiPoint)
-assert_type(gm.to_feature_collection(POLY), sht.GeoJsonFeatureCollection)
+assert_type(gm.Features([POLY]).to_geojson(), str)
+assert_type(gm.Feature(POLY).to_geojson(), str)
+assert_type(gm.Features([POLY]).__geo_interface__, sht.GeoJsonFeatureCollection)
 assert_type(POINT.voronoi(), gm.GeometryArray[gm.Polygon])
 assert_type(
     POINT.voronoi(output='edges'),
     gm.GeometryArray[gm.LineString],
 )
-assert_type(POINTS.voronoi(), gm.Groups[gm.GeometryArray[gm.Polygon]])
+assert_type(POINTS.voronoi(), gm.ListArray[gm.GeometryArray[gm.Polygon]])
 assert_type(
     POINTS.voronoi(output='edges'),
-    gm.Groups[gm.GeometryArray[gm.LineString]],
+    gm.ListArray[gm.GeometryArray[gm.LineString]],
 )
 
 # Overload-narrowing coverage: one probe per @overload group that once shipped
@@ -3004,19 +3017,19 @@ if TYPE_CHECKING:
         )
         assert_type(
             POINTS.voronoi(output=output),
-            gm.Groups[gm.GeometryArray[gm.Polygon]]
-            | gm.Groups[gm.GeometryArray[gm.LineString]],
+            gm.ListArray[gm.GeometryArray[gm.Polygon]]
+            | gm.ListArray[gm.GeometryArray[gm.LineString]],
         )
         reveal_type(POINT.voronoi(output=output))
         reveal_type(POINTS.voronoi(output=output))
 
     # CE01: repair narrows only to kinds its runtime can actually produce.
-    reveal_type(LINE.repair())
-    reveal_type(MULTILINE.repair())
-    reveal_type(LINES.repair())
-    reveal_type(NULLABLE_LINES.repair())
-    reveal_type(MULTILINES.repair())
-    reveal_type(NULLABLE_MULTILINES.repair())
+    reveal_type(LINE.make_valid())
+    reveal_type(MULTILINE.make_valid())
+    reveal_type(LINES.make_valid())
+    reveal_type(NULLABLE_LINES.make_valid())
+    reveal_type(MULTILINES.make_valid())
+    reveal_type(NULLABLE_MULTILINES.make_valid())
 
     # CE02: split preserves a group for every line row and keeps scalar
     # splitter-array use pooled.

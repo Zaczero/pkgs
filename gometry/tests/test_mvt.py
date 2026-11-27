@@ -53,7 +53,7 @@ def test_located_decode_uses_explicit_custom_or_xyz_frame() -> None:
     source = gm.MVTLayer(gm.Features([gm.Point(2048, 2048)], ids=[0]))
     tile = gm.to_mvt({'center': source})
     local = gm.from_mvt(tile, layer='center')
-    frame = gm.TileFrame((0, 0, 10, 10), crs=None)
+    frame = gm.TileBounds((0, 0, 10, 10), crs=None)
     custom = local.to_features(frame=frame)
     assert custom.geometries.to_wkt() == ['POINT (5 5)']
     assert custom.geometries.crs is None
@@ -76,7 +76,7 @@ def test_one_shot_encoding_matches_explicit_preparation() -> None:
         properties=[{'name': 'point'}, {'name': 'line'}],
         ids=[0, 3],
     )
-    frame = gm.TileFrame((0, 0, 8, 8), crs=None)
+    frame = gm.TileBounds((0, 0, 8, 8), crs=None)
     prepared = gm.mvt_prepare(features, frame=frame, extent=8, buffer=1)
     direct = gm.to_mvt(features, layer='items', frame=frame, extent=8, buffer=1)
     explicit = gm.to_mvt({'items': prepared})
@@ -110,7 +110,7 @@ def test_local_layer_is_immutable_and_replaceable() -> None:
 
 
 def test_tile_frame_validates_and_preserves_its_coordinate_frame() -> None:
-    frame = gm.TileFrame((1, 2, 5, 8), crs=4326, epoch=2020.5)
+    frame = gm.TileBounds((1, 2, 5, 8), crs=4326, epoch=2020.5)
     assert frame.bounds == (1, 2, 5, 8)
     assert frame.crs == gm.CRS(4326)
     assert frame.epoch == 2020.5
@@ -119,15 +119,15 @@ def test_tile_frame_validates_and_preserves_its_coordinate_frame() -> None:
     with pytest.raises(AttributeError):
         del frame._bounds
     with pytest.raises(ValueError, match='four coordinates'):
-        gm.TileFrame(itertools.count(), crs=None)
+        gm.TileBounds(itertools.count(), crs=None)
     with pytest.raises(ValueError, match='positive width'):
-        gm.TileFrame((1, 2, 1, 4), crs=None)
+        gm.TileBounds((1, 2, 1, 4), crs=None)
     with pytest.raises(gm.CRSError):
-        gm.TileFrame((0, 0, 1, 1), crs=None, epoch=2020.5)
+        gm.TileBounds((0, 0, 1, 1), crs=None, epoch=2020.5)
 
 
 def test_query_regions_include_grid_halo_and_split_world_wrap() -> None:
-    frame = gm.TileFrame((0, 0, 9, 9), crs=None)
+    frame = gm.TileBounds((0, 0, 9, 9), crs=None)
     assert gm.mvt_query_regions(frame=frame, extent=9, buffer=0)[0].bounds == (
         -1,
         -1,
@@ -198,7 +198,7 @@ def test_local_layer_omits_missing_and_empty_geometry_rows() -> None:
 
 def test_layer_rejects_non_utf8_property_strings_with_field_context() -> None:
     for properties in ({'label': '\ud800'}, {'\ud800': 'value'}):
-        with pytest.raises(TypeError, match='row 0'):
+        with pytest.raises(ValueError, match='row 0'):
             gm.MVTLayer(gm.Features([gm.Point(1, 2)], properties=[properties]))
 
 
@@ -229,14 +229,14 @@ def test_integer_values_and_ids_keep_full_wire_range() -> None:
         'signed': -(1 << 63),
         'unsigned': (1 << 64) - 1,
     }
-    with pytest.raises(TypeError, match='range'):
+    with pytest.raises(OverflowError, match='range'):
         gm.MVTLayer(gm.Features([gm.Point(1, 2)], ids=[1 << 64]))
 
 
 def test_prepare_routes_hole_near_diagonal_onto_integer_grid() -> None:
     geometry = gm.from_wkt('POLYGON ((0 9,9 9,9 6,0 9),(3 8.5,4.6 7.49,6 8.5,3 8.5))')
     rows = gm.Features([geometry], properties=[{'name': 'building'}], ids=[7])
-    frame = gm.TileFrame((0, 0, 9, 9), crs=None)
+    frame = gm.TileBounds((0, 0, 9, 9), crs=None)
     result = gm.mvt_prepare(rows, frame=frame, extent=9, buffer=0)
     assert result.features.ids == (7,)
     assert result.features[0].properties == {'name': 'building'}
@@ -254,10 +254,10 @@ def test_adjacent_frames_keep_a_shared_line_boundary_anchor() -> None:
         properties=[{'name': 'road'}],
     )
     west = gm.mvt_prepare(
-        rows, frame=gm.TileFrame((0, 0, 16, 16), crs=None), extent=16, buffer=2
+        rows, frame=gm.TileBounds((0, 0, 16, 16), crs=None), extent=16, buffer=2
     )
     east = gm.mvt_prepare(
-        rows, frame=gm.TileFrame((16, 0, 32, 16), crs=None), extent=16, buffer=2
+        rows, frame=gm.TileBounds((16, 0, 32, 16), crs=None), extent=16, buffer=2
     )
     west_edge = gm.LineString([(16, -2), (16, 18)])
     east_edge = gm.LineString([(0, -2), (0, 18)])

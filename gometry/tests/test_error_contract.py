@@ -141,14 +141,6 @@ def test_token_rejections_follow_the_canonical_template(
             0,
             id='buffer-quadrant-segments',
         ),
-        pytest.param(
-            lambda: gm.h3_cover(
-                gm.box(-1, -1, 1, 1, crs=4326), resolution=7, max_cells=1
-            ),
-            'max_cells',
-            1,
-            id='h3-cover-budget',
-        ),
     ],
 )
 def test_grid_and_numeric_parameter_errors_keep_structured_values(
@@ -158,6 +150,14 @@ def test_grid_and_numeric_parameter_errors_keep_structured_values(
         trigger()
     assert excinfo.value.param == param
     assert excinfo.value.value == value
+
+
+def test_h3_cover_budget_exceeded_is_resource_limit_error() -> None:
+    with pytest.raises(gm.ResourceLimitError) as excinfo:
+        gm.h3_cover(gm.box(-1, -1, 1, 1, crs=4326), resolution=7, max_cells=1)
+    assert excinfo.value.code == 'output_limit'
+    assert excinfo.value.parameter == 'max_cells'
+    assert excinfo.value.limit == 1
 
 
 def test_metric_token_error_keeps_its_parameter() -> None:

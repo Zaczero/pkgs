@@ -30,9 +30,9 @@ use crate::geometry::{
 use crate::predicates::unary;
 use crate::py::functions::bulk_rows::{StreamedShape, stream_bulk_owned};
 use crate::py::functions::geometry_io;
+use crate::py::list_array::ListArray;
 use crate::py::numpy::int64_array;
 use crate::py::support::{geojson_domain_metric, own_geometry_item, parse_owned_geometry_item};
-use crate::py::vectors::Groups;
 use crate::py::viz;
 
 fn type_module(value: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -127,6 +127,12 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// CRS
+    ///
+    /// Raises
+    /// ------
+    /// CRSError
+    ///     If the array is CRS-free, has no present non-empty geometries, or
+    ///     cannot be covered by a local conformal CRS within the scale ceiling.
     ///
     /// Examples
     /// --------
@@ -581,10 +587,10 @@ impl PyGeometryArray {
     ///
     /// Returns
     /// -------
-    /// Groups
+    /// ListArray
     ///     One group per input row; missing rows yield `None`.
     #[getter]
-    pub fn parts(&self, py: Python<'_>) -> PyResult<Groups> {
+    pub fn parts(&self, py: Python<'_>) -> PyResult<ListArray> {
         self.flat_map_shapes_groups(py, |shape| {
             let mut parts = Vec::with_capacity(shape.part_count());
             parts.extend(shape.parts());
@@ -709,6 +715,14 @@ impl PyGeometryArray {
     /// -------
     /// GeometryArray
     ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If matrix and column arguments are mixed, dimensions or lengths do
+    ///     not match, or X/Y removal is requested.
+    /// InvalidGeometryError
+    ///     If replacement coordinates are non-finite or violate ring closure.
+    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
@@ -758,6 +772,13 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// GeometryArray
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``func`` does not return a matrix with matching shape.
+    /// InvalidGeometryError
+    ///     If transformed coordinates are non-finite or violate ring closure.
     ///
     /// Examples
     /// --------

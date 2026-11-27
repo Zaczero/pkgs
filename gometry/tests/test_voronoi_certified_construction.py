@@ -526,7 +526,7 @@ def test_array_voronoi_edge_lines_concat_preserves_missing_and_empty_groups() ->
         gm.MultiPoint([(0.0, 0.0), (4.0, 4.0)]),
     ])
     edges = arr.voronoi(output='edges', clip='envelope')
-    assert isinstance(edges, gm.Groups)
+    assert isinstance(edges, gm.ListArray)
     assert len(edges) == 4
     assert edges.offsets.tolist() == [0, 1, 1, 1, 2]
     assert edges[1] is None

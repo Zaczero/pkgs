@@ -485,7 +485,7 @@ def test_sequence_index_count_windows_across_native_views() -> None:
     assert groups.index(groups[0]) == 0
     assert groups.index(groups[0], 1) == 1
     assert groups.count(groups[0]) == 2
-    with pytest.raises(ValueError, match='not in Groups'):
+    with pytest.raises(ValueError, match='not in ListArray'):
         groups.index([9])
 
     coords = gm.MultiPoint([(0, 0), (1, 1), (0, 0)]).coords
@@ -1424,7 +1424,7 @@ def test_remaining_heap_retaining_types_report_sizeof_and_nbytes() -> None:
         h3_cell,
         gm.S2Cell(13.4, 52.5, level=12),
         gm.GeohashCell(13.4, 52.5, precision=6),
-        gm.Tile(lon=13.4, lat=52.5, zoom=12),
+        gm.Tile(13.4, 52.5, zoom=12),
         h3_cell.edge(h3_neighbor),
         h3_cell.vertices[0],
     )
@@ -1442,7 +1442,7 @@ def test_sizeof_includes_python_allocation_base_for_crs_and_cell_families() -> N
         h3,
         gm.S2Cell(13.4, 52.5, level=12),
         gm.GeohashCell(13.4, 52.5, precision=6),
-        gm.Tile(lon=13.4, lat=52.5, zoom=12),
+        gm.Tile(13.4, 52.5, zoom=12),
         edge,
         vertex,
     )

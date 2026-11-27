@@ -361,8 +361,9 @@ fn materialize_text_features(py: Python<'_>, output: TextFeatureOutput) -> PyRes
     let geometries = output.geometries.into_pyobject(py)?.into_any();
     let mut properties = Vec::with_capacity(output.side_rows.len());
     let mut ids = Vec::with_capacity(output.side_rows.len());
+    let mut key_intern: HashMap<String, Py<PyString>> = HashMap::new();
     for (property, id) in output.side_rows {
-        let (property, id) = normalize_feature_side_data(py, property, id)?;
+        let (property, id) = normalize_feature_side_data(py, property, id, &mut key_intern)?;
         properties.push(property);
         ids.push(id);
     }
@@ -373,14 +374,17 @@ fn normalize_feature_side_data(
     py: Python<'_>,
     property: FeatureSideData,
     id: FeatureSideData,
+    key_intern: &mut HashMap<String, Py<PyString>>,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     let property = match property {
-        FeatureSideData::Json(value) => feature_properties_raw_py(py, value.as_deref())?,
+        FeatureSideData::Json(value) => {
+            feature_properties_raw_py(py, value.as_deref(), key_intern)?
+        },
         FeatureSideData::Python(value) => value,
         FeatureSideData::Null => py.None(),
     };
     let id = match id {
-        FeatureSideData::Json(value) => feature_id_raw_py(py, value.as_deref())?,
+        FeatureSideData::Json(value) => feature_id_raw_py(py, value.as_deref(), key_intern)?,
         FeatureSideData::Python(value) => value,
         FeatureSideData::Null => py.None(),
     };
@@ -658,6 +662,7 @@ fn build_python_features(
     let mut properties = Vec::new();
     let mut ids = Vec::new();
     let mut has_feature = false;
+    let mut key_intern: HashMap<String, Py<PyString>> = HashMap::new();
     let row_crs = crs.clone();
     let parse_crs = crs.clone();
     let geometries = batch_bulk(
@@ -667,7 +672,8 @@ fn build_python_features(
         |item, row| {
             let feature = python_input_row(py, item, row, row_crs.as_deref())?;
             has_feature |= feature.is_feature;
-            let (property, id) = normalize_feature_side_data(py, feature.properties, feature.id)?;
+            let (property, id) =
+                normalize_feature_side_data(py, feature.properties, feature.id, &mut key_intern)?;
             properties.push(property);
             ids.push(id);
             Ok((feature.geometry, feature.geometry_path, feature.legacy_crs))
@@ -678,17 +684,17 @@ fn build_python_features(
         move |(geometry, path, legacy), _row| {
             let policy = io::LegacyGeoJsonCrsPolicy::Fixed(parse_crs.as_deref());
             if let Some(legacy) = legacy {
-                io::GeoJsonCrs::new(policy).reconcile_declaration(&legacy)?;
+                io::GeoJsonCrs::new(policy).reconcile_declaration(legacy)?;
             }
             match geometry {
                 FeatureGeometryInput::Null => Ok(StreamedShape::Missing),
                 FeatureGeometryInput::Json(value) => {
                     let Some((shape, _)) = coerce_geojson_geometry_value_at(
-                        &value,
+                        value,
                         GeoJsonDecodeContext::NullableRow,
                         policy,
                         None,
-                        &path,
+                        path,
                     )?
                     else {
                         return Ok(StreamedShape::Missing);
@@ -960,6 +966,7 @@ fn build_features(
     let mut ids = Vec::new();
     let mut shapes = crate::array::StreamingShapes::new();
     let mut has_feature = false;
+    let mut key_intern: HashMap<String, Py<PyString>> = HashMap::new();
     for (row_index, row) in rows.enumerate() {
         let row = row?;
         crate::check_python_signals(py, row_index)?;
@@ -992,7 +999,8 @@ fn build_features(
             },
         };
 
-        let (property, id) = normalize_feature_side_data(py, row_properties, row_id)?;
+        let (property, id) =
+            normalize_feature_side_data(py, row_properties, row_id, &mut key_intern)?;
         properties.push(property);
         ids.push(id);
     }
@@ -1382,18 +1390,28 @@ impl<'de> Deserialize<'de> for FeatureGeometryValue {
     }
 }
 
-fn feature_properties_raw_py(py: Python<'_>, value: Option<&RawValue>) -> PyResult<Py<PyAny>> {
+fn feature_properties_raw_py(
+    py: Python<'_>,
+    value: Option<&RawValue>,
+    key_intern: &mut HashMap<String, Py<PyString>>,
+) -> PyResult<Py<PyAny>> {
     match value {
         None => Ok(PyDict::new(py).unbind().into()),
         Some(value) if value.get().trim() == "null" => Ok(py.None()),
-        Some(value) if value.get().trim_start().starts_with('{') => raw_json_to_py(py, value),
+        Some(value) if value.get().trim_start().starts_with('{') => {
+            raw_json_to_py(py, value, key_intern)
+        },
         Some(_) => Err(feature_parse_error(
             "feature properties must be a mapping or None",
         )),
     }
 }
 
-fn feature_id_raw_py(py: Python<'_>, value: Option<&RawValue>) -> PyResult<Py<PyAny>> {
+fn feature_id_raw_py(
+    py: Python<'_>,
+    value: Option<&RawValue>,
+    key_intern: &mut HashMap<String, Py<PyString>>,
+) -> PyResult<Py<PyAny>> {
     let Some(value) = value else {
         return Ok(py.None());
     };
@@ -1401,7 +1419,7 @@ fn feature_id_raw_py(py: Python<'_>, value: Option<&RawValue>) -> PyResult<Py<Py
     if text == "null" {
         return Ok(py.None());
     }
-    let result = raw_json_to_py(py, value)?;
+    let result = raw_json_to_py(py, value, key_intern)?;
     let result = result.bind(py);
     if result.is_instance_of::<PyString>()
         || (!result.is_instance_of::<PyBool>() && result.is_instance_of::<PyInt>())
@@ -1421,11 +1439,16 @@ fn feature_id_raw_py(py: Python<'_>, value: Option<&RawValue>) -> PyResult<Py<Py
 /// through binary64. This walks opaque Feature side data exactly once: the old
 /// RawValue recursion reparsed and retained every container tail, turning a
 /// valid depth-125 one-megabyte leaf into O(depth × payload) work.
-fn raw_json_to_py(py: Python<'_>, value: &RawValue) -> PyResult<Py<PyAny>> {
+fn raw_json_to_py(
+    py: Python<'_>,
+    value: &RawValue,
+    key_intern: &mut HashMap<String, Py<PyString>>,
+) -> PyResult<Py<PyAny>> {
     let mut parser = RawJsonToPy {
         py,
         text: value.get(),
         position: 0,
+        key_intern,
     };
     let result = parser.parse_value(0)?;
     parser.skip_whitespace();
@@ -1438,13 +1461,24 @@ fn raw_json_to_py(py: Python<'_>, value: &RawValue) -> PyResult<Py<PyAny>> {
 /// A compact parser for side data that serde has already admitted as JSON.
 /// `RawValue` preserves arbitrary-size integer lexemes; this cursor preserves
 /// that property while avoiding recursive whole-subtree deserialization.
-struct RawJsonToPy<'py, 'text> {
+struct RawJsonToPy<'py, 'text, 'intern> {
     py: Python<'py>,
     text: &'text str,
     position: usize,
+    key_intern: &'intern mut HashMap<String, Py<PyString>>,
 }
 
-impl RawJsonToPy<'_, '_> {
+impl<'text> RawJsonToPy<'_, 'text, '_> {
+    fn intern_key(&mut self, key: &str) -> Py<PyString> {
+        if let Some(interned) = self.key_intern.get(key) {
+            return interned.clone_ref(self.py);
+        }
+        let py_str = PyString::new(self.py, key).unbind();
+        self.key_intern
+            .insert(key.to_owned(), py_str.clone_ref(self.py));
+        py_str
+    }
+
     fn invalid(&self, detail: &str) -> PyErr {
         errors::parse_error(
             format!("invalid GeoJSON Feature side data: {detail}"),
@@ -1493,7 +1527,10 @@ impl RawJsonToPy<'_, '_> {
         match self.current() {
             Some(b'{') => self.parse_object(depth),
             Some(b'[') => self.parse_array(depth),
-            Some(b'"') => Ok(self.parse_string()?.into_pyobject(self.py)?.unbind().into()),
+            Some(b'"') => {
+                let text = self.parse_string()?;
+                Ok(PyString::new(self.py, text.as_ref()).into_any().unbind())
+            },
             Some(b'n') => {
                 self.parse_literal("null")?;
                 Ok(self.py.None())
@@ -1514,34 +1551,65 @@ impl RawJsonToPy<'_, '_> {
     fn parse_object(&mut self, depth: usize) -> PyResult<Py<PyAny>> {
         self.consume(b'{')?;
         self.skip_whitespace();
-        // Keep duplicate keys last-wins with keyed lookup, then sort the
-        // unique entries to retain the established text-side key order.
-        let mut values: HashMap<String, Py<PyAny>> = HashMap::new();
-        if self.current() != Some(b'}') {
-            loop {
-                self.skip_whitespace();
-                if self.current() != Some(b'"') {
-                    return Err(self.invalid("object key is not a string"));
+        let dict = PyDict::new(self.py);
+        if self.current() == Some(b'}') {
+            self.advance();
+            return Ok(dict.unbind().into());
+        }
+        // Fast path: when keys arrive strictly sorted with no duplicates
+        // (the common case for canonical GeoJSON), populate `PyDict` directly
+        // with collection-interned `Py<PyString>` keys and zero intermediate
+        // HashMap allocation. On out-of-order or duplicate keys, spill into a
+        // sorted deduplicated pass preserving last-wins semantics and sorted
+        // key order.
+        let mut prev_key: Option<std::borrow::Cow<'text, str>> = None;
+        let mut spilled: Option<Vec<(std::borrow::Cow<'text, str>, Py<PyAny>)>> = None;
+        loop {
+            self.skip_whitespace();
+            if self.current() != Some(b'"') {
+                return Err(self.invalid("object key is not a string"));
+            }
+            let key = self.parse_string()?;
+            self.skip_whitespace();
+            self.consume(b':')?;
+            let value = self.parse_value(depth.wrapping_add(1))?;
+            if let Some(entries) = &mut spilled {
+                entries.push((key, value));
+            } else if prev_key.as_deref().is_none_or(|prev| prev < key.as_ref()) {
+                let py_key = self.intern_key(key.as_ref());
+                dict.set_item(py_key.bind(self.py), value)?;
+                prev_key = Some(key);
+            } else {
+                let mut entries = Vec::with_capacity(dict.len().wrapping_add(2));
+                for (existing_k, existing_v) in dict.iter() {
+                    let existing_str = existing_k.cast::<PyString>()?.to_str()?.to_owned();
+                    entries.push((std::borrow::Cow::Owned(existing_str), existing_v.unbind()));
                 }
-                let key = self.parse_string()?;
-                self.skip_whitespace();
-                self.consume(b':')?;
-                let value = self.parse_value(depth.wrapping_add(1))?;
-                values.insert(key, value);
-                self.skip_whitespace();
-                match self.current() {
-                    Some(b',') => self.advance(),
-                    Some(b'}') => break,
-                    _ => return Err(self.invalid("object is missing a separator")),
-                }
+                entries.push((key, value));
+                spilled = Some(entries);
+            }
+            self.skip_whitespace();
+            match self.current() {
+                Some(b',') => self.advance(),
+                Some(b'}') => break,
+                _ => return Err(self.invalid("object is missing a separator")),
             }
         }
         self.consume(b'}')?;
-        let dict = PyDict::new(self.py);
-        let mut values: Vec<_> = values.into_iter().collect();
-        values.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        for (key, value) in values {
-            dict.set_item(key, value)?;
+        if let Some(entries) = spilled {
+            let mut deduped: HashMap<std::borrow::Cow<'text, str>, Py<PyAny>> =
+                HashMap::with_capacity(entries.len());
+            for (k, v) in entries {
+                deduped.insert(k, v);
+            }
+            let mut sorted: Vec<_> = deduped.into_iter().collect();
+            sorted.sort_unstable_by(|left, right| left.0.as_ref().cmp(right.0.as_ref()));
+            let out = PyDict::new(self.py);
+            for (key, value) in sorted {
+                let py_key = self.intern_key(key.as_ref());
+                out.set_item(py_key.bind(self.py), value)?;
+            }
+            return Ok(out.unbind().into());
         }
         Ok(dict.unbind().into())
     }
@@ -1577,24 +1645,41 @@ impl RawJsonToPy<'_, '_> {
         Ok(())
     }
 
-    fn parse_string(&mut self) -> PyResult<String> {
+    fn parse_string(&mut self) -> PyResult<std::borrow::Cow<'text, str>> {
         let start = self.position;
         self.consume(b'"')?;
-        while let Some(byte) = self.current() {
+        let content_start = self.position;
+        let bytes = self.text.as_bytes();
+        let mut escaped = false;
+        while let Some(&byte) = bytes.get(self.position) {
             self.advance();
             match byte {
                 b'"' => {
+                    if !escaped {
+                        let content_end = self.position.wrapping_sub(1);
+                        let slice = self
+                            .text
+                            .get(content_start..content_end)
+                            .ok_or_else(|| self.invalid("invalid JSON string boundary"))?;
+                        return Ok(std::borrow::Cow::Borrowed(slice));
+                    }
                     let text = self
                         .text
                         .get(start..self.position)
                         .ok_or_else(|| self.invalid("invalid JSON string boundary"))?;
-                    return support::deserialize_json(text.as_bytes()).map_err(PyErr::from);
+                    let decoded: String =
+                        support::deserialize_json(text.as_bytes()).map_err(PyErr::from)?;
+                    return Ok(std::borrow::Cow::Owned(decoded));
                 },
                 b'\\' => {
+                    escaped = true;
                     if self.current().is_none() {
                         return Err(self.invalid("unterminated string escape"));
                     }
                     self.advance();
+                },
+                0x00..=0x1F => {
+                    return Err(self.invalid("unescaped control character in string"));
                 },
                 _ => {},
             }
@@ -1648,13 +1733,20 @@ impl RawJsonToPy<'_, '_> {
             .get(start..self.position)
             .ok_or_else(|| self.invalid("invalid JSON number boundary"))?;
         if integer {
+            if let Ok(value) = text.parse::<i64>() {
+                return Ok(value.into_pyobject(self.py)?.unbind().into());
+            }
             return self
                 .py
                 .get_type::<PyInt>()
                 .call1((text,))
                 .map(Bound::unbind);
         }
-        let value: f64 = support::deserialize_json(text.as_bytes()).map_err(PyErr::from)?;
+        let value = text
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| self.invalid("number out of range"))?;
         Ok(value.into_pyobject(self.py)?.unbind().into())
     }
 }

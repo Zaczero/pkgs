@@ -64,7 +64,7 @@ RAISES_VALUEERROR_EXEMPT: dict[str, str] = {
     'GeometryCollection.index': 'Sequence index lookup uses the list.index missing-value convention.',
     'CellArray.index': 'list.index convention: a missing element is a plain ValueError',
     'CircleArray.index': 'Sequence index lookup uses the list.index missing-value convention.',
-    'Groups.index': 'list.index convention: a missing element is a plain ValueError',
+    'ListArray.index': 'list.index convention: a missing element is a plain ValueError',
     'Coordinates.index': 'list.index convention: a missing element is a plain ValueError',
     'GeometryParts.index': 'list.index convention: a missing element is a plain ValueError',
     'MultiLineString.index': 'Sequence index lookup uses the list.index missing-value convention.',

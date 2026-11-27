@@ -1255,7 +1255,7 @@ def test_t2_split_reused_notched_overlay_keeps_pole_free_strip_support() -> None
     split = strip.split_antimeridian()
 
     assert split.is_valid
-    assert split.validate().valid
+    assert split.validate().is_valid
     for point in ((0, -5), (0, 20), (180, 20), (-180, 20)):
         assert gm.covers(split, gm.Point(*point, crs=4326)), point
     for point in ((50, 0), (0, 60), (0, 90), (0, -90)):
@@ -2241,10 +2241,10 @@ def test_geographic_validation_and_repair_use_normalized_topology() -> None:
     # annulus once the antimeridian and polar hole are normalized.
     assert not planar.is_valid
     assert not planar.is_simple
-    assert not planar.validate().valid
+    assert not planar.validate().is_valid
     assert annulus.is_valid
     assert annulus.is_simple
-    assert annulus.validate().valid
+    assert annulus.validate().is_valid
     assert gm.require(annulus, crs=4326).to_wkt() == annulus.to_wkt()
     with pytest.raises(gm.InvalidGeometryError, match='self-intersection'):
         gm.require(planar)
@@ -2257,8 +2257,8 @@ def test_geographic_validation_and_repair_use_normalized_topology() -> None:
     np.testing.assert_array_equal(planar_rows.is_valid, [False])
     np.testing.assert_array_equal(planar_rows.with_crs(4326).is_valid, [True])
 
-    repaired = annulus.repair()
-    report_repaired = annulus.repair()
+    repaired = annulus.make_valid()
+    report_repaired = annulus.make_valid()
     snapped = annulus.snap_to_grid(1, repair=True)
     for unchanged in (repaired, report_repaired, snapped):
         assert unchanged.to_wkt() == annulus.to_wkt()
@@ -2271,14 +2271,14 @@ def test_geographic_validation_and_repair_use_normalized_topology() -> None:
     rows = gm.GeometryArray([annulus, annulus], crs=4326)
     np.testing.assert_array_equal(rows.is_valid, [True, True])
     np.testing.assert_array_equal(rows.is_simple, [True, True])
-    assert all(report is not None and report.valid for report in rows.validate())
-    assert rows.repair().to_wkt() == rows.to_wkt()
+    assert all(report is not None and report.is_valid for report in rows.validate())
+    assert rows.make_valid().to_wkt() == rows.to_wkt()
     assert [len(group) for group in rows.self_intersections()] == [0, 0]
     missing = gm.GeometryArray([annulus, None], crs=4326)
     np.testing.assert_array_equal(missing.is_valid, [True, False])
-    assert missing.validate()[0] is not None and missing.validate()[0].valid
+    assert missing.validate()[0] is not None and missing.validate()[0].is_valid
     assert missing.validate()[1] is None
-    assert missing.repair()[1] is None
+    assert missing.make_valid()[1] is None
 
     ring = gm.LineString([*shell, shell[0]], crs=4326)
     assert ring.is_closed and ring.is_simple and ring.is_ring
@@ -2292,14 +2292,14 @@ def test_geographic_validation_does_not_hide_an_outside_crossing_hole() -> None:
 
     assert not invalid.is_valid
     report = invalid.validate()
-    assert not report.valid
+    assert not report.is_valid
     assert report.reason is not None and 'not contained' in report.reason
     with pytest.raises(gm.InvalidGeometryError, match='not contained'):
         gm.require(invalid, crs=4326)
 
     # Repair may deliberately use the same set-difference assembly to discard
     # the outside hole; validation itself must never do that implicitly.
-    repaired = invalid.repair()
+    repaired = invalid.make_valid()
     assert repaired.is_valid
     assert gm.equals(repaired, gm.Polygon(shell, crs=4326))
 
@@ -2326,14 +2326,14 @@ def test_geographic_validation_does_not_hide_an_outside_crossing_hole() -> None:
     )
     assert not invalid.is_valid
     assert not invalid.is_simple
-    assert not invalid.validate().valid
+    assert not invalid.validate().is_valid
     assert len(invalid.self_intersections()) > 0
-    assert invalid.repair().is_valid
+    assert invalid.make_valid().is_valid
 
     annulus = gm.Polygon(_latitude_ring(70), holes=[_latitude_ring(80)], crs=4326)
     mixed = gm.GeometryArray([annulus, invalid], crs=4326)
     np.testing.assert_array_equal(mixed.is_valid, [True, False])
-    repaired_mixed = mixed.repair()
+    repaired_mixed = mixed.make_valid()
     np.testing.assert_array_equal(repaired_mixed.is_valid, [True, True])
     assert repaired_mixed[0].to_wkt() == annulus.to_wkt()
 
@@ -2343,7 +2343,7 @@ def test_geographic_validation_does_not_hide_an_outside_crossing_hole() -> None:
     with pytest.raises(
         gm.InvalidGeometryError, match='repair did not produce valid geometry'
     ):
-        unrepairable.repair()
+        unrepairable.make_valid()
 
 
 def test_artificial_seam_is_not_a_topological_boundary() -> None:

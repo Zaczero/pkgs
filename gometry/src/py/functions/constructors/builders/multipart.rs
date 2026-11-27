@@ -65,7 +65,7 @@ fn multipart_members(
     crs: Option<&Bound<'_, PyAny>>,
     epoch: Option<&Bound<'_, PyAny>>,
     kind: MultipartKind,
-    expected: &str,
+    expected: &'static str,
     exact: impl Fn(&Shape) -> Option<Shape>,
     raw: impl Fn(&Bound<'_, PyAny>) -> PyResult<Shape>,
 ) -> PyResult<MultipartParts> {
@@ -82,7 +82,11 @@ fn multipart_members(
         crate::check_python_signals(values.py(), row)?;
         if let Some(geometry) = exact_geometry(&item) {
             let shape = exact(geometry.shape.shape()).ok_or_else(|| {
-                geometry_type_err(format!("{context} expected {expected} at element {row}"))
+                geometry_type_err_with(
+                    format!("{context} expected {expected} at element {row}"),
+                    expected,
+                    Some(geometry.shape.geometry_type()),
+                )
             })?;
             members.push(shape);
             frames.push(geometry.frame.clone());

@@ -570,7 +570,7 @@ def test_packed_equals_exact_treats_missing_rows_as_false() -> None:
 
 def test_masked_repair_preserves_missing_polygon_rows() -> None:
     rows = gm.GeometryArray([gm.box(0, 0, 1, 1), None, gm.box(2, 2, 3, 3)])
-    repaired = rows.repair()
+    repaired = rows.make_valid()
 
     assert repaired.is_missing.tolist() == [False, True, False]
     assert repaired.to_wkt() == rows.to_wkt()
@@ -720,7 +720,8 @@ def test_malformed_m_array_rows_raise_with_original_row_notes(
         'locate': lambda: rows.line_locate(gm.Point(2.5, 0), basis='m'),
         'substring': lambda: rows.line_substring(25, 75, basis='m'),
         'grouped-interpolate': lambda: rows.line_interpolate(
-            gm.Groups(np.array([25, 25, 25], dtype=np.int64), [0, 1, 2, 3]), basis='m'
+            gm.ListArray(np.array([25, 25, 25], dtype=np.int64), [0, 1, 2, 3]),
+            basis='m',
         ),
     }[operation]
     with pytest.raises(gm.InvalidGeometryError, match=message) as caught:
@@ -1009,7 +1010,7 @@ def test_masked_flatten_exports_do_not_leak_placeholder(
     masked: gm.GeometryArray,
 ) -> None:
     parts = masked.parts
-    assert isinstance(parts, gm.Groups)
+    assert isinstance(parts, gm.ListArray)
     assert parts.offsets.tolist() == [0, 1, 1, 2]
     assert parts.is_missing.tolist() == [False, True, False]
     assert parts[0].to_wkt() == ['POINT (0 0)']
@@ -1336,7 +1337,7 @@ def test_masked_polyline_returns_none_instead_of_type_error() -> None:
 def test_masked_sample_points_preserve_missing_group() -> None:
     arr = gm.GeometryArray([gm.box(0, 0, 1, 1), None, gm.box(1, 1, 2, 2)])
     samples = arr.sample_points(3, seed=7)
-    assert isinstance(samples, gm.Groups)
+    assert isinstance(samples, gm.ListArray)
     assert len(samples) == 3
     assert samples.is_missing.tolist() == [False, True, False]
     assert samples[1] is None
@@ -1352,7 +1353,7 @@ def test_masked_line_interpolate_points_preserve_missing_group() -> None:
     line = gm.LineString([(0.0, 0.0), (10.0, 0.0)])
     arr = gm.GeometryArray([line, None, line])
     points = arr.line_interpolate(count=3)
-    assert isinstance(points, gm.Groups)
+    assert isinstance(points, gm.ListArray)
     assert len(points) == 3
     assert points.is_missing.tolist() == [False, True, False]
     assert points[1] is None
@@ -1368,7 +1369,7 @@ def test_masked_voronoi_skips_missing_placeholder() -> None:
     edges = arr.voronoi(
         output='edges',
     )
-    assert isinstance(edges, gm.Groups) and len(edges) == 4
+    assert isinstance(edges, gm.ListArray) and len(edges) == 4
     assert edges[1] is None
     for row in (edges[0], edges[2], edges[3]):
         assert all('NaN' not in geom.to_wkt() for geom in row)

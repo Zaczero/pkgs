@@ -46,11 +46,12 @@ def test_big_endian_float64_with_coordinates_and_crs_transform() -> None:
     pt = gm.Point(0, 0).with_coordinates(x=x_be, y=y_be)
     assert pt.x == 1.0 and pt.y == 2.0
 
-    out_be = gm.crs_transform(4326, 4326, x_be, y_be)
-    out_le = gm.crs_transform(4326, 4326, x_le, y_le)
-    np.testing.assert_array_equal(out_be, out_le)
-    assert float(out_be[0, 0]) == 1.0
-    assert float(out_be[0, 1]) == 2.0
+    out_be_x, out_be_y = gm.crs_transform(4326, 4326, x_be, y_be)
+    out_le_x, out_le_y = gm.crs_transform(4326, 4326, x_le, y_le)
+    np.testing.assert_array_equal(out_be_x, out_le_x)
+    np.testing.assert_array_equal(out_be_y, out_le_y)
+    assert float(out_be_x[0]) == 1.0
+    assert float(out_be_y[0]) == 2.0
 
 
 @pytest.mark.parametrize('layout', ['reverse-rows', 'reverse-columns', 'broadcast'])

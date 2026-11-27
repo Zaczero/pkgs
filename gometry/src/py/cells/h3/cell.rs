@@ -308,7 +308,9 @@ impl PyH3Cell {
     /// Raises
     /// ------
     /// GeometryError
-    ///     If ``k`` is negative or too large, or the result exceeds ``max_cells``.
+    ///     If ``k`` or ``max_cells`` is negative or out of range.
+    /// ResourceLimitError
+    ///     If the result exceeds ``max_cells``.
     ///
     /// Examples
     /// --------
@@ -353,7 +355,9 @@ impl PyH3Cell {
     /// Raises
     /// ------
     /// GeometryError
-    ///     If ``k`` is negative or too large, or the result exceeds ``max_cells``.
+    ///     If ``k`` or ``max_cells`` is negative or out of range.
+    /// ResourceLimitError
+    ///     If the result exceeds ``max_cells``.
     ///
     /// Examples
     /// --------
@@ -472,6 +476,14 @@ impl PyH3Cell {
     /// -------
     /// H3Cell
     ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``(i, j)`` cannot be mapped back to a valid H3 cell from this
+    ///     origin.
+    /// TypeError
+    ///     If ``i`` or ``j`` is not an integer.
+    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
@@ -520,6 +532,13 @@ impl PyH3Cell {
     /// Returns
     /// -------
     /// int or None
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``resolution`` is out of range (``0``-``15``).
+    /// TypeError
+    ///     If ``resolution`` is not an integer.
     ///
     /// Examples
     /// --------
@@ -592,7 +611,9 @@ impl PyH3Cell {
     /// Raises
     /// ------
     /// GeometryError
-    ///     If the cells cannot be connected or the result exceeds ``max_cells``.
+    ///     If the cells cannot be connected or ``max_cells`` is invalid.
+    /// ResourceLimitError
+    ///     If the path exceeds ``max_cells``.
     /// ParseError
     ///     If ``other`` is not a valid H3 cell.
     ///

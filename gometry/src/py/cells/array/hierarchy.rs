@@ -21,13 +21,6 @@ pub(super) trait CellArrayGrid: GridCell {
     fn compact_cells(cells: Vec<Self>, floor: u8) -> Vec<Self> {
         cell_set::compact_with_floor(cells, floor).into_public_vec()
     }
-    fn compact_ids(ids: Vec<u64>, floor: u8) -> Vec<u64> {
-        let cells: Vec<_> = ids.into_iter().map(Self::from_validated_id).collect();
-        Self::compact_cells(cells, floor)
-            .into_iter()
-            .map(GridCell::hash_key)
-            .collect()
-    }
     fn uncompact_cells(cells: Vec<Self>, depth: u8) -> crate::error::Result<Vec<Self>> {
         Ok(cell_set::uncompact(&cells, depth)?.into_public_vec())
     }
@@ -35,7 +28,7 @@ pub(super) trait CellArrayGrid: GridCell {
 }
 
 enum ChildrenAdmission {
-    AllMissing(Groups),
+    AllMissing(ListArray),
     Present(Option<ValidityMask>),
 }
 
@@ -48,7 +41,7 @@ fn cell_children_groups<G: CellArrayGrid>(
     cells: &PyCellArray,
     depth: Option<u8>,
     missing: Option<ValidityMask>,
-) -> Result<Groups, CellArrayError> {
+) -> Result<ListArray, CellArrayError> {
     if let Some(target) = depth
         && cells.logical_cells::<G>().any(|cell| target < cell.depth())
     {
@@ -82,7 +75,12 @@ fn cell_children_groups<G: CellArrayGrid>(
         )?;
     }
     let (ids, offsets) = builder.finish();
-    Ok(Groups::from_cell_flat(cells.kind(), ids, offsets, missing)?)
+    Ok(ListArray::from_cell_flat(
+        cells.kind(),
+        ids,
+        offsets,
+        missing,
+    )?)
 }
 
 impl CellArrayGrid for h3o::CellIndex {
@@ -179,7 +177,40 @@ impl CellArrayGrid for Geohash {
     }
 }
 
+enum CellSetOp {
+    Union,
+    Intersection,
+    Difference,
+}
+
 impl PyCellArray {
+    fn set_algebra(&self, py: Python<'_>, other: &Self, op: CellSetOp) -> PyResult<Self> {
+        let kind = self.kind();
+        if kind != other.kind() {
+            return Err(GeometryError::new_err(format!(
+                "cell types must match, got {} and {}",
+                kind.class_name(),
+                other.kind().class_name()
+            )));
+        }
+        let left = self.clone();
+        let right = other.clone();
+        Ok(py.detach(move || {
+            dispatch_cell_grid!(&left, G, {
+                let left_set =
+                    cell_set::CanonicalCellSet::new(left.map_logical_cells::<G, _>(|cell| cell));
+                let right_set =
+                    cell_set::CanonicalCellSet::new(right.map_logical_cells::<G, _>(|cell| cell));
+                let out = match op {
+                    CellSetOp::Union => cell_set::union(left_set, right_set),
+                    CellSetOp::Intersection => cell_set::intersection(&left_set, &right_set),
+                    CellSetOp::Difference => cell_set::difference(&left_set, &right_set),
+                };
+                Self::from_ids(kind, Self::ids_from_cells(out.into_public_vec()))
+            })
+        }))
+    }
+
     fn ids_from_cells<G: GridCell>(cells: Vec<G>) -> Vec<u64> {
         cells.into_iter().map(GridCell::hash_key).collect()
     }
@@ -328,9 +359,20 @@ impl PyCellArray {
     ///
     /// Returns
     /// -------
-    /// Groups of CellArray
+    /// ListArray of CellArray
     ///     One row of children per input cell, in input order. Missing input
     ///     rows yield ``None`` groups.
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``depth`` is out of range for the grid or coarser than any
+    ///     present cell.
+    /// TypeError
+    ///     If ``depth`` is not an integer or ``None``.
+    /// ResourceLimitError
+    ///     If the total number of generated child cells exceeds the output
+    ///     budget.
     ///
     /// Examples
     /// --------
@@ -347,7 +389,7 @@ impl PyCellArray {
         &self,
         py: Python<'_>,
         depth: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Groups> {
+    ) -> PyResult<ListArray> {
         let cells = self.clone();
         let depth = depth.filter(|value| !value.is_none());
         if depth.is_none() {
@@ -393,9 +435,9 @@ impl PyCellArray {
     ///
     /// The columnar mirror of the scalar ``children_count`` — the count only,
     /// without materializing the children (which ``children`` does, as ragged
-    /// rows). Present-row counts are integer-valued but are represented as
-    /// ``float64``; they are exact only when within float64's integer precision.
-    /// Missing rows are represented by ``NaN`` to preserve row alignment.
+    /// rows). Present-row counts are exact 64-bit signed integers; missing rows
+    /// are represented by ``-1`` to preserve row alignment and stay distinct
+    /// from max-depth cells with ``0`` children.
     ///
     /// Parameters
     /// ----------
@@ -406,13 +448,14 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``;
-    ///     missing rows are ``NaN``.
+    ///     Read-only ``int64`` ``numpy.ndarray`` of shape ``(n,)``;
+    ///     missing rows are ``-1``.
     ///
     /// Raises
     /// ------
     /// GeometryError
-    ///     If ``depth`` is out of range for the grid.
+    ///     If ``depth`` is out of range for the grid or coarser than any
+    ///     present cell.
     ///
     /// See Also
     /// --------
@@ -428,7 +471,7 @@ impl PyCellArray {
     /// >>> assert neighbor is not None
     /// >>> cells = gm.CellArray([cell, neighbor])
     /// >>> cells.children_count(9).tolist()
-    /// [49.0, 49.0]
+    /// [49, 49]
     #[pyo3(signature = (depth = None, /), text_signature = "($self, depth=None, /)")]
     pub(crate) fn children_count(
         &self,
@@ -448,18 +491,25 @@ impl PyCellArray {
                 let mut values = Vec::with_capacity(self.len());
                 for row in 0..self.len() {
                     let value = if self.is_row_missing(row) {
-                        f64::NAN
+                        -1_i64
                     } else {
                         let cell = present.next().expect("present cell count matches");
-                        cell_ops::cell_descendant_count_at_depth(cell, target_depth)
-                            .map(|count| count as f64)?
+                        let count = cell_ops::cell_descendant_count_at_depth(cell, target_depth)?;
+                        i64::try_from(count).map_err(|_| {
+                            CellArrayError::Native(
+                                crate::error::ResourceError::SizeOverflowContext(
+                                    "descendant cell count exceeds int64 range",
+                                )
+                                .into(),
+                            )
+                        })?
                     };
                     values.push(value);
                 }
                 Ok::<_, CellArrayError>(values)
             })
         })?;
-        float64_array(py, values)
+        int64_array(py, values)
     }
 
     /// Compact this cell set to the coarsest exact covering, returned in the
@@ -475,6 +525,11 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// CellArray
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``depth`` is out of range for the grid.
     ///
     /// Examples
     /// --------
@@ -495,23 +550,155 @@ impl PyCellArray {
     ) -> PyResult<Self> {
         let kind = self.kind();
         let floor = dispatch_cell_grid!(self, G, { G::parse_compact_floor(depth)? });
-        let has_missing = self.has_missing(py);
         let cells = self.clone();
         Ok(py.detach(move || {
-            let ids = if has_missing {
-                (0..cells.len())
-                    .filter(|&logical| !cells.is_row_missing(logical))
-                    .map(|logical| cells.id_at(logical))
-                    .collect::<Vec<_>>()
-            } else {
-                (0..cells.len())
-                    .map(|logical| cells.id_at(logical))
-                    .collect::<Vec<_>>()
-            };
             dispatch_cell_grid!(&cells, G, {
-                Self::from_ids(kind, G::compact_ids(ids, floor))
+                let present = cells.map_logical_cells::<G, _>(|cell| cell);
+                let ids = Self::ids_from_cells(G::compact_cells(present, floor));
+                Self::from_ids(kind, ids)
             })
         }))
+    }
+
+    /// Hierarchy-aware set union with another same-grid ``CellArray``.
+    ///
+    /// Contained cells are absorbed by their ancestors and complete sibling
+    /// groups merge into parents. Missing rows are skipped; the result is
+    /// returned in the grid's public identity order.
+    ///
+    /// Parameters
+    /// ----------
+    /// other : CellArray
+    ///     Same-grid cell array to union with.
+    ///
+    /// Returns
+    /// -------
+    /// CellArray
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If ``other`` is not a ``CellArray``.
+    /// GeometryError
+    ///     If ``other`` belongs to a different grid system.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import gometry as gm
+    /// >>> a = gm.CellArray([gm.Tile(x=0, y=0, zoom=1)])
+    /// >>> b = gm.CellArray([gm.Tile(x=1, y=0, zoom=1)])
+    /// >>> len(a.union(b))
+    /// 2
+    pub(crate) fn union(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let other = other
+            .cast::<Self>()
+            .map_err(|_| pyo3::exceptions::PyTypeError::new_err("other must be a CellArray"))?;
+        self.set_algebra(py, &other.borrow(), CellSetOp::Union)
+    }
+
+    /// Hierarchy-aware set intersection with another same-grid ``CellArray``.
+    ///
+    /// Cells survive where the two sets overlap; ancestor/descendant overlap
+    /// keeps the finer cell. Missing rows are skipped; the result is returned
+    /// in the grid's public identity order.
+    ///
+    /// Parameters
+    /// ----------
+    /// other : CellArray
+    ///     Same-grid cell array to intersect with.
+    ///
+    /// Returns
+    /// -------
+    /// CellArray
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If ``other`` is not a ``CellArray``.
+    /// GeometryError
+    ///     If ``other`` belongs to a different grid system.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import gometry as gm
+    /// >>> a = gm.CellArray([gm.Tile(x=0, y=0, zoom=0)])
+    /// >>> b = gm.CellArray([gm.Tile(x=0, y=0, zoom=1)])
+    /// >>> a.intersection(b) == b
+    /// True
+    pub(crate) fn intersection(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let other = other
+            .cast::<Self>()
+            .map_err(|_| pyo3::exceptions::PyTypeError::new_err("other must be a CellArray"))?;
+        self.set_algebra(py, &other.borrow(), CellSetOp::Intersection)
+    }
+
+    /// Hierarchy-aware set difference removing ``other`` from this ``CellArray``.
+    ///
+    /// Cells partially covered by ``other`` split into children until the
+    /// remainder is exact. Missing rows are skipped; the result is returned
+    /// in the grid's public identity order.
+    ///
+    /// Parameters
+    /// ----------
+    /// other : CellArray
+    ///     Same-grid cell array to subtract.
+    ///
+    /// Returns
+    /// -------
+    /// CellArray
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If ``other`` is not a ``CellArray``.
+    /// GeometryError
+    ///     If ``other`` belongs to a different grid system.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import gometry as gm
+    /// >>> parent = gm.CellArray([gm.Tile(x=0, y=0, zoom=0)])
+    /// >>> child = gm.CellArray([gm.Tile(x=0, y=0, zoom=1)])
+    /// >>> len(parent.difference(child))
+    /// 3
+    pub(crate) fn difference(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let other = other
+            .cast::<Self>()
+            .map_err(|_| pyo3::exceptions::PyTypeError::new_err("other must be a CellArray"))?;
+        self.set_algebra(py, &other.borrow(), CellSetOp::Difference)
+    }
+
+    fn __or__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Ok(other) = other.cast::<Self>() else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(self
+            .set_algebra(py, &other.borrow(), CellSetOp::Union)?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind())
+    }
+
+    fn __and__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Ok(other) = other.cast::<Self>() else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(self
+            .set_algebra(py, &other.borrow(), CellSetOp::Intersection)?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind())
+    }
+
+    fn __sub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Ok(other) = other.cast::<Self>() else {
+            return Ok(py.NotImplemented());
+        };
+        Ok(self
+            .set_algebra(py, &other.borrow(), CellSetOp::Difference)?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind())
     }
 
     /// Test whether every row hierarchically contains the paired cell.
@@ -525,6 +712,13 @@ impl PyCellArray {
     /// -------
     /// numpy.ndarray
     ///     One read-only boolean per row.
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``other`` has a different grid family or mismatched array length.
+    /// ParseError
+    ///     If a scalar token or cell id is malformed.
     ///
     /// Examples
     /// --------
@@ -554,6 +748,13 @@ impl PyCellArray {
     /// numpy.ndarray
     ///     One read-only boolean per row.
     ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``other`` has a different grid family or mismatched array length.
+    /// ParseError
+    ///     If a scalar token or cell id is malformed.
+    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
@@ -572,12 +773,12 @@ impl PyCellArray {
     ///
     /// Returns
     /// -------
-    /// Groups of CellArray
+    /// ListArray of CellArray
     ///     One row of neighbors per input cell, in input order. Neighbor
-    ///     counts vary, so the result is a Groups, not a rectangular
+    ///     counts vary, so the result is a ListArray, not a rectangular
     ///     CellArray. Missing input rows yield ``None`` groups.
     #[getter]
-    pub(crate) fn neighbors(&self, py: Python<'_>) -> PyResult<Groups> {
+    pub(crate) fn neighbors(&self, py: Python<'_>) -> PyResult<ListArray> {
         let kind = self.kind();
         let cells = self.clone();
         py.detach(move || {
@@ -597,7 +798,7 @@ impl PyCellArray {
                     )?;
                 }
                 let (ids, offsets) = builder.finish();
-                Groups::from_cell_flat(kind, ids, offsets, missing)
+                ListArray::from_cell_flat(kind, ids, offsets, missing)
             })
         })
         .map_err(PyErr::from)
@@ -613,6 +814,11 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// CellArray
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``depth`` is out of range or finer than any present cell.
     ///
     /// Examples
     /// --------
@@ -714,6 +920,13 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// CellArray
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If ``depth`` is out of range or coarser than any present cell.
+    /// OverflowError
+    ///     If the uncompacted output size exceeds capacity.
     ///
     /// Examples
     /// --------

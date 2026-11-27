@@ -24,6 +24,7 @@ HIERARCHY = {
     'CRSMismatchError': errors.CRSError,
     'TransformError': errors.CRSError,
     'ParseError': errors.GeometryError,
+    'RepresentabilityError': OverflowError,
     'ResourceLimitError': RuntimeError,
 }
 
@@ -415,8 +416,8 @@ def test_frechet_empty_geographic_degrades_like_the_planar_lane() -> None:
 
 
 def test_parameter_coherence_is_geometry_error() -> None:
-    transformed = gm.crs_transform(4326, 3857, [1.0], [2.0], t=[2020.0])
-    assert transformed.shape == (1, 2)
+    tx, ty = gm.crs_transform(4326, 3857, [1.0], [2.0], t=[2020.0])
+    assert tx.shape == ty.shape == (1,)
     with pytest.raises(errors.GeometryError, match='4-tuple or 6-tuple'):
         gm.crs_transform_bounds(4326, 3857, (0.0, 0.0, 1.0))
 

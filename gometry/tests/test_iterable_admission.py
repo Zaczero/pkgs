@@ -182,7 +182,7 @@ except Exception as e:
     [
         'gm.from_geojson(M())',
         'gm.GeometryArray([M()])',
-        'gm.to_feature(gm.Point(0, 0), properties=M())',
+        'gm.Feature(gm.Point(0, 0), properties=M())',
         "gm.from_geojson([{'type': 'Feature', 'geometry': {'type': 'Point', 'coordinates': [0, 0]}, 'properties': M()}])",
         'gm.Features(gm.GeometryArray([gm.Point(0, 0)]), properties=M())',
     ],
@@ -216,7 +216,7 @@ def test_keys_only_properties_to_feature_and_features() -> None:
         def __getitem__(self, key):
             return {'name': 'ok'}[key]
 
-    feat = gm.to_feature(gm.Point(0, 0), properties=Props())
+    feat = gm.Feature(gm.Point(0, 0), properties=Props()).__geo_interface__
     assert feat['properties']['name'] == 'ok'
     features = gm.Features(gm.GeometryArray([gm.Point(0, 0)]), properties=Props())
     assert features.properties[0]['name'] == 'ok'
@@ -242,7 +242,7 @@ def test_mapping_inputs_accept_dict_userdict_and_proxy() -> None:
     g = gm.from_geojson({'type': 'Point', 'coordinates': [1.0, 2.0]})
     assert g.to_wkt() == 'POINT (1 2)'
     props = collections.UserDict({'name': 'a'})
-    feat = gm.to_feature(gm.Point(0, 1), properties=props)
+    feat = gm.Feature(gm.Point(0, 1), properties=props).__geo_interface__
     assert feat['properties']['name'] == 'a'
     from types import MappingProxyType
 
@@ -339,10 +339,10 @@ class _OnceMap:
 
 
 def test_to_feature_collection_preserves_once_map_properties() -> None:
-    fc = gm.to_feature_collection(
+    fc = gm.Features(
         [gm.Point(0, 0), gm.Point(1, 1)],
         properties=_OnceMap({'name': 'ok'}),
-    )
+    ).__geo_interface__
     props = [f['properties'] for f in fc['features']]
     assert props == [{'name': 'ok'}, {'name': 'ok'}]
 

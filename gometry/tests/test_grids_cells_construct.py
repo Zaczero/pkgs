@@ -39,8 +39,6 @@ class GridCase:
         kwargs = {self.depth_kw: depth_override.get(self.depth_kw, self.depth)}
         lon = lon if lon is not None else self.sample_lon
         lat = lat if lat is not None else self.sample_lat
-        if self.cell_type is gm.Tile:
-            return self.cell_type(lon=lon, lat=lat, **kwargs)
         return self.cell_type(
             lon,
             lat,
@@ -240,20 +238,19 @@ def test_h3_cell_match_args_destructure() -> None:
 
 
 def test_tile_construct_keywords_disambiguate_coordinate_frames() -> None:
-    """Tile coordinates always name their geographic or XYZ frame."""
-    lonlat = gm.Tile(lon=13.4, lat=52.5, zoom=12)
+    """Tile accepts positional (lon, lat, *, zoom=) and keyword-only (x=, y=, zoom=)."""
+    lonlat = gm.Tile(13.4, 52.5, zoom=12)
     xyz = gm.Tile(x=105, y=201, zoom=9)
     assert lonlat.zoom == 12
+    assert lonlat.depth == 12
     assert gm.Tile(gm.Point(13.4, 52.5, crs=4326), zoom=12) == lonlat
     assert xyz == gm.Tile(xyz.id)
     assert xyz == gm.Tile(xyz.token)
-    assert gm.Tile(lon=13, lat=52, zoom=12) == gm.Tile(lon=13.0, lat=52.0, zoom=12)
-    with pytest.raises(TypeError, match=r'lon=.*, lat=.*, zoom=.*x=.*, y=.*, zoom='):
-        gm.Tile(1, 2, zoom=3)
+    assert gm.Tile(13, 52, zoom=12) == gm.Tile(13.0, 52.0, zoom=12)
     with pytest.raises(TypeError, match='x=, y=, and zoom='):
         gm.Tile(x=105, y=201)
     with pytest.raises(TypeError, match='not both'):
-        gm.Tile(13.4, lon=13.4, lat=52.5, zoom=12, x=105, y=201)
+        gm.Tile(13.4, 52.5, zoom=12, x=105, y=201)
 
 
 def test_tile_boundary_owner_is_shared_by_scalar_and_array_construction() -> None:
@@ -270,7 +267,7 @@ def test_tile_boundary_owner_is_shared_by_scalar_and_array_construction() -> Non
         (1, 0.0, 1.0, 1, 0),
     ]
     for zoom, lon, lat, expected_x, expected_y in cases:
-        scalar = gm.Tile(lon=lon, lat=lat, zoom=zoom)
+        scalar = gm.Tile(lon, lat, zoom=zoom)
         assert (scalar.x, scalar.y) == (expected_x, expected_y)
         assert gm.Tile(gm.Point(lon, lat, crs=4326), zoom=zoom) == scalar
 
@@ -335,11 +332,11 @@ def test_world_tile_dissolve_keeps_the_complete_band() -> None:
 @pytest.mark.parametrize('zoom', [0, 4, 29])
 def test_tile_outer_latitude_edges_keep_admission_contract(zoom: int) -> None:
     cells = 1 << zoom
-    assert gm.Tile(lon=0.0, lat=85.051_128_779_806_6, zoom=zoom).y == 0
-    assert gm.Tile(lon=0.0, lat=-85.051_128_779_806_6, zoom=zoom).y == cells - 1
+    assert gm.Tile(0.0, 85.051_128_779_806_6, zoom=zoom).y == 0
+    assert gm.Tile(0.0, -85.051_128_779_806_6, zoom=zoom).y == cells - 1
     for lat in (-90.0, 90.0, -86.0, 86.0):
         with pytest.raises(gm.GeometryError):
-            gm.Tile(lon=0.0, lat=lat, zoom=zoom)
+            gm.Tile(0.0, lat, zoom=zoom)
         with pytest.raises(gm.GeometryError):
             gm.tile_cells([0.0], [lat], zoom=zoom)
 
@@ -413,14 +410,14 @@ def test_cell_array_neighbors_children_groups(cells, depth: int, child_n: int) -
     rows — one row per input cell, aligned to the scalar cell surface.
     """
     nb = cells.neighbors
-    assert isinstance(nb, gm.Groups) and len(nb) == len(cells)
+    assert isinstance(nb, gm.ListArray) and len(nb) == len(cells)
     # each row is a CellArray equal to that scalar cell's own neighbors
     for i in range(len(cells)):
         assert isinstance(nb[i], gm.CellArray)
         assert set(map(str, nb[i])) == set(map(str, cells[i].neighbors))
     # children: one row per cell, matching the scalar child count
     ch = cells.children(depth)
-    assert isinstance(ch, gm.Groups) and len(ch) == len(cells)
+    assert isinstance(ch, gm.ListArray) and len(ch) == len(cells)
     assert len(ch[0]) == cells[0].children_count(depth) == child_n
     # default depth = one finer
     assert len(cells.children()[0]) == cells[0].children_count()
@@ -438,8 +435,8 @@ def test_empty_cell_array_neighbors_children_are_empty_groups() -> None:
     cells = gm.CellArray([], type=gm.H3Cell)
     neighbors = cells.neighbors
     children = cells.children()
-    assert isinstance(neighbors, gm.Groups) and len(neighbors) == 0
-    assert isinstance(children, gm.Groups) and len(children) == 0
+    assert isinstance(neighbors, gm.ListArray) and len(neighbors) == 0
+    assert isinstance(children, gm.ListArray) and len(children) == 0
 
 
 def test_cell_array_outputs_preserve_nullable_reversed_duplicate_gathers() -> None:
@@ -474,9 +471,11 @@ def test_cell_array_outputs_preserve_nullable_reversed_duplicate_gathers() -> No
     ]
     target = 10
     counts = cells.children_count(target)
-    expected_counts = np.array([
-        np.nan if cell is None else cell.children_count(target) for cell in expected
-    ])
+    assert counts.dtype == np.int64
+    expected_counts = np.array(
+        [-1 if cell is None else cell.children_count(target) for cell in expected],
+        dtype=np.int64,
+    )
     np.testing.assert_array_equal(counts, expected_counts)
 
 
@@ -509,15 +508,17 @@ def test_cell_array_parent_and_count_parse_depth_once_for_present_rows() -> None
     target = CountingIndex(10)
     counts = cells.children_count(target)
     assert target.calls == 1
-    np.testing.assert_array_equal(counts, [49.0, np.nan, 343.0])
+    assert counts.dtype == np.int64
+    np.testing.assert_array_equal(counts, [49, -1, 343])
 
     target = CountingIndex(6)
     empty = gm.CellArray([], type=gm.H3Cell)
     missing = gm.CellArray([None, None], type=gm.H3Cell)
     assert len(empty.parent(target)) == 0
-    assert np.isnan(empty.children_count(target)).size == 0
+    assert empty.children_count(target).size == 0
+    assert empty.children_count(target).dtype == np.int64
     assert list(missing.parent(target)) == [None, None]
-    assert np.isnan(missing.children_count(target)).all()
+    np.testing.assert_array_equal(missing.children_count(target), [-1, -1])
     assert target.calls == 0
 
 
@@ -529,7 +530,8 @@ def test_cell_array_parent_and_count_keep_root_and_max_depth_errors() -> None:
     maximum = gm.CellArray(
         [gm.H3Cell(-122.4194, 37.7749, resolution=15)], type=gm.H3Cell
     )
-    np.testing.assert_array_equal(maximum.children_count(), [0.0])
+    np.testing.assert_array_equal(maximum.children_count(), [0])
+    assert maximum.children_count().dtype == np.int64
     with pytest.raises(ValueError, match='must be >='):
         maximum.children_count(14)
 
@@ -643,8 +645,8 @@ def test_cells_columnar_and_broadcast() -> None:
     assert isinstance(tiles, gm.CellArray)
     assert len(tiles) == 2
     assert list(gm.tile_cells(13.4, [52.5, 53.5], zoom=12)) == [
-        gm.Tile(lon=13.4, lat=52.5, zoom=12),
-        gm.Tile(lon=13.4, lat=53.5, zoom=12),
+        gm.Tile(13.4, 52.5, zoom=12),
+        gm.Tile(13.4, 53.5, zoom=12),
     ]
 
 
@@ -863,7 +865,7 @@ def test_masked_cell_array_row_preserving_operations(grid: GridCase) -> None:
     assert values.center.is_missing.tolist() == [False, True, False]
     assert values.polygon.is_missing.tolist() == [False, True, False]
     assert np.isnan(values.area[1])
-    assert np.isnan(values.children_count()[1])
+    assert values.children_count()[1] == -1
     assert values.parent().is_missing.tolist() == [False, True, False]
     assert [None if row is None else len(row) for row in values.neighbors] == [
         len(a.neighbors),
@@ -1091,8 +1093,6 @@ def test_cell_collections_reject_byte_payloads_before_numeric_iteration() -> Non
     )
     for payload in payloads:
         with pytest.raises(TypeError, match=r'payload\.decode\(\).*list/uint64 array'):
-            gm.s2_union(payload, [s2])
-        with pytest.raises(TypeError, match=r'payload\.decode\(\).*list/uint64 array'):
             gm.CellArray(payload)
         with pytest.raises(TypeError, match=r'payload\.decode\(\).*list/uint64 array'):
             gm.CellArray(payload, type=gm.S2Cell)
@@ -1116,87 +1116,50 @@ def test_geohash_numpy_docstrings_describe_its_object_identity() -> None:
     assert 'Geohash' in token_doc and 'public string identity' in token_doc
 
 
-def test_grid_set_algebra_accepts_atomic_identities_and_iterables_consistently() -> (
-    None
-):
-    cases = [
-        (
-            (gm.h3_union, gm.h3_intersection, gm.h3_difference),
-            gm.H3Cell(21.0, 52.0, resolution=5),
-            True,
-        ),
-        (
-            (gm.s2_union, gm.s2_intersection, gm.s2_difference),
-            gm.S2Cell(21.0, 52.0, level=5),
-            True,
-        ),
-        (
-            (gm.geohash_union, gm.geohash_intersection, gm.geohash_difference),
-            gm.GeohashCell('u33d'),
-            False,
-        ),
-        (
-            (gm.tile_union, gm.tile_intersection, gm.tile_difference),
-            gm.Tile(x=4, y=5, zoom=5),
-            True,
-        ),
+def test_cell_array_set_algebra_and_operators_across_all_grids() -> None:
+    cells = [
+        gm.H3Cell(21.0, 52.0, resolution=5),
+        gm.S2Cell(21.0, 52.0, level=5),
+        gm.GeohashCell('u33d'),
+        gm.Tile(x=4, y=5, zoom=5),
     ]
-    for (union_fn, intersection_fn, difference_fn), cell, has_numeric_id in cases:
-        identities = [cell, cell.token]
-        if has_numeric_id:
-            identities.append(cell.id)
-        for identity in identities:
-            assert list(union_fn(identity, identity)) == [cell]
-            assert list(intersection_fn(identity, identity)) == [cell]
-            assert list(difference_fn(identity, identity)) == []
-        assert list(union_fn((x for x in [cell]), [cell])) == [cell]
+    for cell in cells:
+        arr = gm.CellArray([cell])
+        assert list(arr.union(arr)) == [cell]
+        assert list(arr | arr) == [cell]
+        assert list(arr.intersection(arr)) == [cell]
+        assert list(arr & arr) == [cell]
+        assert list(arr.difference(arr)) == []
+        assert list(arr - arr) == []
+    # Cross-grid set ops raise GeometryError; non-CellArray raises TypeError.
+    h3_arr = gm.CellArray([cells[0]])
+    s2_arr = gm.CellArray([cells[1]])
+    with pytest.raises(gm.GeometryError, match='cell types must match'):
+        h3_arr.union(s2_arr)
+    with pytest.raises(gm.GeometryError, match='cell types must match'):
+        _ = h3_arr | s2_arr
+    with pytest.raises(TypeError):
+        h3_arr.union([cells[0]])  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
-    ('operations', 'cell'),
+    'cell',
     [
-        pytest.param(
-            (gm.h3_union, gm.h3_intersection, gm.h3_difference),
-            gm.H3Cell(21.0, 52.0, resolution=5),
-            id='h3',
-        ),
-        pytest.param(
-            (gm.s2_union, gm.s2_intersection, gm.s2_difference),
-            gm.S2Cell(21.0, 52.0, level=5),
-            id='s2',
-        ),
-        pytest.param(
-            (gm.geohash_union, gm.geohash_intersection, gm.geohash_difference),
-            gm.GeohashCell('u33d'),
-            id='geohash',
-        ),
-        pytest.param(
-            (gm.tile_union, gm.tile_intersection, gm.tile_difference),
-            gm.Tile(x=4, y=5, zoom=5),
-            id='tiles',
-        ),
+        pytest.param(gm.H3Cell(21.0, 52.0, resolution=5), id='h3'),
+        pytest.param(gm.S2Cell(21.0, 52.0, level=5), id='s2'),
+        pytest.param(gm.GeohashCell('u33d'), id='geohash'),
+        pytest.param(gm.Tile(x=4, y=5, zoom=5), id='tiles'),
     ],
 )
-def test_grid_set_algebra_skips_missing_rows_but_rejects_bare_none(
-    operations, cell
-) -> None:
-    union_fn, intersection_fn, difference_fn = operations
-    assert list(union_fn([cell, None], [None])) == [cell]
-    assert list(intersection_fn([cell, None], [cell])) == [cell]
-    assert list(difference_fn([cell, None], [None])) == [cell]
-    assert list(union_fn([cell], (value for value in [None]))) == [cell]
-    with pytest.raises(TypeError, match='empty iterable'):
-        union_fn(None, [cell])
-
-
-def test_grid_set_algebra_preserves_real_iterator_errors() -> None:
-    class BrokenIterable:
-        def __iter__(self):
-            raise RuntimeError('broken cell source')
-
-    cell = gm.H3Cell(21.0, 52.0, resolution=5)
-    with pytest.raises(RuntimeError, match='broken cell source'):
-        gm.h3_union(BrokenIterable(), cell)
+def test_cell_array_set_algebra_skips_missing_rows_and_rejects_none(cell) -> None:
+    with_missing = gm.CellArray([cell, None])
+    all_missing = gm.CellArray([None], type=type(cell))
+    present = gm.CellArray([cell])
+    assert list(with_missing.union(all_missing)) == [cell]
+    assert list(with_missing.intersection(present)) == [cell]
+    assert list(with_missing.difference(all_missing)) == [cell]
+    with pytest.raises(TypeError):
+        with_missing.union(None)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -1271,8 +1234,8 @@ def test_cells_plural_returns_cell_array_round_trip() -> None:
     tiles = gm.tile_cells([21.0, 22.0], [52.0, 52.5], zoom=12)
     assert isinstance(tiles, gm.CellArray)
     assert tiles.grid == 'tile'
-    assert tiles[0] == gm.Tile(lon=21.0, lat=52.0, zoom=12)
-    assert tiles[1] == gm.Tile(lon=22.0, lat=52.5, zoom=12)
+    assert tiles[0] == gm.Tile(21.0, 52.0, zoom=12)
+    assert tiles[1] == gm.Tile(22.0, 52.5, zoom=12)
 
 
 def test_cell_array_iteration_returns_cells_in_row_order() -> None:
@@ -1400,7 +1363,7 @@ def test_cell_set_difference_past_million_cells_is_not_capped():
     """Set algebra accepts a canonical, non-mergeable result over one million."""
     leaves = gm.CellArray([gm.Tile('')], type=gm.Tile).uncompact(11)
     left = leaves[::2]
-    result = gm.tile_difference(left, [])
+    result = left.difference(gm.CellArray([], type=gm.Tile))
 
     assert len(result) == len(left) > 1_000_000
     assert result[0] == left[0]

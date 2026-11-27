@@ -42,7 +42,9 @@ def test(output: Path) -> None:
     )
 
 
-def _regular_ngon(cx: float, cy: float, r: float, sides: int, phase: float) -> list[tuple[float, float]]:
+def _regular_ngon(
+    cx: float, cy: float, r: float, sides: int, phase: float
+) -> list[tuple[float, float]]:
     ring = [
         (
             cx + r * math.cos(phase + 2.0 * math.pi * k / sides),
@@ -93,7 +95,9 @@ def train() -> None:
         sides = 7 + (i % 9)
         shell = _regular_ngon(cx, cy, rad, sides, i * 0.31)
         poly_a_list.append(gm.Polygon(shell, crs=3857))
-        shell_b = _regular_ngon(cx + rad * 0.45, cy + rad * 0.35, rad * 0.9, sides, i * 0.17)
+        shell_b = _regular_ngon(
+            cx + rad * 0.45, cy + rad * 0.35, rad * 0.9, sides, i * 0.17
+        )
         poly_b_list.append(gm.Polygon(shell_b, crs=3857))
         if i % 3 == 0:
             hole = _regular_ngon(cx, cy, rad * 0.42, 6, 0.2)

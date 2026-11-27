@@ -67,6 +67,10 @@ UNINSPECTABLE_ALLOWLIST: dict[str, str] = {
         'GeometryError subclass created without a custom constructor; '
         'it inherits the standard ValueError-derived exception args.'
     ),
+    'RepresentabilityError': (
+        'OverflowError subclass created without a custom constructor; '
+        'it inherits the standard OverflowError exception args.'
+    ),
     'ResourceLimitError': (
         'RuntimeError subclass created without a custom constructor; '
         'it uses the standard exception args semantics.'

@@ -279,6 +279,11 @@ impl PyCrs {
     /// -------
     /// CRS
     ///
+    /// Raises
+    /// ------
+    /// CRSError
+    ///     If the CRS cannot be converted to a 2D form.
+    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm
@@ -311,6 +316,11 @@ impl PyCrs {
     /// Returns
     /// -------
     /// CRS
+    ///
+    /// Raises
+    /// ------
+    /// CRSError
+    ///     If the CRS cannot be converted to a 3D form.
     ///
     /// Examples
     /// --------

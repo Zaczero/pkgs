@@ -12,10 +12,9 @@ use crate::grid::affine_source::normalize_grid_source;
 use crate::grid::cell::{HierarchicalCell, RectGridCell};
 use crate::grid::coverer::{self, RectCoverRule};
 use crate::grid::{CoverBudgetExceeded, CoverError};
-use crate::py::cells::cell_ops::cell_array_from_keys;
-use crate::py::cells::{CellArrayError, CellRule, GridKind, PyCellArray, coverage_to_polygon};
+use crate::py::cells::{CellArrayError, CellRule, coverage_to_polygon};
 use crate::py::errors;
-use crate::py::errors::{GeometryError, InvalidGeometryError, integer_parameter_error};
+use crate::py::errors::{InvalidGeometryError, integer_parameter_error};
 use crate::{Frame, GeometryTransformFrame, PyGeometry, PyGeometryArray, Typed, crs, crs_arc};
 
 /// Cell ids in the order required by dissolve membership searches.
@@ -156,8 +155,6 @@ pub(crate) fn multipolygon_from_cell_shapes(
 pub(crate) trait RectCoverSpec {
     type Cell: RectGridCell + HierarchicalCell;
 
-    const KIND: GridKind;
-
     fn roots() -> Vec<Self::Cell>;
     fn id(cell: &Self::Cell) -> u64;
 }
@@ -171,7 +168,7 @@ pub(crate) enum GridCoverError {
     Row { row: usize, error: Box<Self> },
     Budget(CoverBudgetExceeded),
     Empty(&'static str),
-    Type,
+    Type(Option<&'static str>),
     TileLatitude(f64),
     Geographic(Box<GeographicDiagnostic>),
     H3Capacity,
@@ -225,7 +222,9 @@ fn grid_cover_error_py(error: GridCoverError) -> PyErr {
         },
         GridCoverError::Budget(error) => cover_budget_err(error),
         GridCoverError::Empty(label) => empty_coverage_err(label),
-        GridCoverError::Type => errors::geometry_type_err("expected Point geometry"),
+        GridCoverError::Type(got) => {
+            errors::geometry_type_err_with("expected Point geometry", "Point", got)
+        },
         GridCoverError::TileLatitude(lat) => InvalidGeometryError::new_err(format!(
             "latitude {lat} is outside the square Web Mercator tile grid ±85.05112878 degrees"
         )),
@@ -234,9 +233,9 @@ fn grid_cover_error_py(error: GridCoverError) -> PyErr {
             drop(diagnostic);
             error.into()
         },
-        GridCoverError::H3Capacity => {
-            GeometryError::new_err("H3 coverage traversal exceeded its representable capacity")
-        },
+        GridCoverError::H3Capacity => pyo3::exceptions::PyOverflowError::new_err(
+            "H3 coverage traversal exceeded its representable capacity",
+        ),
     }
 }
 
@@ -417,7 +416,18 @@ impl GridSourceAdmission {
     pub(crate) fn admit_point_columns(
         array: &PyGeometryArray,
     ) -> Result<(Vec<f64>, Vec<f64>), GridCoverError> {
-        let points = array.storage().point_rows().ok_or(GridCoverError::Type)?;
+        let points = array.storage().point_rows().ok_or_else(|| {
+            let got = array.row_operation().present_rows().find_map(|row| {
+                row.row()
+                    .with_shape(|shape| {
+                        let kind = shape.geometry_type();
+                        (kind != "Point").then_some(kind)
+                    })
+                    .ok()
+                    .flatten()
+            });
+            GridCoverError::Type(got)
+        })?;
         let admission = Self::new_for_array(array)?;
         let present_count = array
             .missing()
@@ -572,10 +582,10 @@ pub(crate) fn empty_coverage_err(label: &str) -> PyErr {
     InvalidGeometryError::new_err(format!("{label} coverage requires a non-empty geometry"))
 }
 
-/// Convert a covering cell-budget overflow into the Python `GeometryError`
+/// Convert a covering cell-budget overflow into the Python `ResourceLimitError`
 /// (the shared boundary mapping for every grid's `cover(...)` factory).
 pub(crate) fn cover_budget_err(err: CoverBudgetExceeded) -> PyErr {
-    integer_parameter_error(err.to_string(), "max_cells", err.limit as i64)
+    errors::resource_limit_error(err.to_string(), "output_limit", "max_cells", err.limit)
 }
 
 /// Parse the shared cover-factory `max_cells` parameter.
@@ -667,13 +677,6 @@ pub(crate) fn envelope_window_shapes(cover_shape: &Shape) -> Result<Vec<Shape>, 
 
 fn bounds_query_shape(bounds: crate::geometry::Bounds) -> crate::error::Result<Shape> {
     crate::geometry::geographic_bounds_chart(bounds, crate::geographic::GeographicFrame::crs84())
-}
-
-/// Build a `CellArray` from source cell ids through the public factory path.
-pub(crate) fn rect_cell_array_for<S: RectCoverSpec>(
-    cells: impl IntoIterator<Item = S::Cell>,
-) -> PyCellArray {
-    cell_array_from_keys(S::KIND, cells)
 }
 
 #[cfg(test)]

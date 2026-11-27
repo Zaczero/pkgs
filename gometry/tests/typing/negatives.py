@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     POINT.triangulate(method='delaunay', min_angle=10.0)  # type: ignore[call-overload]
     POINT.triangulate(method='earcut', max_area=1.0)  # type: ignore[call-overload]
     POINT.triangulate(method='not_a_method')  # type: ignore[call-overload]
-    gm.to_feature_collection(gm.Features(POINTS), properties={})  # type: ignore[arg-type]
+    gm.Features(POINTS).to_geojson(drop_epoch='yes')  # type: ignore[arg-type]
     POINTS.spatial_key(curve='zorder')  # type: ignore[arg-type]
     POINTS.sort_by_spatial_key(curve='zorder')  # type: ignore[arg-type]
 
@@ -132,15 +132,15 @@ if TYPE_CHECKING:
     gm.GeometryParts()  # type: ignore[call-arg]
     gm.ValidationReport()  # type: ignore[call-arg]
 
-    # Groups requires typed values and offsets.
-    gm.Groups()  # type: ignore[call-overload]
+    # ListArray requires typed values and offsets.
+    gm.ListArray()  # type: ignore[call-overload]
 
     gm.H3VertexArray([1.5])  # type: ignore[list-item]
     gm.H3EdgeArray([1.5])  # type: ignore[list-item]
 
     def _reject_to_pairs_for_noninteger_groups(
-        geometries: gm.Groups[gm.GeometryArray[gm.Geometry]],
-        cells: gm.Groups[gm.CellArray[gm.H3Cell]],
+        geometries: gm.ListArray[gm.GeometryArray[gm.Geometry]],
+        cells: gm.ListArray[gm.CellArray[gm.H3Cell]],
     ) -> None:
         geometries.to_pairs()  # type: ignore[misc]
         cells.to_pairs()  # type: ignore[misc]
@@ -195,7 +195,7 @@ if TYPE_CHECKING:
     POINTS.concat(other=POINTS)  # type: ignore[call-overload]
 
     def _reject_unchecked_nullable_group(
-        groups: gm.Groups[gm.GeometryArray[gm.Point | None]],
+        groups: gm.ListArray[gm.GeometryArray[gm.Point | None]],
     ) -> None:
         _ = gm.require(groups)[0].x  # type: ignore[union-attr]
 

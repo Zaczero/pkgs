@@ -3,18 +3,18 @@ use numpy::{
 };
 use pyo3::prelude::*;
 
-use super::{Arc, Groups, GroupsValues};
+use super::{ListArray, ListArrayValues, SharedSlice};
 use crate::py::numpy::{reject_masked_array, require_aligned_numpy};
 
-impl Groups {
+impl ListArray {
     pub(super) fn from_float64_csr(
         values: Vec<f64>,
         offsets: Vec<i64>,
     ) -> crate::error::Result<Self> {
         let count = super::ctor::validate_csr_offsets(&offsets, values.len())?;
         Ok(Self {
-            values: GroupsValues::Float64(Arc::from(values)),
-            offsets: Arc::from(offsets),
+            values: ListArrayValues::Float64(SharedSlice::from_vec(values)),
+            offsets: SharedSlice::from_vec(offsets),
             rows: 0..count,
             missing: None,
         })
@@ -27,13 +27,13 @@ impl Groups {
         reject_masked_array(values)?;
         let array = values.cast::<PyUntypedArray>().map_err(|_| {
             pyo3::exceptions::PyTypeError::new_err(
-                "Groups values must be an int64 or float64 ndarray, GeometryArray, or CellArray",
+                "ListArray values must be an int64 or float64 ndarray, GeometryArray, or CellArray",
             )
         })?;
         let dtype = array.dtype();
         if array.ndim() != 1 || dtype.itemsize() != 8 {
             return Err(pyo3::exceptions::PyTypeError::new_err(
-                "Groups numeric values must be a one-dimensional int64 or float64 ndarray",
+                "ListArray numeric values must be a one-dimensional int64 or float64 ndarray",
             ));
         }
         let item_count = array.len();
@@ -42,7 +42,7 @@ impl Groups {
             b'f' => b'f',
             _ => {
                 return Err(pyo3::exceptions::PyTypeError::new_err(
-                    "Groups numeric values must have int64 or float64 dtype",
+                    "ListArray numeric values must have int64 or float64 dtype",
                 ));
             },
         };
@@ -85,23 +85,23 @@ impl Groups {
     }
 
     pub(super) fn float64_row_slice(&self, row: usize) -> &[f64] {
-        let GroupsValues::Float64(values) = &self.values else {
+        let ListArrayValues::Float64(values) = &self.values else {
             unreachable!("float64 row access requires float64 backing");
         };
         values
             .get(self.row_values_window(row))
-            .expect("admitted float Groups window")
+            .expect("admitted float ListArray window")
     }
 
     pub(crate) fn first_nonfinite_numeric_row(&self) -> Option<usize> {
         match &self.values {
-            GroupsValues::Float64(_) => (0..self.rows.len()).find(|&row| {
+            ListArrayValues::Float64(_) => (0..self.rows.len()).find(|&row| {
                 !self.row_is_missing(row)
                     && !crate::geometry::column_all_finite(self.float64_row_slice(row))
             }),
-            GroupsValues::Int64(_) => None,
-            GroupsValues::Geometry(_) | GroupsValues::Cells(_) => {
-                unreachable!("numeric Groups admitted before coordinate validation")
+            ListArrayValues::Int64(_) => None,
+            ListArrayValues::Geometry(_) | ListArrayValues::Cells(_) => {
+                unreachable!("numeric ListArray admitted before coordinate validation")
             },
         }
     }
@@ -126,15 +126,15 @@ impl Groups {
             return Ok(None);
         }
         match &self.values {
-            GroupsValues::Float64(_) => Ok(Some(self.float64_row_slice(row).to_vec())),
-            GroupsValues::Int64(_) => Ok(Some(
+            ListArrayValues::Float64(_) => Ok(Some(self.float64_row_slice(row).to_vec())),
+            ListArrayValues::Int64(_) => Ok(Some(
                 self.int64_row_slice(row)
                     .iter()
                     .map(|&value| value as f64)
                     .collect(),
             )),
-            GroupsValues::Geometry(_) | GroupsValues::Cells(_) => Err(
-                pyo3::exceptions::PyTypeError::new_err("at requires numeric Groups"),
+            ListArrayValues::Geometry(_) | ListArrayValues::Cells(_) => Err(
+                pyo3::exceptions::PyTypeError::new_err("at requires numeric ListArray"),
             ),
         }
     }
@@ -146,7 +146,7 @@ impl Groups {
     pub(crate) const fn is_numeric(&self) -> bool {
         matches!(
             &self.values,
-            GroupsValues::Float64(_) | GroupsValues::Int64(_)
+            ListArrayValues::Float64(_) | ListArrayValues::Int64(_)
         )
     }
 

@@ -238,7 +238,7 @@ def _assert_crs_namespace_database_catalog_and_crs_info() -> None:
     assert any(member['code'] == '1154' for member in datum_members)
     ellipsoid = cast('dict[str, object]', geographic['ellipsoid'])
     assert ellipsoid['name'] == 'WGS 84'
-    assert ellipsoid['semi_major_metre'] == pytest.approx(6378137.0)
+    assert ellipsoid['semi_major_meter'] == pytest.approx(6378137.0)
     assert ellipsoid['inverse_flattening'] == pytest.approx(298.257223563)
     prime_meridian = cast('dict[str, object]', geographic['prime_meridian'])
     assert prime_meridian['name'] == 'Greenwich'
@@ -565,8 +565,8 @@ def test_cf_ellipsoid_descriptors_are_coherent() -> None:
     def ellipsoid_axes(mapping: dict[str, object]) -> tuple[float, float]:
         ellipsoid = cast('dict[str, object]', gm.CRS(mapping).info['ellipsoid'])
         return (
-            cast('float', ellipsoid['semi_major_metre']),
-            cast('float', ellipsoid['semi_minor_metre']),
+            cast('float', ellipsoid['semi_major_meter']),
+            cast('float', ellipsoid['semi_minor_meter']),
         )
 
     assert ellipsoid_axes({

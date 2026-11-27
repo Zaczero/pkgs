@@ -643,18 +643,21 @@ def test_source_form_oracle_matches_real_constructor_and_function_output(
     })
     assert site_contracts._parameter_row_errors(row_contract, tables) == []
 
-    groups = pkg.members['Groups']
-    assert isinstance(groups, griffe.Class)
-    rendered_groups = _render_class_reference(groups)
-    groups_contract = SimpleNamespace(
+    list_array = pkg.members['ListArray']
+    assert isinstance(list_array, griffe.Class)
+    rendered_list_array = _render_class_reference(list_array)
+    list_array_contract = SimpleNamespace(
         constructor_rows={
-            'gometry.Groups': contracts.constructor_rows['gometry.Groups']
+            'gometry.ListArray': contracts.constructor_rows['gometry.ListArray']
         }
     )
-    groups_tables = site_contracts._table_rows({
-        Path('api/geometry/coordinates.html'): rendered_groups,
+    list_array_tables = site_contracts._table_rows({
+        Path('api/geometry/coordinates.html'): rendered_list_array,
     })
-    assert site_contracts._parameter_row_errors(groups_contract, groups_tables) == []
+    assert (
+        site_contracts._parameter_row_errors(list_array_contract, list_array_tables)
+        == []
+    )
 
 
 def test_built_parameter_table_audit_checks_type_default_and_presence() -> None:
@@ -1403,7 +1406,7 @@ def test_griffe_canonicalizes_private_classes_to_public_paths(
     assert private_cell.canonical_path == 'gometry.Cell'
 
     mvt = pkg.members['_mvt']
-    for name in ('MVTLayer', 'MVTSource', 'TileFrame'):
+    for name in ('MVTLayer', 'MVTSource', 'TileBounds'):
         private = mvt.members[name]
         assert isinstance(private, griffe.Alias)
         assert private.canonical_path == f'gometry.{name}'
@@ -1611,6 +1614,7 @@ def test_exported_namedtuple_forms_match_runtime_and_construct(
         'GeometryTypeError',
         'InvalidGeometryError',
         'ParseError',
+        'RepresentabilityError',
         'ResourceLimitError',
         'TransformError',
     }
@@ -1814,34 +1818,34 @@ def test_griffe_presents_cell_token_descriptor_as_nullable_string_lists(
     assert '_CellTokenProjection' not in str(attribute.annotation)
 
 
-def test_griffe_presents_groups_descriptors_as_public_properties(
+def test_griffe_presents_list_array_descriptors_as_public_properties(
     griffe_model: griffe.Module,
 ) -> None:
     pkg = griffe_model
     geometry_array = pkg.members['GeometryArray']
-    groups = pkg.members['Groups']
+    list_array = pkg.members['ListArray']
     assert isinstance(geometry_array, griffe.Class)
-    assert isinstance(groups, griffe.Class)
+    assert isinstance(list_array, griffe.Class)
 
     parts = geometry_array.members['parts']
     assert isinstance(parts, griffe.Attribute)
     assert parts.canonical_path == 'gometry.GeometryArray.parts'
-    assert str(parts.annotation) == 'Groups[GeometryArray[Geometry] | None]'
+    assert str(parts.annotation) == 'ListArray[GeometryArray[Geometry] | None]'
     assert {'property', 'readonly'} <= parts.labels
     assert parts.docstring is not None
     assert parts.docstring.value.strip()
     assert '_GeometryArrayPartsProjection' not in str(parts.annotation)
 
-    values = groups.members['values']
+    values = list_array.members['values']
     assert isinstance(values, griffe.Attribute)
-    assert values.canonical_path == 'gometry.Groups.values'
+    assert values.canonical_path == 'gometry.ListArray.values'
     assert str(values.annotation) == (
         'np.ndarray[(Any, Any)] | GeometryArray[Any] | CellArray[Any]'
     )
     assert {'property', 'readonly'} <= values.labels
     assert values.docstring is not None
     assert values.docstring.value.strip()
-    assert '_GroupsValuesProjection' not in str(values.annotation)
+    assert '_ListArrayValuesProjection' not in str(values.annotation)
 
 
 def _public_python_function_aliases(

@@ -1,6 +1,6 @@
 use crate::GeometryError;
 use crate::py::errors;
-use crate::py::functions::geocode::PyResult;
+use crate::py::functions::location_codes::PyResult;
 
 const OLC_ALPHABET: &[u8; 20] = b"23456789CFGHJMPQRVWX";
 
@@ -370,7 +370,9 @@ pub(super) fn olc_shorten(code: &str, latitude: f64, longitude: f64) -> PyResult
             return code
                 .get(removed_digits..)
                 .map(str::to_owned)
-                .ok_or_else(|| GeometryError::new_err("invalid plus code"));
+                .ok_or_else(|| {
+                    errors::parse_error("invalid plus code", crate::error::ParseFormat::PlusCode)
+                });
         }
     }
     Ok(code)

@@ -1,5 +1,5 @@
 //! Discrete global grid `PyO3` surface — grid factories, cells, and their
-//! `CellArray`/`Groups` results. Factories derive cell keys from caller-owned
+//! `CellArray`/`ListArray` results. Factories derive cell keys from caller-owned
 //! source geometry; exact membership uses free `covers`/`contains`/`intersects`
 //! predicates.
 
@@ -9,7 +9,7 @@ use pyo3_extra::types::initialize_sequence;
 
 use crate::geometry::{Point, Shape};
 use crate::py::errors::{GeometryError, integer_parameter_error, parse_error};
-use crate::py::vectors::Groups;
+use crate::py::list_array::ListArray;
 use crate::{
     H3_MAX_RESOLUTION, PyCoordinates, PyGeometry, PyGeometryArray, PyGeometryParts, Typed,
     py_i64_required,
@@ -77,8 +77,8 @@ pub(crate) use construct::{
 pub(crate) use coverage_ops::GridCoverError;
 pub(super) use engine::grid_cover_dispatch;
 use engine::{
-    bounding_query_bounds, bounding_query_region, cell_items, coverage_to_polygon,
-    lonlat_point_geometry, rect_cells_to_polygon,
+    bounding_query_bounds, bounding_query_region, coverage_to_polygon, lonlat_point_geometry,
+    rect_cells_to_polygon,
 };
 pub(crate) use grid_kind::GridKind;
 pub(crate) use h3::{PyH3EdgeArray, PyH3VertexArray};
@@ -192,7 +192,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::add_classes!(m; PyCellArray, PyCellArrayIter);
     initialize_sequence::<PyGeometryArray>(m)?;
     initialize_sequence::<PyCellArray>(m)?;
-    initialize_sequence::<Groups>(m)?;
+    initialize_sequence::<ListArray>(m)?;
     initialize_sequence::<PyGeometryParts>(m)?;
     initialize_sequence::<PyCoordinates>(m)?;
     initialize_sequence::<PyH3VertexArray>(m)?;

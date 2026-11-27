@@ -16,7 +16,11 @@ use crate::py::support::{
 
 pub(crate) fn point_xy(shape: &Shape) -> PyResult<(f64, f64)> {
     let Shape::Point(point) = shape else {
-        return Err(errors::geometry_type_err("expected Point geometry"));
+        return Err(errors::geometry_type_err_with(
+            "expected Point geometry",
+            "Point",
+            Some(shape.geometry_type()),
+        ));
     };
     Ok((point.x, point.y))
 }
@@ -199,11 +203,11 @@ pub(crate) fn own_geometry_item(
 }
 
 pub(crate) fn parse_owned_geometry_item(
-    item: OwnedGeometryItem,
+    item: &OwnedGeometryItem,
     policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
 ) -> crate::error::Result<PyGeometry> {
     match item {
-        OwnedGeometryItem::Native(geometry) => Ok(geometry),
+        OwnedGeometryItem::Native(geometry) => Ok(geometry.clone()),
         OwnedGeometryItem::Wkb(bytes) => {
             let parsed = crate::io::parse_wkb(bytes.as_slice())?;
             let crs = crate::io::crs_from_optional_srid(parsed.srid)?.map(crate::crs_arc);
@@ -211,7 +215,7 @@ pub(crate) fn parse_owned_geometry_item(
         },
         OwnedGeometryItem::GeoJson(value) => {
             let Some((shape, frame)) = crate::coerce_geojson_geometry_value(
-                &value,
+                value,
                 GeoJsonDecodeContext::GeometryLike,
                 policy,
                 None,
@@ -249,7 +253,8 @@ fn coerce_geometry_iter<'py>(
                 });
             },
         };
-        let parsed = py.detach(move || parse_owned_geometry_item(owned, policy));
+        let parsed = py.detach(|| parse_owned_geometry_item(&owned, policy));
+        drop(owned);
         let geometry = match parsed {
             Ok(geometry) => geometry,
             Err(error) => {
@@ -292,14 +297,15 @@ where
             },
         }
     }
-    let parsed = py.detach(move || {
+    let parsed = py.detach(|| {
         let mut output = Vec::with_capacity(owned.len());
-        for (row, item) in owned.into_iter().enumerate() {
+        for (row, item) in owned.iter().enumerate() {
             let geometry = parse_owned_geometry_item(item, policy).map_err(|error| (row, error))?;
             output.push(geometry);
         }
         Ok::<_, (usize, crate::error::Error)>(output)
     });
+    drop(owned);
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err((row, error)) => {

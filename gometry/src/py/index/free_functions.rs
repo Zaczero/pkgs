@@ -41,9 +41,9 @@ use crate::py::numpy::int64_array;
 ///
 /// Returns
 /// -------
-/// int64 numpy.ndarray, Groups, or tuple
+/// int64 numpy.ndarray, ListArray, or tuple
 ///     Indices into `values` of the nearest geometries — an ``int64`` ndarray
-///     for a scalar query, CSR ``Groups`` for an array or iterable query. With
+///     for a scalar query, CSR ``ListArray`` for an array or iterable query. With
 ///     ``return_distance=True``, plain tuple field order is ``(indices,
 ///     distances)`` for a scalar query or ``(matches, distances)`` for an
 ///     array or iterable query (distances parallel to ``matches.values``).
@@ -248,7 +248,10 @@ fn join_array_pairs(
         if let IndexPredicate::Topological(topological) = predicate
             && distance.is_none()
         {
-            let geographic = index.domain()?.is_geographic();
+            let geographic = index.domain().is_geographic();
+            let mut matches = Vec::new();
+            let mut entry_scratch = Vec::new();
+            let mut bitmap_scratch = Vec::new();
             let mut rows = array.row_operation();
             for logical_row in rows.rows_with_missing(|| ()) {
                 let crate::array::ArrayRow::Present(row) = logical_row else {
@@ -257,12 +260,16 @@ fn join_array_pairs(
                 let logical = row.logical();
                 let shape = rows.prepared(row)?;
                 let query_cache = geographic.then(|| rows.frame_cache(logical));
-                let matches = index.topological_matches(
+                matches.clear();
+                index.topological_matches_append_with_scratch(
                     &shape,
                     query_cache.as_deref(),
                     topological,
                     plan.query_domain(),
                     Some(logical),
+                    &mut matches,
+                    &mut entry_scratch,
+                    &mut bitmap_scratch,
                 )?;
                 append_join_matches(&mut left_ids, &mut right_ids, logical, &matches);
             }

@@ -11,7 +11,7 @@ import pytest
 
 def test_numeric_groups_copy_values_and_preserve_csr_selection_and_pickle() -> None:
     values = np.array([0.25, 1.5, 2.75, 7.25, 8.5])
-    groups = gm.Groups(
+    groups = gm.ListArray(
         values,
         [0, 3, 3, 3, 5],
         missing=[False, True, False, False],
@@ -34,7 +34,7 @@ def test_array_routes_accept_distinct_explicit_station_groups() -> None:
         gm.LineString([(0, 0), (10, 0)]),
         gm.LineString([(20, 0), (24, 0)]),
     ])
-    result = lines.line_interpolate(gm.Groups(np.array([0, 3, 10, 1.5]), [0, 3, 4]))
+    result = lines.line_interpolate(gm.ListArray(np.array([0, 3, 10, 1.5]), [0, 3, 4]))
     assert result[0].to_wkt() == ['POINT (0 0)', 'POINT (3 0)', 'POINT (10 0)']
     assert result[1].to_wkt() == ['POINT (21.5 0)']
 
@@ -48,7 +48,7 @@ def test_ragged_stations_follow_nullable_gathered_routes_and_empty_alignment() -
         gm.LineString([(40, 0), (50, 0)]),
     ])[::-1]
     groups = routes.line_interpolate(
-        gm.Groups(
+        gm.ListArray(
             np.array([1, 3, 2, 0, 10], dtype=np.int64),
             [0, 0, 0, 2, 3, 5],
             missing=[True, False, False, False, False],
@@ -69,7 +69,7 @@ def test_ragged_normalized_stations_preserve_zm_and_frame() -> None:
         crs=3857,
     )
     result = routes.line_interpolate(
-        gm.Groups(np.array([0.25, 0.75, 0.5]), [0, 2, 3]), normalized=True
+        gm.ListArray(np.array([0.25, 0.75, 0.5]), [0, 2, 3]), normalized=True
     )
     assert result.values.crs == routes.crs
     assert result[0].to_wkt() == [
@@ -82,7 +82,7 @@ def test_ragged_normalized_stations_preserve_zm_and_frame() -> None:
 def test_ragged_m_stations_share_scalar_interpolation_rules() -> None:
     route = gm.from_wkt('LINESTRING ZM (0 0 10 100, 10 0 20 200)')
     result = gm.GeometryArray([route, route]).line_interpolate(
-        gm.Groups(np.array([125, 175, 150], dtype=np.int64), [0, 2, 3]), basis='m'
+        gm.ListArray(np.array([125, 175, 150], dtype=np.int64), [0, 2, 3]), basis='m'
     )
     assert result[0].to_wkt() == [
         'POINT ZM (2.5 0 12.5 125)',
@@ -103,9 +103,9 @@ def test_explicit_scalar_list_and_row_aligned_numeric_at_keep_their_meaning() ->
 def test_empty_station_rank_is_explicit_and_does_not_change_result_types() -> None:
     routes = gm.GeometryArray([])
     flat = routes.line_interpolate([])
-    grouped = routes.line_interpolate(gm.Groups(np.array([], dtype=np.float64), [0]))
+    grouped = routes.line_interpolate(gm.ListArray(np.array([], dtype=np.float64), [0]))
     assert isinstance(flat, gm.GeometryArray)
-    assert isinstance(grouped, gm.Groups)
+    assert isinstance(grouped, gm.ListArray)
     assert len(flat) == 0
     assert len(grouped) == 0
 
@@ -113,11 +113,11 @@ def test_empty_station_rank_is_explicit_and_does_not_change_result_types() -> No
 def test_ragged_station_validation_names_shape_and_row_errors() -> None:
     routes = gm.GeometryArray([gm.LineString([(0, 0), (10, 0)])])
     with pytest.raises(gm.GeometryError, match='1 groups'):
-        routes.line_interpolate(gm.Groups(np.array([], dtype=np.float64), [0, 0, 0]))
+        routes.line_interpolate(gm.ListArray(np.array([], dtype=np.float64), [0, 0, 0]))
     with pytest.raises(gm.GeometryError, match='finite') as caught:
-        routes.line_interpolate(gm.Groups(np.array([float('nan')]), [0, 1]))
+        routes.line_interpolate(gm.ListArray(np.array([float('nan')]), [0, 1]))
     assert any('0' in note for note in caught.value.__notes__)
     with pytest.raises(gm.GeometryError, match='normalized'):
         routes.line_interpolate(
-            gm.Groups(np.array([0.5]), [0, 1]), basis='m', normalized=True
+            gm.ListArray(np.array([0.5]), [0, 1]), basis='m', normalized=True
         )

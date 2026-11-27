@@ -35,6 +35,11 @@ pub(crate) fn crs_authorities(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types:
 /// -------
 /// list of str
 ///
+/// Raises
+/// ------
+/// CRSError
+///     If ``authority`` or ``kind`` is invalid.
+///
 /// Examples
 /// --------
 /// >>> import gometry as gm
@@ -96,6 +101,12 @@ pub(crate) fn crs_non_deprecated(
 /// Returns
 /// -------
 /// list of CrsCatalogInfo
+///
+/// Raises
+/// ------
+/// CRSError
+///     If ``name``, ``authority``, ``kind``, ``area_of_interest``, or
+///     ``limit`` is invalid.
 ///
 /// Examples
 /// --------
@@ -194,6 +205,11 @@ pub(crate) fn crs_catalog(
 /// Returns
 /// -------
 /// list of CrsCatalogInfo
+///
+/// Raises
+/// ------
+/// CRSError
+///     If ``area_of_interest`` is invalid.
 ///
 /// Examples
 /// --------

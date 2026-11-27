@@ -51,8 +51,8 @@ def test_transform_engine_reports_degraded_proj_directly() -> None:
 
     for source, target in ((4267, 4326), (4326, 3857)):
         gm.crs_clear_cache()
-        empty = gm.crs_transform(source, target, [], [])
-        assert empty.shape == (0, 2)
+        empty_x, empty_y = gm.crs_transform(source, target, [], [])
+        assert empty_x.shape == empty_y.shape == (0,)
         no_execution = gm.crs_cache_info()
         assert no_execution['last_transform_engine'] is None
         assert no_execution['transform_invocations'] == 0
@@ -361,8 +361,8 @@ def test_empty_transform_after_degradation_does_not_warn() -> None:
     _warning_for(-104.0, 40.0)
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter('always')
-        result = gm.crs_transform(4267, 4326, [], [])
-    assert result.shape == (0, 2)
+        result_x, result_y = gm.crs_transform(4267, 4326, [], [])
+    assert result_x.shape == result_y.shape == (0,)
     assert not [item for item in seen if item.category is gm.AccuracyWarning]
 
 

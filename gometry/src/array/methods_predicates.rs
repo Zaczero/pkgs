@@ -103,6 +103,17 @@ impl PyGeometryArray {
     /// object
     ///     A GeoArrow-compatible array.
     ///
+    /// Raises
+    /// ------
+    /// ModuleNotFoundError
+    ///     If PyArrow is not installed.
+    /// GeometryError
+    ///     If ``encoding`` is invalid.
+    /// CRSError
+    ///     If CRS metadata cannot be serialized for Arrow export.
+    /// InvalidGeometryError
+    ///     If a geographic geometry has coordinates outside its CRS domain.
+    ///
     /// See Also
     /// --------
     /// from_arrow : Decode a GeoArrow array into a ``GeometryArray``.

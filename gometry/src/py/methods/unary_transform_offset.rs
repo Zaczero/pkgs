@@ -1,6 +1,9 @@
 use crate::dispatch::{MetricOp, kernels};
 use crate::geometry::DEFAULT_MITER_LIMIT;
-use crate::py::errors::GeometryError;
+use crate::py::errors::{
+    GeometryError, note_array_geometry_type_got, note_scalar_geometry_type_got,
+};
+use crate::py::list_array::ListArray;
 use crate::py::methods::unary_transform_methods::{
     Bound, BufferCapStyle, BufferJoinStyle, BufferSide, DefaultedF64Input, DefaultedI64Input,
     DistanceUnit, F64Param, GridOrigin, NavigationPath, PyAny, PyGeometry, PyGeometryArray,
@@ -8,7 +11,6 @@ use crate::py::methods::unary_transform_methods::{
     pymethods, validate_buffer_miter_limit, validate_densify_fraction, validate_max_segment_length,
     validate_quadrant_segments, validate_smooth_iterations,
 };
-use crate::py::vectors::Groups;
 
 fn validate_segmentize_units(
     fraction: bool,
@@ -71,6 +73,7 @@ impl PyGeometry {
                 )
             }
         )
+        .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
 
     #[doc = doc_offset_curve!(scalar)]
@@ -109,6 +112,7 @@ impl PyGeometry {
                 )
             }
         )
+        .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
 
     #[doc = doc_simplify!(scalar)]
@@ -298,8 +302,9 @@ impl PyGeometryArray {
         distance.ensure_finite("distance")?;
         let quadrant_segments = validate_quadrant_segments(quadrant_segments)?;
         let miter_limit = validate_buffer_miter_limit(miter_limit)?;
-        if let Some(result) =
-            self.buffer_points_unary_packed(py, &distance, quadrant_segments, side, unit)?
+        if let Some(result) = self
+            .buffer_points_unary_packed(py, &distance, quadrant_segments, side, unit)
+            .map_err(|err| note_array_geometry_type_got(err, self))?
         {
             return Ok(result);
         }
@@ -323,6 +328,7 @@ impl PyGeometryArray {
                 )
             },
         )
+        .map_err(|err| note_array_geometry_type_got(err, self))
     }
 
     #[doc = doc_offset_curve!(array)]
@@ -361,6 +367,7 @@ impl PyGeometryArray {
                 )
             },
         )
+        .map_err(|err| note_array_geometry_type_got(err, self))
     }
 
     #[doc = doc_simplify!(array)]
@@ -552,7 +559,7 @@ impl PyGeometryArray {
         &self,
         py: Python<'_>,
         #[pyo3(from_py_with = crate::strict_i64)] max_vertices: i64,
-    ) -> PyResult<Groups> {
+    ) -> PyResult<ListArray> {
         self.subdivide_rows(py, max_vertices)
     }
 }

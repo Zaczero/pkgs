@@ -122,7 +122,10 @@ impl PySpatialIndex {
         let cover = index_envelopes(geometry.shape.shape(), bounds, domain)?;
         let non_prunable_live =
             usize::from(geodesic_domain_invalid(geometry.shape.shape(), domain));
-        let adopt_frame = self.metadata.is_none().then(|| geometry.frame.clone());
+        let adopt_frame = self
+            .metadata
+            .is_none()
+            .then(|| (geometry.frame.clone(), domain));
         let mut entry_counts = [0_usize; 1];
         let mut entries = Vec::with_capacity(cover.entries().len());
         let idx = self.rows.next_handle;
@@ -156,7 +159,6 @@ impl PySpatialIndex {
         if let Some(frame) = &frame {
             self.check_insert_frame(frame)?;
         }
-        let adopt_frame = self.metadata.is_none().then(|| frame.clone()).flatten();
         let start = self.rows.next_handle;
         super::checked_index_handle_end(start, items.len())?;
         let mut entries = Vec::with_capacity(items.len());
@@ -167,6 +169,11 @@ impl PySpatialIndex {
                 .or(self.metadata.as_ref())
                 .expect("non-empty batch has a frame"),
         )?;
+        let adopt_frame = self
+            .metadata
+            .is_none()
+            .then(|| frame.map(|f| (f, domain)))
+            .flatten();
         let mut non_prunable_live = 0_usize;
         for (offset, geometry) in items.iter().enumerate() {
             let bounds = geometry
@@ -209,13 +216,16 @@ impl PySpatialIndex {
             ));
         }
         self.check_insert_frame(&array.frame)?;
-        let adopt_frame = self.metadata.is_none().then(|| array.frame.clone());
         let start = self.rows.next_handle;
         super::checked_index_handle_end(start, len)?;
         let mut entries = Vec::with_capacity(len);
         let mut items = Vec::with_capacity(len);
         let mut entry_counts = Vec::with_capacity(len);
         let domain = crate::geometry::topology_domain(&array.frame)?;
+        let adopt_frame = self
+            .metadata
+            .is_none()
+            .then(|| (array.frame.clone(), domain));
         let mut non_prunable_live = 0_usize;
         for (offset, row) in array.storage().iter_rows().enumerate() {
             let bounds = row
@@ -260,7 +270,7 @@ impl PySpatialIndex {
         entries: &[IndexEntry],
         entry_counts: &[usize],
         non_prunable_live: usize,
-        adopt_frame: Option<Frame>,
+        adopt_frame: Option<(Frame, crate::geometry::TopologyDomain)>,
     ) -> Result<Vec<usize>> {
         let start = self.rows.next_handle;
         let count = items.len();
@@ -286,7 +296,7 @@ impl PySpatialIndex {
         entries: &[IndexEntry],
         entry_counts: &[usize],
         non_prunable_live: usize,
-        adopt_frame: Option<Frame>,
+        adopt_frame: Option<(Frame, crate::geometry::TopologyDomain)>,
         total_rows: usize,
     ) -> Result<usize> {
         let start = self.rows.next_handle;
@@ -301,8 +311,9 @@ impl PySpatialIndex {
         );
         let prepared = self.overflow.prepare_insert(entries, total_rows)?;
         self.rows.reserve_insert(count);
-        if let Some(frame) = adopt_frame {
+        if let Some((frame, domain)) = adopt_frame {
             self.metadata = Some(frame);
+            self.cached_domain = domain;
         }
         for (offset, (geometry, entry_count)) in items
             .into_iter()
@@ -328,7 +339,7 @@ impl PySpatialIndex {
         let non_prunable = if self.non_prunable_live == 0 {
             false
         } else {
-            let domain = self.domain()?;
+            let domain = self.domain();
             let mut rows = self.rows.operation();
             rows.row(handle)?
                 .with_shape(|shape| geodesic_domain_invalid(shape, domain))?

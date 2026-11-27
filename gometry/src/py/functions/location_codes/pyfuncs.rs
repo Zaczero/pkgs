@@ -3,13 +3,13 @@ use pyo3::types::PyTuple;
 use crate::crs::frame::WGS84_LONLAT;
 use crate::geographic::lonlat as geographic;
 use crate::py::errors;
-use crate::py::functions::geocode::pluscode::{
+use crate::py::functions::location_codes::pluscode::{
     olc_decode, olc_encode, olc_recover, olc_require_full, olc_shorten, validate_pluscode_length,
 };
-use crate::py::functions::geocode::shortlink::{
+use crate::py::functions::location_codes::shortlink::{
     SHORTLINK_MAX_ZOOM, shortlink_decode, shortlink_encode,
 };
-use crate::py::functions::geocode::{
+use crate::py::functions::location_codes::{
     Bound, CodeInput, IntoPyObject as _, Py, PyAny, PyErr, PyResult, Python, pyfunction,
 };
 use crate::py::numpy::{float64_array, int64_array};
@@ -40,7 +40,20 @@ fn geocode_array_codes(
     let points = match lonlat_points(array) {
         Ok(points) => points,
         Err(LonLatPointsError::Type) => {
-            return Err(errors::geometry_type_err("expected Point geometry"));
+            let got = array.row_operation().present_rows().find_map(|row| {
+                row.row()
+                    .with_shape(|shape| {
+                        let kind = shape.geometry_type();
+                        (kind != "Point").then_some(kind)
+                    })
+                    .ok()
+                    .flatten()
+            });
+            return Err(errors::geometry_type_err_with(
+                "expected Point geometry",
+                "Point",
+                got,
+            ));
         },
         Err(LonLatPointsError::Setup(error)) => return Err(error.into()),
         Err(LonLatPointsError::Row(row, error)) => {

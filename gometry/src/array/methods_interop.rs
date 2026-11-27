@@ -21,6 +21,11 @@ impl PyGeometryArray {
     /// object
     ///     A pandas Series sharing this geometry array.
     ///
+    /// Raises
+    /// ------
+    /// ModuleNotFoundError
+    ///     If pandas is not installed.
+    ///
     /// Examples
     /// --------
     /// >>> import gometry as gm

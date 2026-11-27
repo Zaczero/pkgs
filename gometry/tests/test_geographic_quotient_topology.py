@@ -1178,7 +1178,7 @@ def test_t2_array_and_group_reduction_preserve_support_crs_and_lenient_axes(
         assert gm.equals(geometry, band)
 
     groups = gathered.polygonize()
-    assert isinstance(groups, gm.Groups)
+    assert isinstance(groups, gm.ListArray)
     assert groups.offsets[0] == 0
     assert groups.offsets[1] > groups.offsets[0]
     assert groups.offsets[2] == groups.offsets[1]
@@ -1478,7 +1478,7 @@ def test_t2_generated_equator_crossing_cap_closes_only_its_selected_pole(
     for geometry in (result, split, reimported, reused):
         assert geometry.geometry_type in ('Polygon', 'MultiPolygon')
         assert geometry.is_valid
-        assert geometry.validate().valid
+        assert geometry.validate().is_valid
         assert geometry.area == pytest.approx(reference.area, rel=1e-14)
         assert geometry.length == pytest.approx(reference.length, rel=1e-14)
         _assert_t2_boundary_omits_pole_and_identification_traces(geometry)
@@ -1512,7 +1512,7 @@ def test_t2_reimported_strip_preserves_support_and_metrics() -> None:
 
     for geometry in (strip, reimported, split):
         assert geometry.is_valid
-        assert geometry.validate().valid
+        assert geometry.validate().is_valid
         assert gm.contains(geometry, gm.Point(0, -5, crs=4326))
         assert gm.contains(geometry, gm.Point(0, 20, crs=4326))
         assert not gm.contains(geometry, gm.Point(50, 0, crs=4326))

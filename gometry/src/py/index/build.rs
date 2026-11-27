@@ -25,6 +25,7 @@ struct IndexScan {
     entries: Vec<IndexEntry>,
     live_handles: LiveHandles,
     non_prunable_live: usize,
+    domain: TopologyDomain,
 }
 
 /// Build over sparse input rows. ``None`` rows consume an input handle without
@@ -77,6 +78,7 @@ fn scan_spatial_index_rows<'a>(
         entries,
         live_handles,
         non_prunable_live,
+        domain,
     })
 }
 
@@ -102,6 +104,7 @@ fn finish_spatial_index(
         overflow: StaticStrForest::new(),
         mutation_gen: 0,
         metadata,
+        cached_domain: scan.domain,
         non_prunable_live: scan.non_prunable_live,
     })
 }
@@ -212,6 +215,7 @@ pub(crate) fn packed_spatial_index(array: &PyGeometryArray) -> Result<Option<PyS
         overflow: StaticStrForest::new(),
         mutation_gen: 0,
         metadata,
+        cached_domain: domain,
         non_prunable_live,
     }))
 }
@@ -375,6 +379,7 @@ pub(crate) fn restore_spatial_index(
         overflow: StaticStrForest::new(),
         mutation_gen: 0,
         metadata,
+        cached_domain: domain,
         non_prunable_live,
     })
 }

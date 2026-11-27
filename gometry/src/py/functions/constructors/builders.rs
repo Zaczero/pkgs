@@ -3,7 +3,7 @@ use crate::geometry::{
     Bounds, CoordSeqBuilder, HasM, HasZ, MOrdinate, MultiLineString, MultiMember, MultiPoint,
     MultiPolygon, ZOrdinate, geographic_bounds_to_shape,
 };
-use crate::py::errors::geometry_type_err;
+use crate::py::errors::geometry_type_err_with;
 use crate::py::functions::constructors::{
     Bound, CoordSeq, CoordinateAxes, Crs, Frame, FrameAdoption, GeometryKind, InvalidGeometryError,
     LineSeq, Point, Polygon, PyAny, PyAnyMethods as _, PyErr, PyGeometry, PyGeometryArray,

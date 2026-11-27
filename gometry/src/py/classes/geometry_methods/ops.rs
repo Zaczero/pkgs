@@ -13,6 +13,7 @@ use crate::geometry::storage::replacement::{CoordinateReplacement, replace_shape
 use crate::py::classes::geometry_methods::{
     Bound, InvalidGeometryError, Py, PyAny, PyAnyMethods as _, PyGeometry, PyResult, Python, Typed,
 };
+use crate::py::errors::note_scalar_geometry_type_got;
 use crate::py::support;
 use crate::py::support::VoronoiOutput;
 use crate::{
@@ -514,13 +515,19 @@ impl PyGeometry {
             splitter.epoch(),
             "split",
         )?;
+        let splitter_points = splitter
+            .shape
+            .shape()
+            .splitter_points()
+            .map_err(|err| note_scalar_geometry_type_got(err.into(), splitter))?;
         Self::split_shape_detached(
             py,
             Arc::clone(&self.shape),
-            splitter.shape.shape().splitter_points()?,
+            splitter_points,
             self.frame.clone(),
             tolerance,
         )
+        .map_err(|err| note_scalar_geometry_type_got(err, self))
     }
 
     pub(crate) fn extremes_impl(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {

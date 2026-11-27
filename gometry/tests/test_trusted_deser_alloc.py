@@ -246,8 +246,8 @@ def test_forged_valid_recomputed_false():
     with pytest.raises(TypeError):
         _lib._unpickle_validation_report_v1(bad, None)  # type: ignore[call-arg]
     report = _lib._unpickle_validation_report_v1(bad)
-    assert report.valid is False
-    assert report.valid == bad.is_valid
+    assert report.is_valid is False
+    assert report.is_valid == bad.is_valid
 
 
 def test_forged_nonfinite_diagnostic_not_accepted():
@@ -259,7 +259,7 @@ def test_forged_nonfinite_diagnostic_not_accepted():
             ('forged', (float('nan'), float('inf')), 'not-a-path'),
         )
     report = _lib._unpickle_validation_report_v1(gm.Point(0, 0))
-    assert report.valid is True
+    assert report.is_valid is True
     assert report.location is None
 
 
@@ -269,7 +269,7 @@ def test_validation_report_pickle_roundtrip():
     for geom in (good, bad):
         report = geom.validate()
         out = pickle.loads(pickle.dumps(report))
-        assert out.valid == report.valid == geom.is_valid
+        assert out.is_valid == report.is_valid == geom.is_valid
         assert out.reason == report.reason
 
 

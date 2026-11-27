@@ -12,7 +12,7 @@ use crate::py::cells::coverage_ops::{
 use crate::py::cells::s2::parse::S2LevelBudget;
 use crate::py::cells::s2::{
     PyS2Cell, cell_pole_side, parse_s2_adaptive_budget, parse_s2_fixed_budget, register,
-    s2_boundary_geometry, s2_cell_array, s2_cell_id,
+    s2_boundary_geometry,
 };
 use crate::py::cells::{
     Bound, CellArrayError, CellRule, GeometryError, GridKind, Py, PyAny, PyCellArray, PyResult,
@@ -190,41 +190,6 @@ fn bounding_cell_result(cell: Option<CellId>) -> PyResult<PyS2Cell> {
     })
 }
 
-grid_free_functions! {
-    @set_algebra {
-        cell_set_arg: s2_cell_set_arg,
-        cell_type: CellId,
-        label: "S2",
-        cell_doc: "S2Cell",
-        item_doc: "S2Cell, int, str, or iterable of those with missing values skipped",
-        contract_doc: "",
-        parse_error_doc: "If an id or token is not a valid S2 cell.",
-        parse_cell: s2_cell_id,
-        array: |cells| s2_cell_array(cells),
-        union: s2_union,
-        intersection: s2_intersection,
-        difference: s2_difference,
-        example_union: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cells = [cell for cell in gm.s2_cover(p, level=12) if cell is not None]
->>> len(gm.s2_union(cells, cells))
-1
-",
-        example_intersection: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cells = [cell for cell in gm.s2_cover(p, level=12) if cell is not None]
->>> len(gm.s2_intersection(cells, cells))
-1
-",
-        example_difference: r">>> import gometry as gm
->>> p = gm.Point(-122.4194, 37.7749, crs=4326)
->>> cells = [cell for cell in gm.s2_cover(p, level=12) if cell is not None]
->>> len(gm.s2_difference(cells, []))
-1
-",
-    }
-}
-
 /// Dissolve a slice of S2 cells into one outline geometry — the shared engine
 /// behind `CellArray.to_polygon`.
 ///
@@ -349,7 +314,7 @@ impl GridDissolver for S2Dissolver {
 ///
 /// Returns
 /// -------
-/// CellArray or Groups of CellArray
+/// CellArray or ListArray of CellArray
 ///     A scalar returns its coverage; an array returns one cell group per row.
 ///
 /// Raises

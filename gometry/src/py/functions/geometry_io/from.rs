@@ -107,7 +107,7 @@ pub(crate) fn from_wkt(
             parsed_epoch,
             "WKT import",
             "EWKT SRID",
-            |text| text.map(|text| parse_wkt_stream_row(&text)).transpose(),
+            |text| text.as_ref().map(parse_wkt_stream_row).transpose(),
         )?;
         return Ok(array.into_pyobject(py)?.unbind().into());
     }
@@ -124,7 +124,7 @@ pub(crate) fn from_wkt(
                 .map_err(|_| error())?
                 .extract::<PyBackedStr>()
         },
-        |text| parse_wkt_stream_row(&text),
+        parse_wkt_stream_row,
     )?;
     Ok(array.into_pyobject(py)?.unbind().into())
 }
@@ -235,13 +235,14 @@ pub(crate) fn from_wkb(
             "WKB import",
             "EWKB SRID",
             |data| {
-                data.map(|data| {
-                    io::parse_wkb(data.as_slice()).map(|parsed| StreamedSridRow {
-                        shape: parsed.shape,
-                        srid: parsed.srid,
+                data.as_ref()
+                    .map(|data| {
+                        io::parse_wkb(data.as_slice()).map(|parsed| StreamedSridRow {
+                            shape: parsed.shape,
+                            srid: parsed.srid,
+                        })
                     })
-                })
-                .transpose()
+                    .transpose()
             },
         )?;
         return Ok(array.into_pyobject(py)?.unbind().into());

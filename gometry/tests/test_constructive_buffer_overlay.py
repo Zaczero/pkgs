@@ -810,11 +810,11 @@ def test_snap_to_grid_repair_guarantees_validity() -> None:
 
 def test_repair_strips_antennas_and_splits_pinches() -> None:
     spike = gm.from_wkt('POLYGON ((5 1, 2 2, 1 4, 5 1, 3 2, 5 1))')
-    repaired = spike.repair()
+    repaired = spike.make_valid()
     assert repaired.is_valid
     assert repaired.normalize().to_wkt() == 'POLYGON ((1 4, 2 2, 5 1, 1 4))'
     pinched = gm.from_wkt('POLYGON ((1 3, 2 1, 2 2, 3 3, 2 1, 4 4, 1 3))')
-    repaired = pinched.repair()
+    repaired = pinched.make_valid()
     assert repaired.is_valid
     assert repaired.to_wkt() == 'POLYGON ((1 3, 2 1, 4 4, 1 3), (2 1, 2 2, 3 3, 2 1))'
 
@@ -823,7 +823,7 @@ def test_repair_nodes_crossings_canonically() -> None:
     bowtie = gm.from_wkt(
         'POLYGON ((1.2967700716400383 1.1716548052334819, 4.978224177552314 2.35131753761224, 4.182307256371944 2.3817660434966745, 3.19534070272081 0.7530821201176197, 1.2967700716400383 1.1716548052334819))'
     )
-    repaired = bowtie.repair()
+    repaired = bowtie.make_valid()
     assert repaired.is_valid
     coords = [
         (3.4686264044857955, 2.6965698344637157),

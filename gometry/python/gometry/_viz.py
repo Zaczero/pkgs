@@ -278,9 +278,13 @@ def explore(
         If lonboard is not installed.
     TypeError
         If ``values`` is not a ``Geometry``, ``GeometryArray``, or ``Features``,
-        or if ``attributes`` is supplied with ``Features``.
+        or if ``attributes`` is supplied with ``Features`` or has incompatible
+        column values.
     GeometryError
-        If the input is empty, CRS-free, or lacks finite bounds.
+        If the input is empty, CRS-free, lacks finite bounds, or has misaligned
+        or conflicting attribute columns.
+    OverflowError
+        If integer attribute values cannot fit a single Arrow integer type.
     """
     from gometry._lib import GeometryError, _FeaturePropertyColumn
     from gometry._types import Features
