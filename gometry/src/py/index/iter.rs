@@ -40,8 +40,8 @@ impl PySpatialIndexIter {
     /// OverflowError
     ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
     fn __sizeof__(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<isize> {
-        let iterator = slf.borrow();
-        let source = iterator.source.borrow(py);
+        let iterator = slf.try_borrow()?;
+        let source = iterator.source.try_borrow(py)?;
         python_sizeof(
             py,
             slf.as_any(),
@@ -50,7 +50,7 @@ impl PySpatialIndexIter {
     }
 
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<usize>> {
-        let index = self.source.borrow(py);
+        let index = self.source.try_borrow(py)?;
         if index.mutation_gen != self.generation {
             return Err(PyRuntimeError::new_err(
                 "spatial index changed during iteration",

@@ -119,7 +119,7 @@ impl GridKind {
         Ok(kind)
     }
 
-    pub(super) const fn class_name(self) -> &'static str {
+    pub(crate) const fn class_name(self) -> &'static str {
         self.meta().class_name
     }
 

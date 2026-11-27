@@ -209,5 +209,53 @@ impl PyCellArray {
     pub(crate) fn __repr__(&self) -> String {
         format!("<CellArray[{}] len={}>", self.kind().class_name(), self.len())
     }
+
+    /// Bounded HTML preview of the cell array for Jupyter notebooks.
+    ///
+    /// Renders an SVG thumbnail grid for the first 12 cells (without
+    /// materializing polygons for the rest of the array).
+    pub(crate) fn _repr_html_(&self, py: Python<'_>) -> PyResult<String> {
+        const PREVIEW: usize = 12;
+        let total = self.len();
+        let shown = total.min(PREVIEW);
+        let head = self.logical_row_range(0..shown);
+        let polygons = head.polygon(py)?;
+        let rows = polygons.row_operation();
+        let mut cells = String::new();
+        for row in rows.rows_with_missing(|| ()) {
+            let svg = match row {
+                crate::array::ArrayRow::Missing { .. } => {
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"gometry-geom\" width=\"120\" height=\"80\" viewBox=\"0 0 120 80\">\
+                     <rect x=\"1\" y=\"1\" width=\"118\" height=\"78\" rx=\"4\" fill=\"rgba(128,128,128,0.12)\" stroke=\"rgba(128,128,128,0.35)\"/>\
+                     <text x=\"60\" y=\"44\" text-anchor=\"middle\" font-size=\"13\" font-family=\"system-ui,sans-serif\" fill=\"currentColor\" opacity=\"0.65\">missing</text>\
+                     </svg>".to_owned()
+                },
+                crate::array::ArrayRow::Present(row) => {
+                    row.row().with_shape(crate::render::render_shape_svg)??
+                },
+            };
+            std::fmt::Write::write_fmt(
+                &mut cells,
+                format_args!(
+                    "<div style=\"display:inline-flex;align-items:center;justify-content:center;\
+                     margin:3px;padding:4px;border:1px solid rgba(128,128,128,0.22);\
+                     border-radius:4px;max-width:120px;max-height:120px;overflow:hidden\">{svg}</div>"
+                ),
+            )
+            .expect("writing to String cannot fail");
+        }
+        let header = crate::render::html_text_escape(&self.__repr__());
+        let suffix = if total > PREVIEW {
+            format!(" (showing first {PREVIEW})")
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "<div class=\"gometry-cell-array\" style=\"font-family:system-ui,sans-serif;font-size:13px\">\
+             <div style=\"margin-bottom:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;\
+             opacity:0.85\">{header}{suffix}</div>\
+             <div style=\"display:flex;flex-wrap:wrap;align-items:center\">{cells}</div></div>"
+        ))
+    }
 }
 }

@@ -276,3 +276,80 @@ def test_groups_repr_uses_public_row_reprs_not_rust_debug() -> None:
     int_text = repr(int_groups)
     assert int_text.startswith('ListArray([[')
     assert '{' not in int_text
+
+
+def test_jupyter_repr_across_cells_index_list_array_and_features() -> None:
+    """Every primary container and cell type provides safe, bounded HTML/SVG previews."""
+    xss = '<script>alert(1)</script><img src=x onerror=alert(2)>'
+    pt = gm.Point(21.0, 52.0, crs=4326)
+    for cell in (
+        gm.h3_cover(pt, 7)[0],
+        gm.s2_cover(pt, 10)[0],
+        gm.geohash_cover(pt, 6)[0],
+        gm.tile_cover(pt, 10)[0],
+    ):
+        svg = cell._repr_svg_()
+        html = cell._repr_html_()
+        assert svg.startswith('<svg') and '<path' in svg
+        ET.fromstring(svg)  # ruff: ignore[suspicious-xml-element-tree-usage]
+        assert 'gometry-geom-html' in html and '<svg' in html
+
+    cells = gm.h3_cover(gm.box(20.9, 52.1, 21.1, 52.3, crs=4326), 6)
+    cells_html = cells._repr_html_()
+    assert 'gometry-cell-array' in cells_html
+    assert cells_html.count('<svg') <= 12
+
+    idx = gm.SpatialIndex([gm.box(0, 0, 1, 1, crs=4326), gm.box(2, 2, 3, 3, crs=4326)])
+    idx_html = idx._repr_html_()
+    assert 'gometry-spatial-index-html' in idx_html
+    assert 'EPSG:4326' in idx_html
+
+    la = idx.candidates(gm.GeometryArray([gm.box(0, 0, 1, 1, crs=4326)]))
+    la_html = la._repr_html_()
+    assert 'gometry-list-array-html' in la_html
+    assert 'int64' in la_html
+
+    feature = gm.Feature(pt, properties={'name': xss}, id=xss)
+    feature_html = feature._repr_html_()
+    assert 'gometry-feature-html' in feature_html
+    assert '<svg' in feature_html
+    assert '<script>' not in feature_html
+    assert '<img' not in feature_html
+
+    features = gm.Features(
+        gm.GeometryArray([pt, None] * 10),
+        properties=[{'name': xss, 'v': i} for i in range(20)],
+        ids=[f'id-{i}' for i in range(20)],
+    )
+    features_html = features._repr_html_()
+    assert 'gometry-features-html' in features_html
+    assert '20 features' in features_html
+    assert 'showing first 12' in features_html
+    assert '<script>' not in features_html
+    assert '<img' not in features_html
+
+
+def test_large_polygon_svg_is_downsampled_and_valid() -> None:
+    import math
+
+    n = 50_000
+    ring = [
+        (math.cos(2.0 * math.pi * i / n), math.sin(2.0 * math.pi * i / n))
+        for i in range(n)
+    ]
+    ring.append(ring[0])
+    svg = gm.Polygon(ring)._repr_svg_()
+    assert len(svg) < 250_000
+    ET.fromstring(svg)  # ruff: ignore[suspicious-xml-element-tree-usage]
+
+
+def test_nullable_packed_envelope_preserves_missing_mask() -> None:
+    arr_line = gm.GeometryArray([None, gm.LineString([(0, 0), (1, 1)])])
+    env_line = arr_line.envelope()
+    assert env_line[0] is None
+    assert env_line.is_missing.tolist() == [True, False]
+
+    arr_poly = gm.GeometryArray([None, gm.box(0, 0, 2, 2)])
+    env_poly = arr_poly.envelope()
+    assert env_poly[0] is None
+    assert env_poly.is_missing.tolist() == [True, False]

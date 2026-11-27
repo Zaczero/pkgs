@@ -1230,6 +1230,37 @@ impl ListArray {
         true.into_py_any(py)
     }
 
+    /// Compact HTML summary card for Jupyter notebooks.
+    fn _repr_html_(&self) -> PyResult<String> {
+        let kind = match &self.values {
+            ListArrayValues::Int64(_) => "int64",
+            ListArrayValues::Float64(_) => "float64",
+            ListArrayValues::Geometry(_) => "Geometry",
+            ListArrayValues::Cells(cells) => cells.kind().class_name(),
+        };
+        let total_values = self.values_window().len();
+        let mut rows: Vec<(&str, String)> = vec![
+            ("Groups", self.rows.len().to_string()),
+            ("Value type", kind.to_owned()),
+            ("Total values", total_values.to_string()),
+        ];
+        if let Some(missing) = &self.missing {
+            let missing_count = (0..self.rows.len())
+                .filter(|&row| missing.is_missing(self.rows.start.wrapping_add(row)))
+                .count();
+            if missing_count > 0 {
+                rows.push(("Missing groups", missing_count.to_string()));
+            }
+        }
+        let preview_text = self.__repr__()?;
+        rows.push(("Preview", preview_text));
+        Ok(crate::render::render_summary_card_html(
+            "gometry-list-array-html",
+            &format!("<ListArray[{kind}] len={}>", self.rows.len()),
+            &rows,
+        ))
+    }
+
     fn __repr__(&self) -> PyResult<String> {
         match &self.values {
             ListArrayValues::Float64(_) => preview(

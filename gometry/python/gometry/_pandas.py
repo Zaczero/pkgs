@@ -19,7 +19,7 @@ from collections.abc import (  # ruff: ignore[typing-only-standard-library-impor
     Hashable,
     Sequence,
 )
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -192,6 +192,15 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
 
     def __len__(self) -> int:
         return len(self._geoms)
+
+    @overload
+    def __getitem__(self, item: int) -> Geometry | None: ...
+
+    @overload
+    def __getitem__(
+        self,
+        item: slice | BoolArray | IndexArray | Sequence[int],
+    ) -> GeometryExtensionArray: ...
 
     def __getitem__(
         self,

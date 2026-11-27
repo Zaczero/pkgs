@@ -61,6 +61,10 @@ fn svg_bounds(shape: &Shape) -> Option<Bounds> {
     .then(|| Bounds::new_raw(minx, miny, maxx, maxy))
 }
 
+/// Maximum number of vertices emitted per ring/line in an SVG preview so
+/// million-vertex geometries stay instant and lightweight in notebooks.
+const MAX_SVG_POINTS: usize = 4096;
+
 /// Render a shape to a standalone SVG document. The Y axis is flipped (so geo
 /// north points up) via a `matrix(1 0 0 -1 0 dy)` transform on a wrapping `g`.
 /// HTML grid of inline SVG previews for a geometry array.
@@ -77,28 +81,73 @@ pub(crate) fn geometry_array_svg_grid_html_masked<'a>(
         };
         write_string(
             &mut cells,
-            format_args!("<div style=\"display:inline-block;margin:2px\">{svg}</div>"),
+            format_args!(
+                "<div style=\"display:inline-flex;align-items:center;justify-content:center;\
+                 margin:3px;padding:4px;border:1px solid rgba(128,128,128,0.22);\
+                 border-radius:4px;max-width:120px;max-height:120px;overflow:hidden\">{svg}</div>"
+            ),
         );
     }
     let mut output = String::new();
     write_string(
         &mut output,
-        format_args!("<div class=\"gometry-geom-array\"><div>{n} geometries"),
+        format_args!(
+            "<div class=\"gometry-geom-array\" style=\"font-family:system-ui,sans-serif;font-size:13px\">\
+             <div style=\"margin-bottom:4px;opacity:0.85\">{n} geometries"
+        ),
     );
     if n > preview {
         write_string(&mut output, format_args!(" (showing first {preview})"));
     }
     write_string(
         &mut output,
-        format_args!("</div><div style=\"display:flex;flex-wrap:wrap\">{cells}</div></div>"),
+        format_args!(
+            "</div><div style=\"display:flex;flex-wrap:wrap;align-items:center\">{cells}</div></div>"
+        ),
     );
     Ok(output)
 }
 
+/// Compact dark/light-mode-adaptive HTML summary card for container types
+/// (`SpatialIndex`, `ListArray`, etc.).
+pub(crate) fn render_summary_card_html(
+    class_name: &str,
+    title: &str,
+    rows: &[(&str, String)],
+) -> String {
+    let mut html = String::new();
+    write_string(
+        &mut html,
+        format_args!(
+            "<div class=\"{class_name}\" style=\"font-family:system-ui,sans-serif;font-size:13px;\
+             display:inline-block;border:1px solid rgba(128,128,128,0.25);border-radius:6px;\
+             padding:8px 12px\">\
+             <div style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;\
+             font-weight:600;margin-bottom:6px\">{}</div>\
+             <table style=\"border-collapse:collapse;margin:0\">",
+            html_text_escape(title)
+        ),
+    );
+    for (label, value) in rows {
+        write_string(
+            &mut html,
+            format_args!(
+                "<tr><th style=\"text-align:left;padding:2px 10px 2px 0;opacity:0.75;\
+                 font-weight:500\">{}</th><td style=\"text-align:left;padding:2px 0;\
+                 font-family:ui-monospace,SFMono-Regular,Menlo,monospace\">{}</td></tr>",
+                html_text_escape(label),
+                html_text_escape(value),
+            ),
+        );
+    }
+    html.push_str("</table></div>");
+    html
+}
+
 fn missing_svg() -> String {
-    "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"gometry-geom\" viewBox=\"0 0 120 80\">\
-     <rect x=\"1\" y=\"1\" width=\"118\" height=\"78\" fill=\"#f7f7f7\" stroke=\"#d0d0d0\"/>\
-     <text x=\"60\" y=\"44\" text-anchor=\"middle\" font-size=\"14\" fill=\"#777\">missing</text>\
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"gometry-geom\" width=\"120\" height=\"80\" viewBox=\"0 0 120 80\">\
+     <rect x=\"1\" y=\"1\" width=\"118\" height=\"78\" rx=\"4\" fill=\"rgba(128,128,128,0.12)\" stroke=\"rgba(128,128,128,0.35)\"/>\
+     <text x=\"60\" y=\"44\" text-anchor=\"middle\" font-size=\"13\" font-family=\"system-ui,sans-serif\" fill=\"currentColor\" opacity=\"0.65\">missing</text>\
      </svg>"
         .to_owned()
 }
@@ -184,16 +233,27 @@ fn svg_path_points_local<C: Coordinates + ?Sized>(
     miny: f64,
     scale: f64,
 ) -> String {
+    let len = points.iter_coords().count();
+    let stride = if len > MAX_SVG_POINTS {
+        len / MAX_SVG_POINTS
+    } else {
+        1
+    };
     let mut output = String::new();
+    let mut started = false;
     for (i, p) in points.iter_coords().enumerate() {
+        if stride > 1 && !i.is_multiple_of(stride) && i.wrapping_add(1) != len {
+            continue;
+        }
         let (x, y) = map_xy(p.x, p.y, minx, miny, scale);
         if !x.is_finite() || !y.is_finite() {
             continue;
         }
-        let cmd = if i == 0 { 'M' } else { 'L' };
+        let cmd = if started { 'L' } else { 'M' };
+        started = true;
         write_string(&mut output, format_args!("{cmd}{x:.6} {y:.6} "));
     }
-    if close {
+    if close && started {
         output.push('Z');
     }
     output.truncate(output.trim_end().len());
@@ -213,6 +273,9 @@ fn svg_elements_local(
     let mut out = String::new();
     let circle = |out: &mut String, p: &Point| {
         let (x, y) = map_xy(p.x, p.y, minx, miny, scale);
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         write_string(
             out,
             format_args!("<circle cx=\"{x:.6}\" cy=\"{y:.6}\" r=\"{r:.6}\" fill=\"{stroke}\"/>"),

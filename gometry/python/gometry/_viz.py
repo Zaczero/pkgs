@@ -16,8 +16,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
     from lonboard import Map
 
-    from gometry._types import Features
-
 _LONBOARD_INSTALL = "install the 'gometry[viz]' extra"
 _lonboard_available: bool | None = None
 _VIZ_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -243,21 +241,21 @@ def _lonboard_viz(
 
 
 def explore(
-    values: Geometry | GeometryArray[Geometry | None] | Features,
+    values: Any,
     *,
     attributes: pa.Table | Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> Map:
-    """Build an interactive lonboard map from geometries or aligned features.
+    """Build an interactive lonboard map from geometries, cells, or aligned features.
 
     Geometries are handed to lonboard through the Arrow capsule interface.
     Reprojection, attribute assembly, and widget construction may allocate.
 
     Parameters
     ----------
-    values : Geometry, GeometryArray or Features
-        Input geometries or aligned feature data. A scalar geometry is wrapped
-        as a one-row array.
+    values : Geometry, GeometryArray, Features, Cell, or CellArray
+        Input geometries, discrete grid cells, or aligned feature data. A
+        scalar geometry or cell is wrapped as a one-row array.
     attributes : Arrow table or mapping, optional
         Aligned feature columns carried into lonboard. Feature collections
         already own their attributes and do not accept this argument.
@@ -277,16 +275,24 @@ def explore(
     ModuleNotFoundError
         If lonboard is not installed.
     TypeError
-        If ``values`` is not a ``Geometry``, ``GeometryArray``, or ``Features``,
-        or if ``attributes`` is supplied with ``Features`` or has incompatible
-        column values.
+        If ``values`` is not a ``Geometry``, ``GeometryArray``, ``Features``,
+        grid cell, or ``CellArray``, or if ``attributes`` is supplied with
+        ``Features`` or has incompatible column values.
     GeometryError
         If the input is empty, CRS-free, lacks finite bounds, or has misaligned
         or conflicting attribute columns.
     OverflowError
         If integer attribute values cannot fit a single Arrow integer type.
     """
-    from gometry._lib import GeometryError, _FeaturePropertyColumn
+    from gometry._lib import (
+        CellArray,
+        GeohashCell,
+        GeometryError,
+        H3Cell,
+        S2Cell,
+        Tile,
+        _FeaturePropertyColumn,
+    )
     from gometry._types import Features
 
     geometry_name = 'geometry'
@@ -311,8 +317,14 @@ def explore(
         arr = values
     elif isinstance(values, Geometry):
         arr = GeometryArray([values])
+    elif isinstance(values, CellArray):
+        arr = values.polygon
+    elif isinstance(values, (H3Cell, S2Cell, GeohashCell, Tile)):
+        arr = GeometryArray([values.polygon])
     else:
-        raise TypeError('explore() expects a Geometry, GeometryArray or Features')
+        raise TypeError(
+            'explore() expects a Geometry, GeometryArray, Features, Cell, or CellArray'
+        )
 
     if not _is_map_suitable(arr):
         raise GeometryError(
@@ -326,12 +338,22 @@ def explore(
     )
 
 
+_AUTO_MAP_MAX_ROWS = 100_000
+
+
 def array_repr_html(arr: GeometryArray[Geometry | None]) -> str | None:
     """Return standalone lonboard HTML, or ``None`` to fall back to SVG."""
-    if not _lonboard_importable() or not _is_map_suitable(arr):
+    if (
+        not _lonboard_importable()
+        or len(arr) > _AUTO_MAP_MAX_ROWS
+        or not _is_map_suitable(arr)
+    ):
         return None
 
-    display_arr = _array_for_map(arr)
+    try:
+        display_arr = _array_for_map(arr)
+    except (GeometryError, OverflowError, ValueError):
+        return None
     # Widget-state serialization runs in lonboard's worker pool after this call
     # returns. Materialize the Arrow object so workers do not outlive the
     # direct C-capsule handoff owned by ``display_arr``.

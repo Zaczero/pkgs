@@ -479,7 +479,13 @@ impl PyGeometryArray {
         // Packed polygons/lines: build each box from its coordinate window
         // directly — no per-row Shape view (which clones the ring coords).
         if let Some(boxes) = self.storage().envelope_box_shapes()? {
-            return Ok(Self::from_shapes(boxes, self.frame.clone())?);
+            return Ok(Self::from_result_storage(
+                Arc::new(Self::storage_from_shapes(boxes)?),
+                self.frame.clone(),
+                self.missing().cloned(),
+                StorageLayout::LogicalRows,
+                ComputedCaches::fresh(),
+            )?);
         }
         self.map_shapes_native_indexed(|shape, _| shape.envelope())
     }

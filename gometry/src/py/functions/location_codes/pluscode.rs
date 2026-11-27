@@ -60,6 +60,7 @@ fn olc_digit(value: i64) -> u8 {
 /// Reference `locationToIntegers`: clip latitude, wrap longitude, floor to
 /// the finest integer grid.
 fn olc_integers(latitude: f64, longitude: f64) -> (i64, i64) {
+    let latitude = latitude.clamp(-90.0, 90.0);
     let mut lat = (latitude * OLC_FINAL_LAT_PRECISION as f64).floor() as i64;
     lat = lat.wrapping_add(90_i64.wrapping_mul(OLC_FINAL_LAT_PRECISION));
     lat = lat.clamp(
@@ -68,6 +69,7 @@ fn olc_integers(latitude: f64, longitude: f64) -> (i64, i64) {
             .wrapping_mul(OLC_FINAL_LAT_PRECISION)
             .wrapping_sub(1),
     );
+    let longitude = longitude.rem_euclid(360.0);
     let mut lng = (longitude * OLC_FINAL_LNG_PRECISION as f64).floor() as i64;
     lng = lng.wrapping_add(180_i64.wrapping_mul(OLC_FINAL_LNG_PRECISION));
     lng = lng.rem_euclid(360_i64.wrapping_mul(OLC_FINAL_LNG_PRECISION));

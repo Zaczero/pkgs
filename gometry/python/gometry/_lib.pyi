@@ -826,6 +826,12 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         self, *, index: Literal[True]
     ) -> dict[
         str, npt.NDArray[np.float64] | np.ndarray[tuple[int], np.dtype[np.int64]]
+    ]: ...
+    @overload
+    def to_dict(
+        self, *, index: bool
+    ) -> dict[
+        str, npt.NDArray[np.float64] | np.ndarray[tuple[int], np.dtype[np.int64]]
     ]:
         """Return a dependency-free column dict — ``{'x': ndarray, 'y': ndarray, …}`` — ready
         for ``pandas``/``polars`` (``pd.DataFrame(coords.to_dict())``).
@@ -12276,6 +12282,8 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
     def __contains__(self, value: object, /) -> bool: ...
     def __eq__(self, other: object, /) -> bool: ...
     def __repr__(self) -> str: ...
+    def _repr_html_(self) -> str:
+        """Compact HTML summary card for Jupyter notebooks."""
     def __reduce__(self) -> tuple[Any, tuple[Any, ...]]: ...
     def __len__(self) -> int: ...
     def __bool__(self) -> bool: ...
@@ -12527,6 +12535,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         """
     def __repr__(self) -> str:
         """Return the bounded representation of this spatial index."""
+    def _repr_html_(self) -> str:
+        """Compact HTML summary card for Jupyter notebooks."""
     @property
     def crs(self) -> CRS | None:
         """CRS shared by the indexed geometries, or ``None`` for an unframed index.
@@ -13928,11 +13938,27 @@ class CRS:
     @overload
     def factors(
         self,
+        lon: _FloatColumn1D,
+        lat: FloatInput,
+        *,
+        radians: bool = False,
+    ) -> CrsProjectionFactorsBatch: ...
+    @overload
+    def factors(
+        self,
+        lon: FloatInput,
+        lat: _FloatColumn1D,
+        *,
+        radians: bool = False,
+    ) -> CrsProjectionFactorsBatch: ...
+    @overload
+    def factors(
+        self,
         lon: FloatInput,
         lat: FloatInput,
         *,
         radians: bool = False,
-    ) -> CrsProjectionFactorsBatch:
+    ) -> CrsProjectionFactors | CrsProjectionFactorsBatch:
         """Map-projection factors (scale, distortion, Tissot, …) at a lon/lat.
 
         For a **projected** CRS the evaluation point is geographic lon/lat on
@@ -14293,6 +14319,12 @@ class CellArray(Sequence[_CellT_co]):
         """
     def __repr__(self) -> str:
         """Return the bounded representation of this cell array."""
+    def _repr_html_(self) -> str:
+        """Bounded HTML preview of the cell array for Jupyter notebooks.
+
+        Renders an SVG thumbnail grid for the first 12 cells (without
+        materializing polygons for the rest of the array).
+        """
     def __reduce__(self) -> tuple[Any, tuple[list[int] | list[str], str, bytes | None]]:
         """Pickle support: public identities plus a mask (0=present, 1=missing)."""
     def __copy__(self) -> Self:
@@ -15956,6 +15988,10 @@ class _Cell:
         """Return the canonical cell token."""
     def __repr__(self) -> str:
         """Return the angle-bracket cell display summary."""
+    def _repr_svg_(self) -> str:
+        """Standalone SVG preview of the cell's polygon footprint for Jupyter."""
+    def _repr_html_(self) -> str:
+        """HTML preview of the cell (repr header + SVG footprint) for Jupyter."""
     @property
     def center(self) -> Point:
         """Cell center as a WGS84 ``Point`` (lon/lat).
@@ -24244,6 +24280,14 @@ def crs_transform_bounds(
 
 @overload
 def geohash_cover(
+    geom: Geometry,
+    precision: int,
+    *,
+    cell_rule: CellRule = 'overlap',
+    max_cells: int | None = 1000000,
+) -> CellArray[GeohashCell]: ...
+@overload
+def geohash_cover(
     geom: GeometryArray[Geometry] | Iterable[Geometry],
     precision: int,
     *,
@@ -24257,15 +24301,7 @@ def geohash_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[GeohashCell] | None]: ...
-@overload
-def geohash_cover(
-    geom: Geometry,
-    precision: int,
-    *,
-    cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
-) -> CellArray[GeohashCell]:
+) -> ListArray[CellArray[GeohashCell] | None]:
     """Cover a geometry with geohash cells at a fixed precision.
 
     The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
@@ -24414,6 +24450,14 @@ def geohash_bounding_cell(
 
 @overload
 def tile_cover(
+    geom: Geometry,
+    zoom: int,
+    *,
+    cell_rule: CellRule = 'overlap',
+    max_cells: int | None = 1000000,
+) -> CellArray[Tile]: ...
+@overload
+def tile_cover(
     geom: GeometryArray[Geometry] | Iterable[Geometry],
     zoom: int,
     *,
@@ -24427,15 +24471,7 @@ def tile_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[Tile] | None]: ...
-@overload
-def tile_cover(
-    geom: Geometry,
-    zoom: int,
-    *,
-    cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
-) -> CellArray[Tile]:
+) -> ListArray[CellArray[Tile] | None]:
     """Cover a geometry with Web Mercator tiles at a fixed zoom.
 
     The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
@@ -25028,6 +25064,14 @@ def osm_shortlink_location(
 
 @overload
 def h3_cover(
+    geom: Geometry,
+    resolution: int,
+    *,
+    cell_rule: CellRule = 'overlap',
+    max_cells: int | None = 1000000,
+) -> CellArray[H3Cell]: ...
+@overload
+def h3_cover(
     geom: GeometryArray[Geometry] | Iterable[Geometry],
     resolution: int,
     *,
@@ -25041,15 +25085,7 @@ def h3_cover(
     *,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[H3Cell] | None]: ...
-@overload
-def h3_cover(
-    geom: Geometry,
-    resolution: int,
-    *,
-    cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
-) -> CellArray[H3Cell]:
+) -> ListArray[CellArray[H3Cell] | None]:
     """Cover a geometry with H3 cells at ``resolution``.
 
     The result is a ``CellArray`` of cells satisfying ``cell_rule``. Keep the
@@ -25245,6 +25281,18 @@ def h3_base_cells() -> CellArray[H3Cell]:
 
 @overload
 def s2_cover(
+    geom: Geometry,
+    level: int | None = None,
+    *,
+    target_cells: int = 8,
+    min_level: int | None = None,
+    max_level: int | None = None,
+    level_mod: Literal[1, 2, 3] = 1,
+    cell_rule: CellRule = 'overlap',
+    max_cells: int | None = 1000000,
+) -> CellArray[S2Cell]: ...
+@overload
+def s2_cover(
     geom: GeometryArray[Geometry] | Iterable[Geometry],
     level: int | None = None,
     *,
@@ -25266,19 +25314,7 @@ def s2_cover(
     level_mod: Literal[1, 2, 3] = 1,
     cell_rule: CellRule = 'overlap',
     max_cells: int | None = 1000000,
-) -> ListArray[CellArray[S2Cell] | None]: ...
-@overload
-def s2_cover(
-    geom: Geometry,
-    level: int | None = None,
-    *,
-    target_cells: int = 8,
-    min_level: int | None = None,
-    max_level: int | None = None,
-    level_mod: Literal[1, 2, 3] = 1,
-    cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
-) -> CellArray[S2Cell]:
+) -> ListArray[CellArray[S2Cell] | None]:
     """Cover a geometry with fixed-level or adaptively refined S2 cells.
 
     Omit ``level`` to adapt refinement to ``target_cells`` and the optional

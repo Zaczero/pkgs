@@ -1053,6 +1053,65 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             f'properties={self.properties!r}, id={self.id!r})'
         )
 
+    def _repr_html_(self) -> str:  # ruff: ignore[bad-dunder-method-name]
+        """Return a dark/light-mode-adaptive HTML preview card for Jupyter."""
+        import html as html_lib
+
+        geom = self.geometry
+        if geom is None:
+            svg = (
+                '<svg xmlns="http://www.w3.org/2000/svg" class="gometry-geom" '
+                'width="120" height="80" viewBox="0 0 120 80">'
+                '<rect x="1" y="1" width="118" height="78" rx="4" '
+                'fill="rgba(128,128,128,0.12)" stroke="rgba(128,128,128,0.35)"/>'
+                '<text x="60" y="44" text-anchor="middle" font-size="13" '
+                'font-family="system-ui,sans-serif" fill="currentColor" opacity="0.65">'
+                'missing</text></svg>'
+            )
+            geom_header = 'None'
+        else:
+            svg = geom._repr_svg_()
+            geom_header = repr(geom)
+
+        rows: list[str] = []
+        if self.id is not None:
+            rows.append(
+                '<tr><th style="text-align:left;padding:2px 10px 2px 0;opacity:0.75;'
+                'font-weight:500">id</th>'
+                '<td style="text-align:left;padding:2px 0;'
+                f'font-family:ui-monospace,SFMono-Regular,Menlo,monospace">{html_lib.escape(repr(self.id))}</td></tr>'
+            )
+        if self.properties:
+            items = list(self.properties.items())
+            for key, value in items[:12]:
+                val_text = repr(value)
+                if len(val_text) > 80:
+                    val_text = f'{val_text[:77]}...'
+                rows.append(
+                    '<tr><th style="text-align:left;padding:2px 10px 2px 0;opacity:0.75;'
+                    f'font-weight:500">{html_lib.escape(str(key))}</th>'
+                    '<td style="text-align:left;padding:2px 0;'
+                    f'font-family:ui-monospace,SFMono-Regular,Menlo,monospace">{html_lib.escape(val_text)}</td></tr>'
+                )
+            if len(items) > 12:
+                rows.append(
+                    '<tr><td colspan="2" style="padding:2px 0;opacity:0.65">'
+                    f'... and {len(items) - 12} more properties</td></tr>'
+                )
+        table = (
+            f'<table style="border-collapse:collapse;margin-top:6px">{"".join(rows)}</table>'
+            if rows
+            else ''
+        )
+        return (
+            '<div class="gometry-feature-html" style="font-family:system-ui,sans-serif;'
+            'font-size:13px;display:inline-block;border:1px solid rgba(128,128,128,0.25);'
+            'border-radius:6px;padding:8px 12px">'
+            '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;'
+            f'font-weight:600;margin-bottom:6px">{html_lib.escape(geom_header)}</div>'
+            f'<div>{svg}</div>{table}</div>'
+        )
+
 
 def _restore_feature_v1(
     geometry: Geometry | None, properties: dict[str, Any] | None, id: FeatureId
@@ -1293,8 +1352,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             properties: Mapping[str, _FeatureInput]
             | Iterable[Mapping[str, _FeatureInput] | None]
             | None = None,
-            *,
-            ids: _FeatureIdArray,
+            ids: _FeatureIdArray = ...,
         ) -> Features[_NewFeatureG, _FeatureValue, str | int | float]: ...
 
         @overload
@@ -2295,6 +2353,88 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             ids = f'{ids[:117]}...'
         return (
             f'Features(rows={rows}, properties={properties}{suffix}, ids={ids}{suffix})'
+        )
+
+    def _repr_html_(self) -> str:  # ruff: ignore[bad-dunder-method-name]
+        """Return a bounded HTML preview table with geometry thumbnails for Jupyter."""
+        import html as html_lib
+
+        max_rows = 12
+        max_cols = 10
+        total = len(self.geometries)
+        shown = min(total, max_rows)
+        crs = self.geometries.crs
+        crs_badge = f' · {html_lib.escape(str(crs))}' if crs is not None else ''
+        suffix = f' (showing first {shown})' if total > shown else ''
+
+        head_props = [self.properties[i] for i in range(shown)]
+        head_ids = [self.ids[i] for i in range(shown)]
+        has_ids = any(item is not None for item in head_ids)
+        col_names: list[str] = []
+        seen_cols: set[str] = set()
+        for prop_row in head_props:
+            if prop_row is None:
+                continue
+            for key in prop_row:
+                if key not in seen_cols:
+                    seen_cols.add(key)
+                    col_names.append(key)
+        extra_cols = max(0, len(col_names) - max_cols)
+        visible_cols = col_names[:max_cols]
+
+        headers = ['<th>#</th>', '<th>geometry</th>']
+        if has_ids:
+            headers.append('<th>id</th>')
+        headers.extend(f'<th>{html_lib.escape(col)}</th>' for col in visible_cols)
+        if extra_cols:
+            headers.append(f'<th>+{extra_cols} more</th>')
+
+        body_rows: list[str] = []
+        for idx in range(shown):
+            geom = self.geometries[idx]
+            if geom is None:
+                geom_cell = '<span style="opacity:0.6">missing</span>'
+            else:
+                svg = geom._repr_svg_()
+                geom_cell = (
+                    '<div style="width:48px;height:36px;display:inline-flex;'
+                    'align-items:center;justify-content:center;overflow:hidden">'
+                    f'{svg}</div>'
+                )
+            cells = [f'<td style="opacity:0.65">{idx}</td>', f'<td>{geom_cell}</td>']
+            if has_ids:
+                id_val = head_ids[idx]
+                id_text = '' if id_val is None else html_lib.escape(repr(id_val))
+                cells.append(
+                    '<td style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">'
+                    f'{id_text}</td>'
+                )
+            prop_row = head_props[idx]
+            for col in visible_cols:
+                if prop_row is None or col not in prop_row:
+                    cell_text = ''
+                else:
+                    raw = repr(prop_row[col])
+                    if len(raw) > 60:
+                        raw = f'{raw[:57]}...'
+                    cell_text = html_lib.escape(raw)
+                cells.append(f'<td>{cell_text}</td>')
+            if extra_cols:
+                cells.append('<td style="opacity:0.5">…</td>')
+            body_rows.append(f'<tr>{"".join(cells)}</tr>')
+
+        table_html = (
+            '<table style="border-collapse:collapse;margin-top:4px">'
+            f'<thead><tr>{"".join(headers)}</tr></thead>'
+            f'<tbody>{"".join(body_rows)}</tbody></table>'
+            if shown > 0
+            else ''
+        )
+        return (
+            '<div class="gometry-features-html" style="font-family:system-ui,sans-serif;'
+            'font-size:13px">'
+            f'<div style="margin-bottom:4px;opacity:0.85">{total} features'
+            f'{crs_badge}{suffix}</div>{table_html}</div>'
         )
 
 

@@ -108,10 +108,11 @@ impl PyGeometryArray {
     /// storage shares one coordinate column, so its answer is a single axes
     /// read.
     fn any_present_axes(&self, carries: fn(CoordinateAxes) -> bool) -> bool {
-        if self
-            .missing()
-            .as_ref()
-            .is_some_and(|mask| mask.present_count() == 0)
+        if self.len() == 0
+            || self
+                .missing()
+                .as_ref()
+                .is_some_and(|mask| mask.present_count() == 0)
         {
             return false;
         }

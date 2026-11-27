@@ -183,8 +183,8 @@ def _native_table(
 def from_arrow(
     data: pa.Array | pa.ChunkedArray,
     *,
-    geometry: str | None = None,
-    id_column: str | EllipsisType | None = ...,
+    geometry: None = None,
+    id_column: EllipsisType = ...,
     crs: CrsInput | None = None,
     epoch: _EpochInput | None = None,
 ) -> GeometryArray[Geometry | None]: ...

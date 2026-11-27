@@ -311,6 +311,21 @@ macro_rules! grid_cell_common_pymethods {
                 grid_cell_common_pymethods!(@repr $repr, self)
             }
 
+            /// Standalone SVG preview of the cell's polygon footprint for Jupyter.
+            fn _repr_svg_(&self) -> PyResult<String> {
+                let polygon = cell_boundary(self.cell)?;
+                Ok(crate::render::render_shape_svg(&polygon.0.shape)?)
+            }
+
+            /// HTML preview of the cell (repr header + SVG footprint) for Jupyter.
+            fn _repr_html_(&self) -> PyResult<String> {
+                let polygon = cell_boundary(self.cell)?;
+                Ok(crate::render::render_shape_html(
+                    &polygon.0.shape,
+                    &self.__repr__(),
+                )?)
+            }
+
             /// Cells compare by their canonical id. Other types defer with
             /// ``NotImplemented``.
             fn __richcmp__(&self, other: &Self, op: pyo3::basic::CompareOp) -> bool {
