@@ -23,8 +23,13 @@ else:
     _run_gate = gate_test('tools/stubs/stubconfig.py')
 
     def test_pyo3stubs_gate(name: str) -> None:
-        if name in {'validity', 'pyright'} and importlib.util.find_spec('lonboard') is None:
-            pytest.skip('lonboard is unavailable on this Python version; typecheck runs on 3.14')
+        if (
+            name in {'validity', 'pyright', 'stubtest'}
+            and importlib.util.find_spec('lonboard') is None
+        ):
+            pytest.skip(
+                'lonboard is unavailable on this Python version; typecheck runs on 3.14'
+            )
         _run_gate(name)
 
     test_pyo3stubs_gate.pytestmark = _run_gate.pytestmark  # type: ignore[attr-defined]

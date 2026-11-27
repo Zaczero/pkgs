@@ -196,22 +196,28 @@ def test_fully_missing_pairwise_skips_materialization():
     The observable consequence of skipping missing-row materialization and
     cache warming: ``__sizeof__`` of a mixed receiver is bit-stable across an
     all-missing pairwise predicate. Boolean all-False alone would stay green
-    under a path that still warms every left-hand ShapeData cache — a present
-    partner on the same left grows retained size substantially, so the flat
-    all-missing result is the property under test.
+    under a path that still warms every left-hand ShapeData / geographic frame
+    cache — a present partner on the same seam-crossing geographic left grows
+    retained size substantially, so the flat all-missing result is the property
+    under test.
     """
-    # Mixed storage (heterogeneous kinds) so a present partner materializes
-    # per-row ShapeData handles; packed homogeneous columns would not.
+    # Mixed geographic storage crossing the antimeridian so a present partner
+    # warms per-row ShapeData and geographic frame caches, whereas Cartesian
+    # pairwise predicates already evaluate without warming caches.
     rows = []
     for i in range(200):
+        lat = -40.0 + (i % 80)
         if i % 2 == 0:
-            rows.append(gm.box(float(i), 0.0, float(i) + 1.0, 1.0))
+            rows.append(gm.box(179.5, lat, 180.5, lat + 0.5, crs=4326))
         else:
             rows.append(
-                gm.LineString([(float(i), 0.0), (float(i), 1.0), (float(i) + 1.0, 1.0)])
+                gm.LineString(
+                    [(179.5, lat), (180.0, lat + 0.25), (180.5, lat + 0.5)],
+                    crs=4326,
+                )
             )
     left = gm.GeometryArray(rows)
-    miss = gm.GeometryArray([None] * 200)
+    miss = gm.GeometryArray([None] * 200, crs=4326)
     before = left.__sizeof__()
     out = gm.intersects(left, miss)
     after = left.__sizeof__()
