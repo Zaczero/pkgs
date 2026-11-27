@@ -161,9 +161,9 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Get started:
-    - Quickstart: get-started/quickstart.md
-    - Installation: get-started/installation.md
-    - The mental model: get-started/mental-model.md
+    - Quickstart: quickstart.md
+    - Installation: installation.md
+    - The mental model: mental-model.md
     - Migrating:
       - migrating/index.md
       - Migration cheatsheet: migrating/cheatsheet.md
@@ -189,23 +189,23 @@ nav:
     - Mapbox Vector Tiles: ecosystem/vector-tiles.md
   - Reference:
     - api/index.md
-    - API conventions: about/design.md
+    - API conventions: api/conventions.md
     - Type definitions: api/types.md
     - Functions:
-      - Constructors & bulk factories: api/toplevel/constructors-bulk-factories.md
-      - Predicates: api/toplevel/predicates.md
-      - Measurement: api/toplevel/measurement.md
-      - Overlay & dissolve: api/toplevel/overlay-dissolve.md
-      - Constructive & validation: api/toplevel/constructive-validation.md
-      - Coverage (polygonal): api/toplevel/coverage-polygonal.md
-      - Geodesy & navigation: api/toplevel/geodesy-navigation.md
-      - Index & join: api/toplevel/index-join.md
-      - IO & interop: api/toplevel/io-interop.md
+      - Constructors & bulk factories: api/constructors.md
+      - Predicates: api/predicates.md
+      - Measurement: api/measurement.md
+      - Overlay & dissolve: api/overlay.md
+      - Constructive & validation: api/constructive.md
+      - Coverage (polygonal): api/coverage.md
+      - Geodesy & navigation: api/geodesy.md
+      - Index & join: api/join.md
+      - IO & interop: api/io.md
     - Geometry:
-      - Geometry: api/geometry/geometry.md
-      - Geometry types: api/geometry/geometry-types.md
-      - GeometryArray: api/geometry/geometryarray.md
-      - Coordinates, parts & groups: api/geometry/coordinates.md
+      - Geometry: api/geometry.md
+      - Geometry types: api/geometry-types.md
+      - GeometryArray: api/geometry-array.md
+      - Coordinates, parts & groups: api/coordinates.md
     - Features & attributes: api/features.md
     - CRS: api/crs.md
     - Grids & geocodes:
@@ -220,7 +220,7 @@ nav:
     - Results: api/results.md
     - Errors: api/errors.md
     - Optional interop: api/interop.md
-  - Benchmarks: about/benchmarks.md
+  - Benchmarks: benchmarks.md
   - About:
     - Support: about/support.md
     - Engine and concurrency: about/internals.md

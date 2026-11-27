@@ -169,3 +169,141 @@ pub(super) fn rectangle_location(x: Loc, y: Loc) -> Loc {
         Loc::Interior
     }
 }
+
+/// Exact test for whether closed segment `(a, b)` intersects closed axis-aligned
+/// rectangle `rect`. Uses exact Shewchuk `orient2d` on the four corners once the
+/// segment's bounding box overlaps `rect`.
+fn segment_intersects_rect(a: XY, b: XY, rect: Bounds) -> bool {
+    use crate::geometry::numerics::product::ExactSign;
+    use crate::geometry::tessellation::exact::orient2d;
+
+    if rect.contains_point(a) || rect.contains_point(b) {
+        return true;
+    }
+    let seg_minx = a.x.min(b.x);
+    let seg_maxx = a.x.max(b.x);
+    let seg_miny = a.y.min(b.y);
+    let seg_maxy = a.y.max(b.y);
+    if seg_maxx < rect.minx()
+        || seg_minx > rect.maxx()
+        || seg_maxy < rect.miny()
+        || seg_miny > rect.maxy()
+    {
+        return false;
+    }
+    let corners = [
+        XY::new(rect.minx(), rect.miny()),
+        XY::new(rect.maxx(), rect.miny()),
+        XY::new(rect.maxx(), rect.maxy()),
+        XY::new(rect.minx(), rect.maxy()),
+    ];
+    let first = orient2d(a, b, corners[0]);
+    if first == ExactSign::Zero {
+        return true;
+    }
+    for &corner in &corners[1..] {
+        let sign = orient2d(a, b, corner);
+        if sign != first {
+            return true;
+        }
+    }
+    false
+}
+
+fn coords_intersect_rect(coords: &impl crate::geometry::Coordinates, rect: Bounds) -> bool {
+    let count = coords.coord_count();
+    if count == 0 {
+        return false;
+    }
+    let mut prev = coords.nth_coord(0).xy();
+    if rect.contains_point(prev) {
+        return true;
+    }
+    for index in 1..count {
+        let next = coords.nth_coord(index).xy();
+        if segment_intersects_rect(prev, next, rect) {
+            return true;
+        }
+        prev = next;
+    }
+    false
+}
+
+fn ring_rect_hit(coords: &impl crate::geometry::Coordinates, rect: Bounds) -> (bool, Option<XY>) {
+    let count = coords.coord_count();
+    if count == 0 {
+        return (false, None);
+    }
+    let mut prev = coords.nth_coord(0).xy();
+    if rect.contains_point(prev) {
+        return (true, Some(prev));
+    }
+    let mut any_hit = false;
+    for index in 1..count {
+        let next = coords.nth_coord(index).xy();
+        if rect.contains_point(next) {
+            return (true, Some(next));
+        }
+        if !any_hit && segment_intersects_rect(prev, next, rect) {
+            any_hit = true;
+        }
+        prev = next;
+    }
+    (any_hit, None)
+}
+
+/// Exact Cartesian `intersects` fast path when one operand is a certified filled
+/// axis-aligned rectangle `rect` and the other is `row` (whose bounds already
+/// overlap `rect`). Returns `None` for cases that require the general DE-9IM
+/// evaluator (for example, a narrow polygon or cancelled spur piercing across
+/// `rect` with no vertex inside and all four corners outside).
+pub(crate) fn rectangle_intersects_row(rect: Bounds, row: ShapeRow<'_>) -> Option<bool> {
+    if let Some(line) = row.line_coords() {
+        return Some(coords_intersect_rect(&line, rect));
+    }
+    if let Some(mut rings) = row.polygon_rings() {
+        let shell = rings.next()?;
+        let (mut any_ring_hits, mut vertex_in_rect) = ring_rect_hit(&shell, rect);
+        if vertex_in_rect.is_none() {
+            for hole in rings {
+                let (hit, v) = ring_rect_hit(&hole, rect);
+                any_ring_hits |= hit;
+                if v.is_some() {
+                    vertex_in_rect = v;
+                    break;
+                }
+            }
+        }
+        if let Some(v) = vertex_in_rect
+            && let Ok(probe) = Point::new(v.x, v.y)
+            && cartesian_row_point_location(row, probe, false) != Loc::Exterior
+        {
+            return Some(true);
+        }
+        let corners = [
+            (rect.minx(), rect.miny()),
+            (rect.maxx(), rect.miny()),
+            (rect.maxx(), rect.maxy()),
+            (rect.minx(), rect.maxy()),
+        ];
+        let first_probe = Point::new(corners[0].0, corners[0].1).ok()?;
+        let first_loc = cartesian_row_point_location(row, first_probe, false);
+        if !any_ring_hits {
+            // No ring boundary meets the closed rectangle, so the entire
+            // rectangle lies in one connected component of R^2 \ (U rings).
+            return Some(first_loc != Loc::Exterior);
+        }
+        if first_loc != Loc::Exterior {
+            return Some(true);
+        }
+        for &(cx, cy) in &corners[1..] {
+            if let Ok(probe) = Point::new(cx, cy)
+                && cartesian_row_point_location(row, probe, false) != Loc::Exterior
+            {
+                return Some(true);
+            }
+        }
+        return None;
+    }
+    None
+}

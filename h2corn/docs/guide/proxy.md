@@ -107,7 +107,7 @@ HTTP/2 framing, while the browser-facing hop multiplexes normally.
 !!! warning "WebSockets need their own HTTP/1.1 location"
     nginx performs the HTTP/1.1 `Upgrade` handshake and does not translate it
     into the [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) extended
-    `CONNECT` that HTTP/2 requires (see [WebSockets](../websockets.md#http2-only-deployment)). An
+    `CONNECT` that HTTP/2 requires (see [WebSockets](websockets.md#http2-only-deployment)). An
     HTTP/2 upstream cannot carry this handshake. Route `/ws` over HTTP/1.1 and
     all other requests over `h2c`. HTTP/1 must remain enabled when nginx serves
     WebSockets. For WebSockets over a pure HTTP/2 upstream, use

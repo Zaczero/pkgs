@@ -1196,7 +1196,7 @@ error bound.
 
 ## See also
 
-- [The mental model](../get-started/mental-model.md) — the three operation models.
+- [The mental model](../mental-model.md) — the three operation models.
 - [Geometry](geometry.md) — construction, dimensions, and the full Z/M rules.
 - [Arrays](arrays.md) — columnar [`.area`][gometry.GeometryArray.area] / [`.length`][gometry.GeometryArray.length] and packed batch results.
 - [Constructive operations](constructive.md) — [`buffer`][gometry.Geometry.buffer], [`offset_curve`][gometry.Geometry.offset_curve] (same

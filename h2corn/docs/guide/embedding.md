@@ -10,7 +10,7 @@ The CLI (`h2corn module:app`) and the [`serve()`][h2corn.serve] function
 start the server as a top-level process. Use the [`Server`][h2corn.Server]
 class inside an existing [asyncio](https://docs.python.org/3/library/asyncio.html)
 event loop or test harness. Full signatures are in
-the [API reference](api/index.md#api-reference).
+the [API reference](../api/index.md#api-reference).
 
 ## Inside an asyncio app
 
@@ -29,7 +29,7 @@ process; `serve()` runs several through the same multi-process
 supervisor as the CLI.
 
 `Server.serve()` owns an in-process lifecycle, so it rejects a configuration
-that combines [`pid`](configuration.md#option-pid) with [`user`](configuration.md#option-user) or [`group`](configuration.md#option-group): the pidfile and privilege change
+that combines [`pid`](../configuration.md#option-pid) with [`user`](../configuration.md#option-user) or [`group`](../configuration.md#option-group): the pidfile and privilege change
 need one supervisor to own their ordering. On Unix, use
 `h2corn.serve()` or the CLI for that topology; their
 supervisor owns the pidfile and manages worker privilege changes.
@@ -73,7 +73,7 @@ plus `[::]:0`), they share one kernel-assigned port.
 Call [`shutdown()`][h2corn.Server.shutdown] from any thread or
 coroutine to request a graceful stop. It returns immediately; `serve()` owns
 the wait. Cooperative requests get up to
-[`timeout_graceful_shutdown`](configuration.md#option-timeout_graceful_shutdown)
+[`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown)
 seconds to finish, then cancellation and cleanup get the same budget again.
 
 A synchronous Python call that blocks the event-loop thread cannot be
@@ -86,7 +86,7 @@ waits for them, [`releasing`][h2corn.Server.releasing] stays true, and another
 `serve()` call made in that window raises
 `RuntimeError: this Server is still releasing a previous serve() call`.
 
-Using the `hello.py` application from the [Quickstart](quickstart.md#run-your-first-server):
+Using the `hello.py` application from the [Quickstart](../quickstart.md#run-your-first-server):
 
 ```python title="shutdown.py (requires hello.py)"
 import asyncio

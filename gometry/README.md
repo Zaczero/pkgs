@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="https://gometry.monicz.dev/">Documentation</a> ·
-  <a href="https://gometry.monicz.dev/get-started/quickstart/">Quickstart</a> ·
+  <a href="https://gometry.monicz.dev/quickstart/">Quickstart</a> ·
   <a href="https://gometry.monicz.dev/guide/">User guide</a> ·
   <a href="https://gometry.monicz.dev/api/">API reference</a> ·
   <a href="https://gometry.monicz.dev/migrating/">Migrating</a>
@@ -56,7 +56,7 @@ uv add gometry # or: pip install gometry
 ```
 
 On x86_64, wheels require an x86-64-v2 CPU (roughly 2009 or newer); arm64
-wheels target native arm64. The [installation guide](https://gometry.monicz.dev/get-started/installation/)
+wheels target native arm64. The [installation guide](https://gometry.monicz.dev/installation/)
 covers requirements and extras for Arrow, pandas, Polars, GeoPandas, and notebook maps.
 
 ## gometry in action
@@ -100,7 +100,7 @@ inconclusive.
 </picture>
 
 These are candidate queries, before exact predicate refinement.
-[See all workloads, measurements, and methodology](https://gometry.monicz.dev/about/benchmarks/).
+[See all workloads, measurements, and methodology](https://gometry.monicz.dev/benchmarks/).
 
 ## What it replaces
 

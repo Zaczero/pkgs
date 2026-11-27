@@ -180,7 +180,7 @@ fn packed_index_payload(
 }
 
 pub(crate) fn packed_spatial_index(array: &PyGeometryArray) -> Result<Option<PySpatialIndex>> {
-    if array.len() == 0 || !matches!(array.storage(), GeometryArrayStorage::Packed(_)) {
+    if array.len() == 0 {
         return Ok(None);
     }
     let total_rows = checked_index_handle_end(0, array.len())?;

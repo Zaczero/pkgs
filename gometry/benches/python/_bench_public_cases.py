@@ -1850,7 +1850,7 @@ def build_from_geojson() -> PublicCase:
     def gometry_call():
         import gometry as gm
 
-        return gm.from_geojson(text)
+        return gm.from_geojson(text, as_features=False)
 
     def competitor_call():
         import shapely

@@ -166,14 +166,14 @@ nav:
     - Quickstart: quickstart.md
     - Migrating: migrating.md
   - Guide:
-    - Guide overview: guide.md
-    - Behind a reverse proxy: deployment/proxy.md
-    - Direct TLS: deployment/tls.md
-    - Operations: deployment/operations.md
-    - Embedding: embedding.md
-    - WebSockets: websockets.md
-    - gRPC and Connect: grpc.md
-    - Troubleshooting: troubleshooting.md
+    - Guide overview: guide/index.md
+    - Behind a reverse proxy: guide/proxy.md
+    - Direct TLS: guide/tls.md
+    - Operations: guide/operations.md
+    - Embedding: guide/embedding.md
+    - WebSockets: guide/websockets.md
+    - gRPC and Connect: guide/grpc.md
+    - Troubleshooting: guide/troubleshooting.md
   - Reference:
     - Configuration: configuration.md
     - ASGI surface: asgi.md
@@ -189,10 +189,10 @@ nav:
         - Lifespan scope and messages: api/lifespan.md
   - Benchmarks: benchmarks.md
   - About:
-    - Python compatibility and wheels: compatibility.md
-    - Support: support.md
-    - FAQ: faq.md
-    - License & notices: license.md
+    - Python compatibility and wheels: about/compatibility.md
+    - Support: about/support.md
+    - FAQ: about/faq.md
+    - License & notices: about/license.md
 
 watch:
   - python/h2corn

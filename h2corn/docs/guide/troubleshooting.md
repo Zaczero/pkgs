@@ -16,7 +16,7 @@ curl --http2-prior-knowledge -v http://127.0.0.1:8000/
 
 The first requires HTTP/1.1 to be enabled; the second sends cleartext HTTP/2.
 For TLS, use `https://` with `curl --http2`. Enable
-[`--no-http1`](configuration.md#option-http1) only after the proxy uses h2c
+[`--no-http1`](../configuration.md#option-http1) only after the proxy uses h2c
 upstream. Browsers need HTTP/1.1 on a cleartext development listener.
 
 ## WebSocket 502
@@ -25,7 +25,7 @@ If ordinary requests work but WebSocket upgrades fail, check the proxy's
 upstream protocol. HTTP/1.1 `Upgrade` cannot be forwarded unchanged over
 HTTP/2; that transport needs RFC 8441 extended CONNECT.
 
-The [nginx and Caddy recipes](deployment/proxy.md#nginx) route upgrades over
+The [nginx and Caddy recipes](proxy.md#nginx) route upgrades over
 HTTP/1.1 and ordinary requests over h2c. Keep h2corn's HTTP/1.1 support enabled
 for that split route. An HTTP/2-only WebSocket route needs RFC 8441 support in
 both the client and proxy.
@@ -34,15 +34,15 @@ both the client and proxy.
 
 If the app sees the proxy address, check all three settings:
 
-- [`--proxy-headers`](configuration.md#option-proxy_headers) enables processing.
-- [`--forwarded-allow-ips`](configuration.md#option-forwarded_allow_ips) must
+- [`--proxy-headers`](../configuration.md#option-proxy_headers) enables processing.
+- [`--forwarded-allow-ips`](../configuration.md#option-forwarded_allow_ips) must
   contain the proxy's source IP or Unix-socket peer.
-- [`--forwarded-fields`](configuration.md#option-forwarded_fields) selects
+- [`--forwarded-fields`](../configuration.md#option-forwarded_fields) selects
   the fields; select `forwarded` separately for the RFC 7239 dialect.
 
 Compare the actual upstream headers and peer address with those settings.
 Do not use `*` unless every route to the listener is trusted. See
-[proxy headers](deployment/proxy.md#proxy-headers-and-proxy-protocol).
+[proxy headers](proxy.md#proxy-headers-and-proxy-protocol).
 
 ## Bind, UDS, or pidfile failure
 
@@ -54,7 +54,7 @@ ss -ltnp 'sport = :8000'
 
 For a Unix socket or pidfile, inspect its path and parent directory. Remove a
 stale socket only after confirming no live listener owns it.
-[`--uds-permissions`](configuration.md#option-uds_permissions) controls the
+[`--uds-permissions`](../configuration.md#option-uds_permissions) controls the
 socket's mode, not its parent directory.
 
 An embedded [`Server`][h2corn.Server] cannot combine `pid` with `user` or
@@ -65,12 +65,12 @@ changes.
 
 Inspect the application's lifespan traceback. It may have rejected startup,
 failed to finish dependency initialization, or exceeded a
-[lifespan timeout](configuration.md#option-timeout_lifespan_startup).
+[lifespan timeout](../configuration.md#option-timeout_lifespan_startup).
 `lifespan=on` requires support; `auto` allows an app to decline it.
 
 Use `--check-config` to distinguish configuration and TLS errors from app
 import or lifespan failures. If you increase shutdown timeouts, also update
-the service manager's [stop budget](deployment/operations.md#shutdown-budget).
+the service manager's [stop budget](operations.md#shutdown-budget).
 
 ## Crash loop
 
@@ -94,7 +94,7 @@ Behind a TLS-terminating proxy, check the HTTPS edge and h2c upstream separately
 `--no-http1` advertises only `h2`, so HTTP/1.1-only clients cannot connect.
 
 Replacing PEM files requires a restart; SIGHUP does not reload them.
-See [Direct TLS](deployment/tls.md).
+See [Direct TLS](tls.md).
 
 ## Reload changed the wrong thing
 
@@ -103,12 +103,12 @@ listeners, limits, and TLS material stay as they were at startup.
 
 Validate changed configuration with `--check-config`, then restart the
 supervisor. The development `--reload` file watcher is separate from
-[rolling SIGHUP reloads](deployment/operations.md#what-sighup-reloads).
+[rolling SIGHUP reloads](operations.md#what-sighup-reloads).
 
 ## `uvloop` is missing
 
 Install `h2corn[uvloop]` in the same environment as h2corn, or choose
-[`--loop asyncio`](configuration.md#option-loop). `--loop auto` uses uvloop
+[`--loop asyncio`](../configuration.md#option-loop). `--loop auto` uses uvloop
 when installed and otherwise uses the standard-library loop.
 Windows and some free-threaded combinations lack a usable uvloop package.
 
@@ -126,5 +126,5 @@ Use `Type=notify`, `NotifyAccess=main`, and an `ExecStart` that makes h2corn the
 main process. A shell wrapper must use `exec`. The development `--reload`
 watcher is incompatible with notify mode.
 
-See the [systemd unit example](deployment/operations.md#full-systemd-unit).
+See the [systemd unit example](operations.md#full-systemd-unit).
 Readiness notifications do not extend `TimeoutStartSec` or `TimeoutStopSec`.

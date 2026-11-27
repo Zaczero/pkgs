@@ -7,7 +7,7 @@ description: "The multi-worker supervisor: signals, rolling reload, live scaling
 The CLI and [`serve()`][h2corn.serve] run a supervised worker pool on POSIX.
 On Windows, they run one worker in the current process. To run a server inside
 an existing event loop, use [`Server`][h2corn.Server]; see
-[Embedding](../embedding.md).
+[Embedding](embedding.md).
 
 <span id="full-option-reference"></span>
 
@@ -74,7 +74,7 @@ application on several event loops in parallel:
 h2corn hello:app --loop-threads 4
 ```
 
-See [Python compatibility and wheels](../compatibility.md) for supported
+See [Python compatibility and wheels](../about/compatibility.md) for supported
 free-threaded CPython versions and wheel families. Importing h2corn does not
 silently re-enable the GIL.
 
@@ -437,7 +437,7 @@ alone does not establish it.
 Within a major release, event names and existing field types, meanings, and
 units remain stable. New events and fields may be added; consumers should
 ignore fields and events they do not use. An incompatible log change follows
-the [upgrade policy](../compatibility.md#upgrading).
+the [upgrade policy](../about/compatibility.md#upgrading).
 
 [`--access-log`](../configuration.md#option-access_log) and `--log-format` are independent — [`--no-access-log`](../configuration.md#option-access_log)
 `--log-format json` keeps the diagnostics machine-readable while dropping the

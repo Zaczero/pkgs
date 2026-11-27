@@ -62,7 +62,7 @@ ERRORS = (
 
 PAGES: tuple[Page, ...] = (
     Page(
-        'toplevel/constructors-bulk-factories',
+        'constructors',
         'Constructors & bulk factories',
         'Construct geometry values and packed coordinate columns.',
         (
@@ -77,10 +77,10 @@ PAGES: tuple[Page, ...] = (
                 'multi_polygons',
             ),
         ),
-        (('Geometry types', '../../api/geometry/geometry-types.md'),),
+        (('Geometry types', 'geometry-types.md'),),
     ),
     Page(
-        'toplevel/predicates',
+        'predicates',
         'Predicates',
         'Binary spatial relationships, coordinate probes, and DE-9IM predicates.',
         (
@@ -103,10 +103,10 @@ PAGES: tuple[Page, ...] = (
                 'within',
             ),
         ),
-        (('Predicates & relationships', '../../guide/predicates.md'),),
+        (('Predicates & relationships', '../guide/predicates.md'),),
     ),
     Page(
-        'toplevel/measurement',
+        'measurement',
         'Measurement',
         'Area, length, distance, nearest points, and similarity measures.',
         (
@@ -122,10 +122,10 @@ PAGES: tuple[Page, ...] = (
                 'shortest_line',
             ),
         ),
-        (('CRS, units & measurement', '../../guide/crs.md'),),
+        (('CRS, units & measurement', '../guide/crs.md'),),
     ),
     Page(
-        'toplevel/overlay-dissolve',
+        'overlay',
         'Overlay & dissolve',
         'Binary set operations and reductions over geometry collections.',
         (
@@ -139,10 +139,10 @@ PAGES: tuple[Page, ...] = (
                 'union_all',
             ),
         ),
-        (('Constructive operations', '../../guide/constructive.md'),),
+        (('Constructive operations', '../guide/constructive.md'),),
     ),
     Page(
-        'toplevel/constructive-validation',
+        'constructive',
         'Constructive & validation',
         'Split, snap, polygonize, and validate geometry.',
         (
@@ -154,10 +154,10 @@ PAGES: tuple[Page, ...] = (
                 'split',
             ),
         ),
-        (('Validation & repair', '../../guide/validation.md'),),
+        (('Validation & repair', '../guide/validation.md'),),
     ),
     Page(
-        'toplevel/coverage-polygonal',
+        'coverage',
         'Coverage (polygonal)',
         'Validate, clean, simplify, and union edge-sharing polygon coverages.',
         (
@@ -169,10 +169,10 @@ PAGES: tuple[Page, ...] = (
                 'coverage_union_all',
             ),
         ),
-        (('Validation & repair', '../../guide/validation.md'),),
+        (('Validation & repair', '../guide/validation.md'),),
     ),
     Page(
-        'toplevel/geodesy-navigation',
+        'geodesy',
         'Geodesy & navigation',
         'Bearings, destinations, route interpolation, and cross-track distance.',
         (
@@ -182,17 +182,17 @@ PAGES: tuple[Page, ...] = (
                 'point_between',
             ),
         ),
-        (('CRS, units & measurement', '../../guide/crs.md'),),
+        (('CRS, units & measurement', '../guide/crs.md'),),
     ),
     Page(
-        'toplevel/index-join',
+        'join',
         'Index & join',
         'Spatial joins and nearest-neighbor queries over geometry columns.',
         (section('join', 'nearest'),),
-        (('Spatial indexing & joins', '../../guide/indexing.md'),),
+        (('Spatial indexing & joins', '../guide/indexing.md'),),
     ),
     Page(
-        'toplevel/io-interop',
+        'io',
         'I/O & interop',
         'Parse external representations, export coordinates, and build GeoJSON feature records.',
         (
@@ -207,35 +207,35 @@ PAGES: tuple[Page, ...] = (
                 'to_feature_collection',
             ),
         ),
-        (('Text & binary formats', '../../ecosystem/text-formats.md'),),
+        (('Text & binary formats', '../ecosystem/text-formats.md'),),
     ),
     Page(
-        'geometry/geometry',
+        'geometry',
         'Geometry',
         'Methods and properties shared by all geometry types.',
         (section('Geometry'),),
-        (('Geometry & dimensions', '../../guide/geometry.md'),),
+        (('Geometry & dimensions', '../guide/geometry.md'),),
     ),
     Page(
-        'geometry/geometry-types',
+        'geometry-types',
         'Geometry types',
         'The seven typed geometry classes and the members unique to each type. Shared operations live on Geometry.',
         (section(*GEOMETRY_LEAVES),),
         (('Geometry', 'geometry.md'),),
     ),
     Page(
-        'geometry/geometryarray',
+        'geometry-array',
         'GeometryArray',
         'The immutable columnar geometry container, with NumPy-native results and the same operation names as Geometry.',
         (section('GeometryArray'),),
-        (('Arrays & performance', '../../guide/arrays.md'),),
+        (('Arrays & performance', '../guide/arrays.md'),),
     ),
     Page(
-        'geometry/coordinates',
+        'coordinates',
         'Coordinates, parts & groups',
         'Coordinate views, multipart views, and grouped results.',
         (section('Coordinates', 'GeometryParts', 'Groups'),),
-        (('Arrays & performance', '../../guide/arrays.md'),),
+        (('Arrays & performance', '../guide/arrays.md'),),
     ),
     Page(
         'features',

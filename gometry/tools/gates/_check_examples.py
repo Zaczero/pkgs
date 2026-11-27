@@ -59,7 +59,7 @@ _NONRUNNABLE_ROLES = frozenset({
 })
 _FALSE_VALUES = frozenset({'', 'no', 'off', 'false', '0'})
 _PYTHON_LANGUAGES = frozenset({'py', 'python'})
-_REQUIRED_PAGES = (Path('README.md'), Path('docs/get-started/quickstart.md'))
+_REQUIRED_PAGES = (Path('README.md'), Path('docs/quickstart.md'))
 
 
 @dataclass(frozen=True, slots=True)

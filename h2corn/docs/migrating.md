@@ -42,7 +42,7 @@ h2corn myapp:app --bind 127.0.0.1:8000 --workers 4
 ```
 
 h2corn does not load Gunicorn worker classes or configuration files.
-[Operations](deployment/operations.md) covers its worker lifecycle, signals,
+[Operations](guide/operations.md) covers its worker lifecycle, signals,
 and resource limits.
 
 ## Defaults that affect migration
@@ -59,9 +59,9 @@ and [Hypercorn 0.18.0](https://github.com/pgjones/hypercorn/blob/0.18.0/src/hype
 | Idle keep-alive | Uvicorn: 5 s; Gunicorn: 2 s; Hypercorn: 5 s. | [`--timeout-keep-alive`](configuration.md#option-timeout_keep_alive): 120 s. |
 | Graceful stop budget | Gunicorn: 30 s; Hypercorn: 3 s; Uvicorn: unbounded. | [`--timeout-graceful-shutdown`](configuration.md#option-timeout_graceful_shutdown): 30 s. |
 
-For production, configure the [proxy trust and WebSocket route](deployment/proxy.md)
-or [direct TLS](deployment/tls.md), and account for the complete
-[shutdown budget](deployment/operations.md#shutdown-budget).
+For production, configure the [proxy trust and WebSocket route](guide/proxy.md)
+or [direct TLS](guide/tls.md), and account for the complete
+[shutdown budget](guide/operations.md#shutdown-budget).
 
 ## Framework compatibility {#framework-boundary}
 

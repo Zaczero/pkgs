@@ -40,6 +40,8 @@ mod sides;
 mod staging;
 mod witnesses;
 
+pub(crate) use rectangle::rectangle_intersects_row;
+
 #[cfg(test)]
 mod tests;
 

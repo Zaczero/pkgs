@@ -12,7 +12,13 @@ std::thread_local! {
 #[derive(Default)]
 pub(crate) struct FrameDependentCaches {
     entry: Mutex<Option<(GeographicMetricKey, FrameDependentEntry)>>,
-    /// Admission facts for one geographic frame.
+    /// Lock-free fast slot for the first admitted geographic frame.
+    first_admission: OnceLock<(
+        crate::geographic::GeographicFrame,
+        bool,
+        GeographicTopologyRoute,
+    )>,
+    /// Fallback admission slot when a geometry is later queried in a different frame.
     admission: Mutex<
         Option<(
             crate::geographic::GeographicFrame,
@@ -100,6 +106,11 @@ impl FrameDependentCaches {
     ) -> Option<(bool, GeographicTopologyRoute)> {
         #[cfg(test)]
         GEOGRAPHIC_ADMISSION_READS.with(|reads| reads.set(reads.get().wrapping_add(1)));
+        if let Some(&(admitted, bounds_sound, route)) = self.first_admission.get()
+            && admitted == frame
+        {
+            return Some((bounds_sound, route));
+        }
         self.admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -113,6 +124,9 @@ impl FrameDependentCaches {
         bounds_sound: bool,
         route: GeographicTopologyRoute,
     ) {
+        if self.first_admission.set((frame, bounds_sound, route)).is_ok() {
+            return;
+        }
         *self
             .admission
             .lock()

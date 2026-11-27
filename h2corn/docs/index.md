@@ -20,7 +20,7 @@ Up to **30× the throughput** of the compared Uvicorn, Hypercorn, and Gunicorn
 configurations in a one-worker GET test. [Explore the benchmarks](benchmarks.md).
 
 [Get started :material-arrow-right:](quickstart.md){ .md-button .md-button--primary }
-[User guide](guide.md){ .md-button }
+[User guide](guide/index.md){ .md-button }
 
 </div>
 
@@ -36,7 +36,7 @@ configurations in a one-worker GET test. [Explore the benchmarks](benchmarks.md)
     gRPC, and gRPC-Web applications use the same ASGI boundary.
 
     [:octicons-arrow-right-24: ASGI support](asgi.md) ·
-    [gRPC and Connect](grpc.md)
+    [gRPC and Connect](guide/grpc.md)
 
 -   :material-shield-lock:{ .lg .middle } **HTTP/2 end to end**
 
@@ -46,7 +46,7 @@ configurations in a one-worker GET test. [Explore the benchmarks](benchmarks.md)
     terminate TLS directly in h2corn. HTTP/1.1 is available on the same
     listener when you need it.
 
-    [:octicons-arrow-right-24: Behind a proxy](deployment/proxy.md)
+    [:octicons-arrow-right-24: Behind a proxy](guide/proxy.md)
 
 -   :material-cog-sync:{ .lg .middle } **Operator-friendly**
 
@@ -55,7 +55,7 @@ configurations in a one-worker GET test. [Explore the benchmarks](benchmarks.md)
     A multi-worker supervisor built for long-running deployments —
     rolling reload, live scaling, recycling, heartbeats.
 
-    [:octicons-arrow-right-24: Operations](deployment/operations.md)
+    [:octicons-arrow-right-24: Operations](guide/operations.md)
 
 </div>
 
@@ -83,5 +83,5 @@ All four served the same Starlette application using standard asyncio.
 </div>
 
 For settings and Python integration, see [Configuration](configuration.md)
-and the [API reference](api/index.md). [Support](support.md) covers questions
+and the [API reference](api/index.md). [Support](about/support.md) covers questions
 and deployment help.

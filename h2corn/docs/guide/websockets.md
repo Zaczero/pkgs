@@ -37,7 +37,7 @@ async def echo(ws: WebSocket):
 ```
 
 Once the peer is gone, `send()` raises `OSError` — see
-[What `send()` raises](asgi.md#what-send-raises). Starlette surfaces that as
+[What `send()` raises](../asgi.md#what-send-raises). Starlette surfaces that as
 `WebSocketDisconnect`.
 
 ## Why the HTTP/2 transport matters
@@ -52,16 +52,16 @@ than a hijacked socket. Two practical consequences:
 
 ## Limits and keep-alives
 
-See [WebSocket options](configuration.md#websocket) for defaults and CLI flags:
+See [WebSocket options](../configuration.md#websocket) for defaults and CLI flags:
 
-- [`websocket_max_message_size`](configuration.md#option-websocket_max_message_size) caps a reassembled message, not one
+- [`websocket_max_message_size`](../configuration.md#option-websocket_max_message_size) caps a reassembled message, not one
   frame: fragments are accounted as they arrive, and a compressed
   message is measured after decompression. Set it to `0` to remove the
   cap entirely.
-- [`websocket_per_message_deflate`](configuration.md#option-websocket_per_message_deflate) controls whether the server accepts
+- [`websocket_per_message_deflate`](../configuration.md#option-websocket_per_message_deflate) controls whether the server accepts
   the [permessage-deflate](https://datatracker.ietf.org/doc/html/rfc7692)
   compression extension when a client offers it.
-- [`websocket_ping_interval`](configuration.md#option-websocket_ping_interval) and [`websocket_ping_timeout`](configuration.md#option-websocket_ping_timeout) keep idle
+- [`websocket_ping_interval`](../configuration.md#option-websocket_ping_interval) and [`websocket_ping_timeout`](../configuration.md#option-websocket_ping_timeout) keep idle
   connections alive and detect dead peers. Setting `websocket_ping_interval`
   to `0` disables both pings and their timeout.
 
@@ -71,10 +71,10 @@ See [WebSocket options](configuration.md#websocket) for defaults and CLI flags:
 h2corn ws:app --no-http1
 ```
 
-With [`--no-http1`](configuration.md#option-http1), the server only accepts the HTTP/2 WebSocket
+With [`--no-http1`](../configuration.md#option-http1), the server only accepts the HTTP/2 WebSocket
 bootstrap — the [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441)
 extended `CONNECT`. The WebSocket client and proxy path must support RFC 8441;
 HTTP/1.1 clients instead need a proxy that translates their `Upgrade` request.
 If that path is unavailable, route WebSocket upgrades over HTTP/1.1 and
 ordinary requests over `h2c`, and keep HTTP/1 enabled there. See [Behind a reverse
-proxy](deployment/proxy.md#behind-a-reverse-proxy) before dropping HTTP/1.
+proxy](proxy.md#behind-a-reverse-proxy) before dropping HTTP/1.

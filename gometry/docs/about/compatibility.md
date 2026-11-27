@@ -17,7 +17,7 @@ NumPy is required; system GEOS, GDAL, and PROJ installations are not.
 | macOS | 11 or newer, `x86_64` and `arm64` |
 | Windows | `amd64` and `arm64` |
 
-See [Installation](../get-started/installation.md) for CPU requirements and
+See [Installation](../installation.md) for CPU requirements and
 optional extras.
 
 Installers prefer a version-specific optimized wheel when one matches the
@@ -70,11 +70,11 @@ merely because they arrived as GeoJSON text.
 ## No legacy aliases
 
 The [migration guide](../migrating/index.md) maps source-library names to
-gometry's [API conventions](design.md). Compatibility aliases are not provided.
+gometry's [API conventions](../api/conventions.md). Compatibility aliases are not provided.
 
 ## See also
 
-- [Installation](../get-started/installation.md) — Python and CPU requirements,
+- [Installation](../installation.md) — Python and CPU requirements,
   dependencies, and optional extras.
 - [License](license.md) — package and bundled-component licensing.
 - [Support](support.md) — issue tracker, security disclosure, and commercial

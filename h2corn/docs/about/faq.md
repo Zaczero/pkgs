@@ -9,8 +9,8 @@ description: Short answers about h2c, HTTP/1.1, HTTP/3, Windows, Django, gRPC, a
 Direct public exposure requires h2corn to terminate TLS. The deployment then
 supplies certificate renewal, ALPN, firewall policy, request limits, abuse
 controls, and edge observability. A reverse proxy keeps those controls at the
-edge; see [Behind a proxy](deployment/proxy.md#behind-a-reverse-proxy). Direct exposure uses
-[Direct TLS](deployment/tls.md#direct-tls).
+edge; see [Behind a proxy](../guide/proxy.md#behind-a-reverse-proxy). Direct exposure uses
+[Direct TLS](../guide/tls.md#direct-tls).
 
 ## Why prefer `h2c` upstream instead of HTTP/1.1?
 
@@ -38,9 +38,9 @@ for WebSocket upgrades. It also lets browsers connect directly without TLS;
 browsers do not speak cleartext `h2c`.
 
 Prefer HTTP/2 where your clients and proxy support it. You can disable HTTP/1.1
-with [`--no-http1`](configuration.md#option-http1) when every route uses HTTP/2.
+with [`--no-http1`](../configuration.md#option-http1) when every route uses HTTP/2.
 WebSocket routes then need RFC 8441 extended CONNECT support from the client
-and proxy. See [Behind a reverse proxy](deployment/proxy.md#behind-a-reverse-proxy).
+and proxy. See [Behind a reverse proxy](../guide/proxy.md#behind-a-reverse-proxy).
 
 ## Is HTTP/1.0 supported?
 
@@ -80,23 +80,23 @@ extended CONNECT.
 
 `pathsend`, `zerocopysend`, `trailers`, `early_hint`, `websocket.http.response`
 and `tls`, each offered where it can be delivered — see the
-[ASGI surface](asgi.md#extensions) for the conditions and for sending files.
+[ASGI surface](../asgi.md#extensions) for the conditions and for sending files.
 
 ## What can an ASGI `send()` call raise?
 
 `TypeError` for a field of the wrong type, `ValueError` for a malformed value,
 `RuntimeError` for an invalid message sequence, and `OSError` after the stream
-has closed. The [full mapping](asgi.md#what-send-raises) lists what falls under
+has closed. The [full mapping](../asgi.md#what-send-raises) lists what falls under
 each — it differs from Uvicorn, which reports several malformed values as
 `RuntimeError`.
 
 ## Does `h2corn` support gRPC?
 
 Yes. h2corn hosts ASGI applications that serve Connect, native gRPC, and
-gRPC-Web. Enable native gRPC admission with the [`grpc` option](configuration.md#option-grpc);
+gRPC-Web. Enable native gRPC admission with the [`grpc` option](../configuration.md#option-grpc);
 Connect and gRPC-Web use the ordinary HTTP application path. Your RPC framework
 provides service routing and protocol behavior. See the
-[gRPC and Connect guide](grpc.md).
+[gRPC and Connect guide](../guide/grpc.md).
 
 ## Where do I report bugs or request features?
 

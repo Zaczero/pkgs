@@ -149,5 +149,5 @@ see [Arrow & storage](../ecosystem/arrow.md).
 
 <a id="reliability-and-supply-chain-posture"></a>
 
-For parsing and resource limits, see [Security & untrusted input](security.md).
-Bundled-component notices are covered by [License](license.md).
+For parsing and resource limits, see [Security & untrusted input](../about/security.md).
+Bundled-component notices are covered by [License](../about/license.md).

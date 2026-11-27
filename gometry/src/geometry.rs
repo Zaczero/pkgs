@@ -198,6 +198,7 @@ pub(crate) use provenance::{
     emit_from_original_with_source_roots, emit_from_original_xy,
 };
 mod relate;
+pub(crate) use relate::rectangle_intersects_row;
 mod relate_pattern;
 pub(crate) use relate_pattern::CompiledPattern;
 mod segment_index;

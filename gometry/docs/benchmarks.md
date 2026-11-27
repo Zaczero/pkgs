@@ -25,8 +25,8 @@ compared with a Python/NumPy quadrature reference.
 
 <span id="scaling-curves"></span>
 
-Call time as input or output size grows. Whiskers show the range across paired
-process blocks.
+Call time as input or output size grows. Shaded bands show the range across
+paired process blocks.
 
 <!-- benchmark-scaling -->
 
@@ -34,7 +34,11 @@ process blocks.
 
 Each workload uses six to twelve paired measurements after warm-up, alternating
 which library runs first. Outputs are checked for equivalent rows, types,
-coordinates, and topology before timing.
+coordinates, and topology before timing. Where gometry performs stricter work
+than a comparator—such as exact arithmetic predicates and overlay, occupied-support
+semantics, automatic coverage validation in `coverage_union_all`, or geographic
+domain admission—those guarantees stay enabled during timing rather than being
+bypassed for benchmark parity.
 
 A separate MVT profile compares tile-local encoding and decoding with the
 Python `mapbox-vector-tile` package, using point and mixed-geometry layers.

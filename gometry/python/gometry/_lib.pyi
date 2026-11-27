@@ -2519,7 +2519,7 @@ class Geometry:
         A heterogeneous result follows ordinary ``GeometryCollection`` semantics:
         ``is_simple`` is false by convention and structural equality remains type-sensitive.
         Mixed-axis and collection exports use WKB for Arrow interchange; see
-        [Arrow & storage](../../ecosystem/arrow.md).
+        [Arrow & storage](../ecosystem/arrow.md).
 
         See Also
         --------
@@ -9229,7 +9229,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         A heterogeneous result follows ordinary ``GeometryCollection`` semantics:
         ``is_simple`` is false by convention and structural equality remains type-sensitive.
         Mixed-axis and collection exports use WKB for Arrow interchange; see
-        [Arrow & storage](../../ecosystem/arrow.md).
+        [Arrow & storage](../ecosystem/arrow.md).
 
         See Also
         --------
@@ -19740,7 +19740,7 @@ def shortest_line(
     straight in the CRS-native periodic longitude/latitude chart: admitted
     ordinary edges use their shortest periodic step, while an explicitly stored
     full-period circle edge retains its full turn. See the [CRS guide's
-    polar-ring and full-turn-edge rules](../../guide/crs.md#polar-rings-and-full-turn-edges).
+    polar-ring and full-turn-edge rules](../guide/crs.md#polar-rings-and-full-turn-edges).
     Filled polygon interiors participate.
 
     The returned line follows the chart-edge model. With the CRS-aware

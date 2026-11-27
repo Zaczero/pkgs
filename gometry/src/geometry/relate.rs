@@ -24,6 +24,7 @@ pub(crate) use de9im::{De9im, Loc};
 pub(crate) use evaluator::{
     pattern as evaluate_cartesian_pattern, predicate as evaluate_cartesian_predicate,
     predicate_prepared_row as evaluate_cartesian_prepared_row, predicate_rows,
+    rectangle_intersects_row,
 };
 pub(crate) use graph_matrix::{
     GeographicPointQueries, GeographicPrepared, graph_intersects_data_geographic,

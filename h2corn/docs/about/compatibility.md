@@ -27,4 +27,4 @@ Only load pickles from trusted sources.
 
 Install an upgrade as a complete package and restart the supervisor.
 Application reload does not upgrade the server or re-read its configuration;
-see [reload behavior](deployment/operations.md#what-sighup-reloads).
+see [reload behavior](../guide/operations.md#what-sighup-reloads).

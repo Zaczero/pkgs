@@ -10,7 +10,7 @@ example below.
 ## Install
 
 Requires **CPython 3.11 or newer**. See
-[Python compatibility and wheels](compatibility.md) for runtime and platform
+[Python compatibility and wheels](about/compatibility.md) for runtime and platform
 support. Multiple workers require Unix; Windows runs one worker.
 
 === "uv"
@@ -112,11 +112,11 @@ on free-threaded Python and should share only inputs safe for that use.
 
 ## Next steps
 
-- [Behind a proxy](deployment/proxy.md#behind-a-reverse-proxy) — nginx, Caddy,
+- [Behind a proxy](guide/proxy.md#behind-a-reverse-proxy) — nginx, Caddy,
   and HAProxy recipes with TLS at the edge and a private `h2c` upstream.
-- [Direct TLS](deployment/tls.md#direct-tls) — terminate TLS in `h2corn` itself
+- [Direct TLS](guide/tls.md#direct-tls) — terminate TLS in `h2corn` itself
   for single-server deployments.
-- [Operations](deployment/operations.md) — multi-worker supervisor,
+- [Operations](guide/operations.md) — multi-worker supervisor,
   signals, rolling reload, live scaling, and recycling.
 - [Migrating](migrating.md) — Uvicorn, Hypercorn, and Gunicorn commands and
   behavior differences.

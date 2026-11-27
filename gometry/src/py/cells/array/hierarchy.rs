@@ -494,15 +494,20 @@ impl PyCellArray {
         depth: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let kind = self.kind();
-        let cells = self.clone();
-        let ids = py.detach(|| {
-            (0..cells.len())
-                .filter(|&logical| !cells.is_row_missing(logical))
-                .map(|logical| cells.id_at(logical))
-                .collect::<Vec<_>>()
-        });
         let floor = dispatch_cell_grid!(self, G, { G::parse_compact_floor(depth)? });
+        let has_missing = self.has_missing(py);
+        let cells = self.clone();
         Ok(py.detach(move || {
+            let ids = if has_missing {
+                (0..cells.len())
+                    .filter(|&logical| !cells.is_row_missing(logical))
+                    .map(|logical| cells.id_at(logical))
+                    .collect::<Vec<_>>()
+            } else {
+                (0..cells.len())
+                    .map(|logical| cells.id_at(logical))
+                    .collect::<Vec<_>>()
+            };
             dispatch_cell_grid!(&cells, G, {
                 Self::from_ids(kind, G::compact_ids(ids, floor))
             })

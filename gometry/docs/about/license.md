@@ -32,6 +32,6 @@ does not change gometry's license.
 ## See also
 
 - [Compatibility](compatibility.md) — supported runtimes and optional boundaries.
-- [Installation](../get-started/installation.md) — core and optional installs.
+- [Installation](../installation.md) — core and optional installs.
 - [GitHub repository](https://github.com/Zaczero/pkgs/tree/main/gometry) — source
   distribution and release files.

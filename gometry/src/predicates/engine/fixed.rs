@@ -103,6 +103,13 @@ impl<'a> FixedPredicate<'a> {
             return Ok(verdict);
         }
         if matches!(predicate, Predicate::Intersects | Predicate::Disjoint) {
+            if self.gate.rectangle == Some(true)
+                && let Some(rect) = self.gate.bounds
+                && let Some(intersects) =
+                    crate::geometry::rectangle_intersects_row(rect, row)
+            {
+                return Ok(intersects != (predicate == Predicate::Disjoint));
+            }
             if self.gate.kind == super::GeometryKind::Point
                 && let Some(verdict) =
                     row_point_intersection(self.spec, ShapeRow::Shape(self.scalar.shape()), row)?

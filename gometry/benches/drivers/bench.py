@@ -1861,9 +1861,9 @@ def publish_run(run_manifest: Path, *, current_dir: Path | None = None) -> Path:
         stage = None  # The complete bundle now owns this directory.
         summary += (
             '\n<!-- --8<-- [start:evidence] -->\n\n'
-            f'[Raw measurements](../assets/benchmark-runs/{bundle_digest}/run.json)'
+            f'[Raw measurements](assets/benchmark-runs/{bundle_digest}/run.json)'
             ' · [Build provenance]'
-            f'(../assets/benchmark-runs/{bundle_digest}/receipts/index.json).\n\n'
+            f'(assets/benchmark-runs/{bundle_digest}/receipts/index.json).\n\n'
             '<!-- --8<-- [end:evidence] -->\n'
         )
     finally:

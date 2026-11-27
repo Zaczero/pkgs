@@ -32,9 +32,9 @@ print("to_crs CRS:", projected.crs)
 
 ```
 
-For Z/M and epoch behavior, see [with_crs vs to_crs](../guide/crs.md#set-crs-vs-to-crs).
-For a bbox prefilter, see [index candidates versus query](../guide/indexing.md#candidates-vs-query);
-for a cell selection, see [exact source membership after a grid cover](../guide/grids.md#exact-membership-with-the-source-geometry).
+For Z/M and epoch behavior, see [with_crs vs to_crs](guide/crs.md#set-crs-vs-to-crs).
+For a bbox prefilter, see [index candidates versus query](guide/indexing.md#candidates-vs-query);
+for a cell selection, see [exact source membership after a grid cover](guide/grids.md#exact-membership-with-the-source-geometry).
 
 ## Three operation families
 
@@ -45,17 +45,17 @@ gometry does not use one Earth model for every operation:
   edges; point-to-point distance follows geodesics. `unit='planar'` explicitly
   selects Cartesian measurement in stored coordinates. Projected and CRS-free
   geometries use planar measurement in their respective units. See
-  [CRS, units & measurement](../guide/crs.md).
+  [CRS, units & measurement](guide/crs.md).
 - **Reason with coordinate-plane X/Y topology** — predicates, overlays, and
   constructive topology use planar coordinates. In a geographic CRS, topology
   first resolves longitude aliases and seam and pole equivalence in the
   CRS-native frame; seam-crossing inputs are split into chart pieces. This is
-  not a geodesic operation. See [spatial predicates](../guide/predicates.md)
-  and [constructive operations](../guide/constructive.md).
+  not a geodesic operation. See [spatial predicates](guide/predicates.md)
+  and [constructive operations](guide/constructive.md).
 - **Partition with spatial keys** — H3, S2, geohash, and tiles select cells for
   grouping, joining, and candidate filtering. S2 cell selection and hierarchy are
   seam-free, but S2 does not provide spherical boolean topology here. Exact source
-  membership remains predicate-owned. See [grids & geocodes](../guide/grids.md#the-spherical-model).
+  membership remains predicate-owned. See [grids & geocodes](guide/grids.md#the-spherical-model).
 
 ## Geometries are Python values
 
@@ -87,23 +87,23 @@ print((a & b).area, (a | b).area)
 
 Equality is **value** equality (same CRS, epoch, and exact coordinates), and hash
 agrees with it. Geometries and arrays can key dictionaries and live in sets. For
-protocol and interchange detail, see [Geometry & dimensions](../guide/geometry.md),
-[Arrays & performance](../guide/arrays.md), and [Text & binary formats](../ecosystem/text-formats.md).
+protocol and interchange detail, see [Geometry & dimensions](guide/geometry.md),
+[Arrays & performance](guide/arrays.md), and [Text & binary formats](ecosystem/text-formats.md).
 
 ## The shape of the API
 
 Facts are properties, unary operations are methods, and binary relationships are
 free functions. Measurement overrides use the free [`area`][gometry.area] and [`length`][gometry.length] functions
-with `unit=`. [API conventions](../about/design.md) covers names, return types,
+with `unit=`. [API conventions](api/conventions.md) covers names, return types,
 and Python protocols.
 
 ## Where to go next
 
-- [User guide](../guide/index.md) — choose a task-oriented route.
-- [Arrays & performance](../guide/arrays.md) and [Geometry](../guide/geometry.md) —
+- [User guide](guide/index.md) — choose a task-oriented route.
+- [Arrays & performance](guide/arrays.md) and [Geometry](guide/geometry.md) —
   vectorized methods and constructors.
-- [NumPy interop](../ecosystem/numpy.md) and [DataFrames](../ecosystem/dataframes.md) —
+- [NumPy interop](ecosystem/numpy.md) and [DataFrames](ecosystem/dataframes.md) —
   ndarray handoffs and explicit typed DataFrame conversions.
-- [Spatial indexing & joins](../guide/indexing.md) — candidate/refine queries and joins.
-- [CRS, units & measurement](../guide/crs.md) — CRS-based metric and projection rules.
-- [Discrete grids](../guide/grids.md) — S2 spherical cells and grid covers.
+- [Spatial indexing & joins](guide/indexing.md) — candidate/refine queries and joins.
+- [CRS, units & measurement](guide/crs.md) — CRS-based metric and projection rules.
+- [Discrete grids](guide/grids.md) — S2 spherical cells and grid covers.

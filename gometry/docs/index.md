@@ -16,7 +16,7 @@ hide:
 Geometry, geodesy, coordinate systems, grids, and spatial indexing, built in
 Rust. No GEOS, GDAL, or system PROJ to install.
 
-[Get started :material-arrow-right:](get-started/quickstart.md){ .md-button .md-button--primary }
+[Get started :material-arrow-right:](quickstart.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
 
 </div>
@@ -69,7 +69,7 @@ for name, coordinates in landmarks.items():
     Batched Rust kernels, [GeoArrow](https://geoarrow.org/)-compatible interchange, and
     [vectorized array methods](guide/arrays.md). Scalar calls stay a single, ordinary method call.
 
-    [:octicons-arrow-right-24: Benchmarks](about/benchmarks.md)
+    [:octicons-arrow-right-24: Benchmarks](benchmarks.md)
 
 -   :material-vector-polygon:{ .lg .middle } **Grids, indexes, geodesy**
 
@@ -107,7 +107,7 @@ are free functions. Find familiar operations in the
 ## Start with what you need
 
 <nav class="docs-map" aria-label="Documentation starting points">
-  <a href="get-started/quickstart/">
+  <a href="quickstart/">
     <strong>Quickstart tutorial</strong>
     <span>Build your first spatial query.</span>
     <small>Installation, geometry, indexing, and exact refinement</small>
@@ -117,7 +117,7 @@ are free functions. Find familiar operations in the
     <span>Solve a geometry task.</span>
     <small>Focused guides for everyday operations</small>
   </a>
-  <a href="get-started/mental-model/">
+  <a href="mental-model/">
     <strong>Mental model</strong>
     <span>Understand CRS, units, and refinement.</span>
     <small>The concepts that govern results</small>

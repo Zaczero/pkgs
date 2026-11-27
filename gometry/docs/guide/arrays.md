@@ -631,12 +631,12 @@ portable GeoArrow interchange or GeoParquet storage, see [Arrow & storage](../ec
 
 ## See also
 
-- [Mental model](../get-started/mental-model.md) — the three operation models.
+- [Mental model](../mental-model.md) — the three operation models.
 - [Spatial indexing & joins](indexing.md) — [`Groups`][gometry.Groups] from array queries, index reuse.
 - [CRS, units & measurement](crs.md) — projecting for planar speed and metric units.
 - [Grids](grids.md) — [`CellArray`][gometry.CellArray], coverages, and grid pre-filtering.
 - [DataFrames](../ecosystem/dataframes.md) — dataframe geometry columns.
 - [Arrow & storage](../ecosystem/arrow.md) — portable GeoArrow interchange and GeoParquet storage.
 - [NumPy handoff](../ecosystem/numpy.md) — numeric arrays and coordinate views.
-- [Benchmarks](../about/benchmarks.md) — measurements and methodology.
+- [Benchmarks](../benchmarks.md) — measurements and methodology.
 - [API: GeometryArray][gometry.GeometryArray] · [points][gometry.points] · [Groups][gometry.Groups] · [CellArray][gometry.CellArray] · [from_wkb][gometry.from_wkb]

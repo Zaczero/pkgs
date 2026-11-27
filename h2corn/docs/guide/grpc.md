@@ -12,7 +12,7 @@ status behavior.
 ## Host a generated Connect application
 
 Requires CPython 3.11 or newer; see
-[Python compatibility and wheels](compatibility.md) for platform support.
+[Python compatibility and wheels](../about/compatibility.md) for platform support.
 
 Install h2corn and the
 [published Connect Python package](https://pypi.org/project/connectrpc/):
@@ -31,14 +31,14 @@ Starlette or FastAPI.
 ## Enable native gRPC
 
 Native gRPC admission is opt-in. For the CLI, pass
-[`--grpc`](configuration.md#option-grpc):
+[`--grpc`](../configuration.md#option-grpc):
 
 ```console title="template"
 h2corn myservice.asgi:app --grpc
 ```
 
 For embedded servers, set `Config(grpc=True)` on `Server` or
-`serve`. The [`grpc` configuration reference](configuration.md#option-grpc)
+`serve`. The [`grpc` configuration reference](../configuration.md#option-grpc)
 lists its accepted media types and the other supported input forms.
 
 The setting controls whether native gRPC requests reach the ASGI application;
@@ -64,15 +64,15 @@ For direct TLS, ALPN negotiates `h2`; any HTTP/1.1 fallback is separate and
 does not carry native gRPC. For production, terminate TLS in h2corn or at a
 reverse proxy. With a proxy, keep HTTP/2 on the proxy-to-h2corn hop over a
 private `h2c` connection. The
-[proxy guide](deployment/proxy.md) covers that trust boundary and forwarding
-headers; [Direct TLS](deployment/tls.md) covers TLS and ALPN in h2corn.
+[proxy guide](proxy.md) covers that trust boundary and forwarding
+headers; [Direct TLS](tls.md) covers TLS and ALPN in h2corn.
 
 ## Request policies and deadlines
 
 With native gRPC enabled, unmatched gRPC requests bypass the ordinary global
 request-body size and body-idle limits. The global HTTP/2 response-stall and
 transport write limits remain active. A matching
-[`RequestPolicy`](configuration.md#option-request_policies) replaces all three
+[`RequestPolicy`](../configuration.md#option-request_policies) replaces all three
 of its values and can set explicit body-size, body-idle, and response-stall
 limits for a service path.
 
@@ -80,7 +80,7 @@ Connect and gRPC-Web requests remain ordinary HTTP and use the global body-size
 and body-idle limits unless a request policy matches. A body-idle timeout
 bounds gaps between request-body frames, not the overall RPC deadline. See the
 canonical entries for
-[`max-request-body-size`](configuration.md#option-max_request_body_size),
-[`timeout-request-body-idle`](configuration.md#option-timeout_request_body_idle),
-[`h2-timeout-response-stall`](configuration.md#option-h2_timeout_response_stall),
-and [`h2-timeout-write`](configuration.md#option-h2_timeout_write).
+[`max-request-body-size`](../configuration.md#option-max_request_body_size),
+[`timeout-request-body-idle`](../configuration.md#option-timeout_request_body_idle),
+[`h2-timeout-response-stall`](../configuration.md#option-h2_timeout_response_stall),
+and [`h2-timeout-write`](../configuration.md#option-h2_timeout_write).

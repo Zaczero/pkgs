@@ -8,7 +8,7 @@ description: The ASGI surface h2corn presents to an application — advertised e
 Server-specific behavior is its advertised extensions, file-send paths, and
 the exceptions raised by invalid `await send(...)` messages.
 Connect-generated applications can serve native gRPC, Connect, and gRPC-Web
-through this same boundary; see [gRPC and Connect](grpc.md).
+through this same boundary; see [gRPC and Connect](guide/grpc.md).
 
 ## Extensions
 
@@ -24,7 +24,7 @@ Advertised under `scope["extensions"]`:
 | [`tls`](api/scopes.md#h2corn.HTTPExtensions.tls) | HTTP and WebSocket | `h2corn` terminated the TLS itself |
 
 The `tls` entry carries the negotiated connection parameters, including any client certificate —
-see [Direct TLS](deployment/tls.md#reading-the-connection-from-an-application).
+see [Direct TLS](guide/tls.md#reading-the-connection-from-an-application).
 
 ## Sending a file
 

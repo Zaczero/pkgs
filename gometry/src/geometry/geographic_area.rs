@@ -13,6 +13,7 @@ use crate::geometry::{
 use crate::scratch_pool::{RetainScratch, ScratchPool, flat_vec_retained_bytes};
 
 mod bounds;
+mod closed_form;
 mod density;
 mod exact;
 mod fast;
@@ -77,6 +78,9 @@ pub(crate) fn polygon_area(
     frame: GeographicFrame,
 ) -> Result<f64> {
     use crate::geometry::numerics::product::exact_power_of_two;
+    if let Some(area) = closed_form::try_closed_form_polygon_area(metric, polygon, frame)? {
+        return Ok(area);
+    }
     // Shell and holes share one basis so signed source moments can cancel
     // before ring magnitudes or the final ellipsoid scale are rounded.
     let first = polygon.shell.nth_coord(0);
