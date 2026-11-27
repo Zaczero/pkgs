@@ -385,7 +385,10 @@ def _calibrate_rpc_qualification(
 
 
 def _suite_cost_plan(
-    profiles: Sequence[ProfileRun], *, started: float
+    profiles: Sequence[ProfileRun],
+    *,
+    started: float,
+    hard_seconds: float = HARD_TOTAL_SECONDS,
 ) -> dict[str, Any]:
     scenario_costs = {}
     scenario_cell_costs = {}
@@ -413,6 +416,7 @@ def _suite_cost_plan(
     plan = allocate_production_blocks(
         scenario_costs=scenario_costs,
         elapsed_seconds=time.monotonic() - started,
+        hard_seconds=hard_seconds,
     )
     for profile in profiles:
         for scenario in profile.scenarios:
@@ -446,6 +450,7 @@ def _freeze_suite_plan(
     started: float,
     started_at: datetime,
     suite_directory: Path,
+    hard_seconds: float = HARD_TOTAL_SECONDS,
 ) -> dict[str, Any]:
     scenarios = [item for profile in profiles for item in _profile_scenarios(profile)]
     plan = {
@@ -456,7 +461,7 @@ def _freeze_suite_plan(
         'started_at': started_at.isoformat(),
         'frozen_at_elapsed_seconds': time.monotonic() - started,
         'target_seconds': TARGET_TOTAL_SECONDS,
-        'hard_seconds': HARD_TOTAL_SECONDS,
+        'hard_seconds': hard_seconds,
         'report_reserve_seconds': REPORT_RESERVE_SECONDS,
         'cleanup_reserve_seconds': CLEANUP_RESERVE_SECONDS,
         'scenario_count': len(scenarios),
@@ -728,13 +733,17 @@ def run_adaptive_suite(
             elif args.qualify_only:
                 raise BenchmarkError('--qualify-only requires --family grpc')
 
-            allocation = _suite_cost_plan(profiles, started=started)
+            hard_seconds = hard_deadline - started
+            allocation = _suite_cost_plan(
+                profiles, started=started, hard_seconds=hard_seconds
+            )
             suite_plan = _freeze_suite_plan(
                 profiles,
                 allocation,
                 started=started,
                 started_at=started_at,
                 suite_directory=suite_directory,
+                hard_seconds=hard_seconds,
             )
             suite_plan.update(
                 allocation=allocation,
@@ -751,7 +760,7 @@ def run_adaptive_suite(
                     f'scenarios={len(profile.scenarios)} '
                     f'forecast={allocation["forecast_total_seconds"]:.1f}s '
                     f'target={TARGET_TOTAL_SECONDS}s '
-                    f'hard={HARD_TOTAL_SECONDS}s '
+                    f'hard={hard_seconds:.0f}s '
                     f'{_elapsed(started, hard_deadline)}',
                     file=sys.stderr,
                     flush=True,

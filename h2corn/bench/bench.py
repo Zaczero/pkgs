@@ -1527,11 +1527,22 @@ def main() -> int:
         help='Build an identified release wheel into an empty directory, then exit',
     )
     parser.add_argument(
+        '--time-budget',
+        type=float,
+        default=HARD_TOTAL_SECONDS,
+        help='hard wall-clock budget in seconds for the full adaptive run',
+    )
+    parser.add_argument(
         '--publish',
         action='store_true',
         help='replace both published benchmark families after the complete adaptive run',
     )
     args = parser.parse_args()
+    if args.time_budget <= REPORT_RESERVE_SECONDS + CLEANUP_RESERVE_SECONDS:
+        parser.error(
+            '--time-budget must exceed the report and cleanup reserve '
+            f'({REPORT_RESERVE_SECONDS + CLEANUP_RESERVE_SECONDS:.0f}s)'
+        )
 
     def interrupted(_signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt
@@ -1605,7 +1616,7 @@ def main() -> int:
 
     started = time.monotonic()
     started_at = datetime.now(UTC)
-    hard_deadline = started + HARD_TOTAL_SECONDS
+    hard_deadline = started + args.time_budget
     work_deadline = hard_deadline - REPORT_RESERVE_SECONDS - CLEANUP_RESERVE_SECONDS
     try:
         from bench.adaptive import run_adaptive_suite
