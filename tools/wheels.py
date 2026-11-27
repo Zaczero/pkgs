@@ -129,6 +129,11 @@ def build_wheel(
         for path in (cargo_home / 'config', cargo_home / 'config.toml')
         if path.is_file()
     }
+    build_env = os.environ.copy()
+    build_env.pop('NIX_LDFLAGS', None)
+    build_env['NIX_DONT_SET_RPATH'] = '1'
+    if target is not None:
+        build_env[f'NIX_DONT_SET_RPATH_{target.replace("-", "_")}'] = '1'
     with (
         stage if stage is not None else nullcontext(),
         (output / 'build.log').open('w') as log,
@@ -137,6 +142,7 @@ def build_wheel(
         subprocess.run(
             command,
             cwd=ROOT,
+            env=build_env,
             check=True,
             timeout=2700,
             stdout=log,
