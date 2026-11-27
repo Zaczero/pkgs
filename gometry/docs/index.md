@@ -21,6 +21,8 @@ Rust. Self-contained wheels — no system libraries to install.
 
 </div>
 
+<div class="hero-install" markdown>
+
 === "uv"
 
     ```bash
@@ -32,6 +34,8 @@ Rust. Self-contained wheels — no system libraries to install.
     ```bash
     pip install gometry
     ```
+
+</div>
 
 <div class="homepage-example" markdown>
 

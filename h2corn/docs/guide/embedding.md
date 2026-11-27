@@ -40,10 +40,22 @@ supervisor owns the pidfile and manages worker privilege changes.
 needed. [`Server.wait_started()`][h2corn.Server.wait_started] resolves once the
 server is accepting requests:
 
-```python title="partial readiness fragment"
-serving = asyncio.create_task(server.serve())
-await server.wait_started()
-# Requests sent after readiness are accepted.
+```python title="readiness.py (requires hello.py)"
+import asyncio
+from h2corn import Config, Server
+from hello import app
+
+
+async def main() -> None:
+    server = Server(app, Config(bind=('127.0.0.1:8000',)))
+    serving = asyncio.create_task(server.serve())
+    await server.wait_started()
+    # Requests sent after readiness are accepted.
+    server.shutdown()
+    await serving
+
+
+asyncio.run(main())
 ```
 
 It waits for both listener binding and lifespan startup. A failed bind, a
@@ -59,11 +71,22 @@ Readiness is a fact about the process rather than about one event loop, so a
 Bind port `0` and read the kernel-assigned address back from
 [`Server.addresses`][h2corn.Server.addresses]:
 
-```python title="partial embedding fragment"
-server = Server(app, Config(bind=('127.0.0.1:0',)))
-serving = asyncio.create_task(server.serve())
-await server.wait_started()
-print(server.addresses)  # runtime-assigned address
+```python title="ephemeral_port.py (requires hello.py)"
+import asyncio
+from h2corn import Config, Server
+from hello import app
+
+
+async def main() -> None:
+    server = Server(app, Config(bind=('127.0.0.1:0',)))
+    serving = asyncio.create_task(server.serve())
+    await server.wait_started()
+    print(server.addresses)  # runtime-assigned address
+    server.shutdown()
+    await serving
+
+
+asyncio.run(main())
 ```
 
 When several TCP listeners all bind port `0` (for example `0.0.0.0:0`

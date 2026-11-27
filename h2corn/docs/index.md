@@ -25,6 +25,8 @@ Up to **28× the throughput** of [Uvicorn](https://www.uvicorn.org/),
 
 </div>
 
+<div class="hero-install" markdown>
+
 === "uv"
 
     ```bash
@@ -36,6 +38,8 @@ Up to **28× the throughput** of [Uvicorn](https://www.uvicorn.org/),
     ```bash
     pip install h2corn
     ```
+
+</div>
 
 <span id="why-h2corn"></span>
 

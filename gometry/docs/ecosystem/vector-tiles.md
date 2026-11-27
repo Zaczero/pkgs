@@ -161,14 +161,20 @@ uncompressed tile bytes.
 ## Write a PMTiles archive
 
 Install the external [PMTiles](https://github.com/protomaps/PMTiles) archive
-package with `uv add pmtiles`. Using the `source` prepared above, stream
-addressed tiles into its writer:
+package with `uv add pmtiles`, then stream addressed tiles into its writer:
 
-```python title="partial: archive an existing MVTSource with pmtiles"
+```python
 import gzip
 
+import gometry as gm
 from pmtiles.tile import Compression, TileType, zxy_to_tileid
 from pmtiles.writer import write
+
+features = gm.Features(
+    [gm.Point(21.01, 52.23, crs=4326)],
+    properties={"name": ["Warsaw"]},
+)
+source = gm.mvt_prepare(features)
 
 with write("places.pmtiles") as archive:
     for tile, payload in gm.mvt_tiles(

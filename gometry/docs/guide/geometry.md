@@ -398,11 +398,19 @@ for p in (p_xy, p_xyz, p_xym, p_xyzm):
 
 For arrays and lines, pass `z=` and `m=` keywords to [gm.points][gometry.points] and [gm.LineString][gometry.LineString]:
 
-```python title="partial: requires coordinate arrays from the surrounding application"
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+lons = [21.0, 21.1, 21.2]
+lats = [52.2, 52.3, 52.4]
+elevations = [110.0, 115.0, 120.0]
+timestamps = [1000.0, 1060.0, 1120.0]
+
 points_xy = gm.points(lons, lats, crs=4326)
 points_zm = gm.points(lons, lats, z=elevations, m=timestamps, crs=4326)
-line      = gm.LineString(xy, z=elevations, m=timestamps, crs=4326)
+line = gm.LineString(list(zip(lons, lats)), z=elevations, m=timestamps, crs=4326)
 
+print(points_xy.coordinate_axes, points_zm.coordinate_axes, line.coordinate_axes)
 ```
 
 !!! note "Consistent layout per scalar geometry"
@@ -793,11 +801,12 @@ in [Arrow & storage](../ecosystem/arrow.md).
 Use `axes=` with [gm.require][gometry.require] to require a coordinate layout.
 For example, require XY when your storage must not carry Z or M:
 
-```python title="partial: requires an input object from the surrounding application"
-area = gm.require(obj, crs=4326, axes="XY")
+```python exec="on" source="block" result="text"
+import gometry as gm
 
-trace = gm.require(obj, crs=4326, axes="XYZM")
-
+area = gm.require(gm.box(21.0, 52.0, 22.0, 53.0, crs=4326), crs=4326, axes="XY")
+trace = gm.require(gm.Point(21.0, 52.0, z=110.0, m=1000.0, crs=4326), crs=4326, axes="XYZM")
+print(area.coordinate_axes, trace.coordinate_axes)
 ```
 
 See [Validation](validation.md) for topology checks and ingestion examples.

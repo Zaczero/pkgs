@@ -63,8 +63,11 @@ print('from EWKB crs:', gm.from_wkb(ewkb).crs)
     [`CRS(4326) == CRS("OGC:CRS84")`][gometry.CRS] stays `False`, and a bare EWKB round-trip
     therefore loses the OGC spelling:
 
-    ```python title="partial: requires the preceding WKB setup"
-    from_wkb(Point(10, 50, crs="OGC:CRS84").to_wkb(include_srid=True)).crs
+    ```python exec="on" source="block" result="text"
+    import gometry as gm
+
+    ewkb = gm.Point(10, 50, crs="OGC:CRS84").to_wkb(include_srid=True)
+    print(gm.from_wkb(ewkb).crs)
     ```
 
     Pass `crs="OGC:CRS84"` at decode to restore the alias when the embedded SRID
