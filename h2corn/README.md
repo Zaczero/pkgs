@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  Up to 35× the throughput of the compared Uvicorn, Hypercorn, and Gunicorn
+  Up to 28× the throughput of the compared Uvicorn, Hypercorn, and Gunicorn
   configurations in a one-worker GET test. <a href="https://h2corn.monicz.dev/benchmarks/">Explore the benchmarks</a>.
 </p>
 
@@ -103,7 +103,7 @@ Moving an existing deployment? See the
 
 ## Benchmarks
 
-**9.9–35× the throughput** of the compared [Uvicorn](https://www.uvicorn.org/),
+**9.1–28× the throughput** of the compared [Uvicorn](https://www.uvicorn.org/),
 [Hypercorn](https://hypercorn.readthedocs.io/), and
 [Gunicorn](https://gunicorn.org/) configurations in the one-worker HTTP/1.1 GET
 benchmark. All serve the same [Starlette](https://www.starlette.io/) application

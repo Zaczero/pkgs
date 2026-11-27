@@ -6,15 +6,17 @@ hide:
 
 # Benchmarks
 
-**h2corn delivered 9.9–35× the throughput of the compared servers** in the
+**h2corn delivered 9.1–28× the throughput of the compared servers** in the
 one-worker HTTP/1.1 GET comparison. All serve the same
 [Starlette](https://www.starlette.io/) application over loopback; h2corn uses
 its profile-guided release wheel.
 
-**Connect on h2corn delivered 1.1–2.1× the throughput of
-[grpc.aio](https://grpc.io/docs/languages/python/)** in seven of eight gRPC
-workloads. Upload remained inconclusive. These compare complete stacks using
-common Python handlers and protobuf codecs, not the host server in isolation.
+**Connect on h2corn delivered 1.3–2.9× the throughput of
+[grpc.aio](https://grpc.io/docs/languages/python/)** across the five
+direction-resolved gRPC workloads (and 3.0× in the calibration-limited
+cleartext Duplex run), while Download and Upload remained inconclusive on the
+shared host. These compare complete stacks using common Python handlers and
+protobuf codecs, not the host server in isolation.
 
 --8<-- "bench/results/_generated/benchmark-results.md"
 
