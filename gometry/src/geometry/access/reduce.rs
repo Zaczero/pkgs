@@ -578,6 +578,7 @@ pub(crate) fn column_minmax(values: &[f64]) -> Option<(f64, f64)> {
 /// [`column_minmax`] passes (the `row_bounds` crossover policy).
 const XY_BOUNDS_SIMD_MIN: usize = super::crossover::FUSED_XY_BOUNDS;
 
+#[inline]
 pub(crate) fn xy_bounds_columns(xs: &[f64], ys: &[f64]) -> [f64; 4] {
     debug_assert!(!xs.is_empty());
     debug_assert_eq!(xs.len(), ys.len());

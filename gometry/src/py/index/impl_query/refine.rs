@@ -325,14 +325,24 @@ impl PySpatialIndex {
                         }
                         continue;
                     }
-                    if let Some(rect) = query_rect
-                        && let Some(verdict) =
+                    if let Some(rect) = query_rect {
+                        if let Some(verdict) =
                             rect_entry_shortcut(spec.predicate, rect, entry_bounds, row)
-                    {
-                        if verdict {
-                            out.push(idx);
+                        {
+                            if verdict {
+                                out.push(idx);
+                            }
+                            continue;
                         }
-                        continue;
+                        if spec.predicate == Predicate::Intersects
+                            && let Some(intersects) =
+                                crate::geometry::rectangle_intersects_row(rect, row)
+                        {
+                            if intersects {
+                                out.push(idx);
+                            }
+                            continue;
+                        }
                     }
                     if evaluator
                         .cartesian(row, Some(entry_bounds), element_count, || source.prepared())?

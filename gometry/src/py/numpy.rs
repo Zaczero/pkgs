@@ -5,7 +5,8 @@
 //! shape rather than each spelling out rust-numpy mechanics.
 
 use numpy::ndarray::{Array2, ArrayView1};
-use numpy::{Element, IntoPyArray as _, PyArray1, PyArrayMethods as _};
+use numpy::npyffi::{_PyArray_GET_ITEM_DATA, flags::NPY_ARRAY_WRITEABLE};
+use numpy::{Element, IntoPyArray as _, PyArray1, PyUntypedArrayMethods as _};
 use pyo3::PyClass;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -60,42 +61,53 @@ pub(crate) fn reject_masked_array(value: &Bound<'_, PyAny>) -> PyResult<()> {
     Ok(())
 }
 
-pub(crate) fn freeze<T, D>(array: &Bound<'_, numpy::PyArray<T, D>>) -> PyResult<()>
+/// Mark a freshly created, unaliased NumPy array read-only without going
+/// through `rust-numpy`'s global borrow-tracking map.
+fn freeze<T, D>(array: &Bound<'_, numpy::PyArray<T, D>>)
 where
     T: numpy::Element,
     D: numpy::ndarray::Dimension,
 {
-    array.try_readwrite()?.make_nonwriteable();
-    Ok(())
+    // SAFETY: every caller passes a newly constructed `PyArray` that has not
+    // yet been returned to Python or borrowed via `rust-numpy`, so no live
+    // mutable borrow exists and clearing `NPY_ARRAY_WRITEABLE` on its NumPy
+    // header flags is race-free and matches `PyReadwriteArray::make_nonwriteable`.
+    unsafe {
+        (*_PyArray_GET_ITEM_DATA(array.as_array_ptr())).flags &= !NPY_ARRAY_WRITEABLE;
+    }
 }
 
 pub(crate) fn float64_array(py: Python<'_>, values: Vec<f64>) -> PyResult<Py<PyAny>> {
     let array = values.try_into_pyarray(py)?;
-    freeze(&array)?;
+    freeze(&array);
     Ok(array.into_any().unbind())
 }
 
 pub(crate) fn bool_array(py: Python<'_>, values: Vec<bool>) -> PyResult<Py<PyAny>> {
     let array = values.try_into_pyarray(py)?;
-    freeze(&array)?;
+    freeze(&array);
     Ok(array.into_any().unbind())
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the PyResult signature shared by the sibling array return helpers"
+)]
 pub(crate) fn false_bool_array(py: Python<'_>, len: usize) -> PyResult<Py<PyAny>> {
     let array = PyArray1::<bool>::zeros(py, len, false);
-    freeze(&array)?;
+    freeze(&array);
     Ok(array.into_any().unbind())
 }
 
 pub(crate) fn int64_array(py: Python<'_>, values: Vec<i64>) -> PyResult<Py<PyAny>> {
-    let array = values.into_pyarray(py);
-    freeze(&array)?;
+    let array = values.try_into_pyarray(py)?;
+    freeze(&array);
     Ok(array.into_any().unbind())
 }
 
 pub(crate) fn uint64_array(py: Python<'_>, values: Vec<u64>) -> PyResult<Py<PyAny>> {
-    let array = values.into_pyarray(py);
-    freeze(&array)?;
+    let array = values.try_into_pyarray(py)?;
+    freeze(&array);
     Ok(array.into_any().unbind())
 }
 
@@ -130,7 +142,7 @@ pub(crate) fn float64_matrix(
     let array = Array2::from_shape_vec((rows, columns), values)
         .map_err(|_| PyValueError::new_err("matrix values do not match shape"))?
         .into_pyarray(py);
-    freeze(&array)?;
+    freeze(&array);
     Ok(array.into_any().unbind())
 }
 
@@ -185,7 +197,7 @@ where
             // backing; `pick`'s higher-ranked lifetime ties the slice to `slf`;
             // `owner` pins that same object as the NumPy base.
             let array = unsafe { PyArray1::borrow_from_array(&view, owner) };
-            freeze(&array)?;
+            freeze(&array);
             Ok(array.into_any().unbind())
         },
         FrozenSliceOr::Owned(other) => {

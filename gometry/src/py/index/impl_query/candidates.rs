@@ -53,6 +53,7 @@ impl PySpatialIndex {
 
     /// Append the handles whose envelopes meet `bounds`, ascending and unique
     /// — the whole answer for a planar envelope query.
+    #[inline]
     pub(crate) fn envelope_candidates_append_with_scratch(
         &self,
         bounds: Bounds,
@@ -381,13 +382,17 @@ impl PySpatialIndex {
         let geographic_envelopes =
             matches!(plan, PreparedIndexQuery::Candidates { .. }) && domain.is_geographic();
         let row_count = array.len();
-        let mut builder = CsrBuilder::<usize>::with_capacity(0, row_count);
+        let mut builder = CsrBuilder::<usize>::with_capacity(row_count.min(4096), row_count);
         let mut bitmap_scratch = Vec::new();
         if envelope_only {
+            let bulk_root = self.bulk.root_bounds();
+            let has_overflow = self.overflow.live_entry_count() > 0;
             // Missing and empty rows carry no bounds; the ListArray validity
             // mask distinguishes them after both append empty CSR windows.
             let mut append = |bounds: Option<crate::Bounds>| -> BatchResult<()> {
-                if let Some(bounds) = bounds {
+                if let Some(bounds) = bounds
+                    && (has_overflow || bulk_root.is_some_and(|root| root.intersects(bounds)))
+                {
                     self.envelope_candidates_append_with_scratch(
                         bounds,
                         builder.values_mut(),
@@ -406,7 +411,7 @@ impl PySpatialIndex {
             };
             if visited {
                 let (ids, offsets) = builder.finish();
-                return Ok(ListArray::from_int64_csr(ids, offsets)?
+                return Ok(ListArray::from_int64_csr_trusted(ids, offsets)?
                     .with_row_missing(array.missing().cloned()));
             }
         }

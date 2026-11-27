@@ -210,7 +210,31 @@ fn segment_intersects_rect(a: XY, b: XY, rect: Bounds) -> bool {
     orient2d(a, b, c1) != first
 }
 
+fn xy_slice_intersects_rect(xs: &[f64], ys: &[f64], rect: Bounds) -> bool {
+    let Some((&x0, x_tail)) = xs.split_first() else {
+        return false;
+    };
+    let Some((&y0, y_tail)) = ys.split_first() else {
+        return false;
+    };
+    let mut prev = XY::new(x0, y0);
+    if rect.contains_point(prev) {
+        return true;
+    }
+    for (&x, &y) in std::iter::zip(x_tail, y_tail) {
+        let next = XY::new(x, y);
+        if segment_intersects_rect(prev, next, rect) {
+            return true;
+        }
+        prev = next;
+    }
+    false
+}
+
 fn coords_intersect_rect(coords: &impl crate::geometry::Coordinates, rect: Bounds) -> bool {
+    if let Some((xs, ys)) = coords.xy_columns() {
+        return xy_slice_intersects_rect(xs, ys, rect);
+    }
     let count = coords.coord_count();
     if count == 0 {
         return false;
@@ -235,7 +259,40 @@ enum RingRectHit {
     Crossing,
 }
 
+fn xy_slice_ring_rect_hit(xs: &[f64], ys: &[f64], rect: Bounds) -> RingRectHit {
+    let Some((&x0, x_tail)) = xs.split_first() else {
+        return RingRectHit::None;
+    };
+    let Some((&y0, y_tail)) = ys.split_first() else {
+        return RingRectHit::None;
+    };
+    let mut prev = XY::new(x0, y0);
+    if rect.contains_point(prev) {
+        return RingRectHit::Vertex {
+            point: prev,
+            index: 0,
+        };
+    }
+    for (offset, (&x, &y)) in std::iter::zip(x_tail, y_tail).enumerate() {
+        let next = XY::new(x, y);
+        if rect.contains_point(next) {
+            return RingRectHit::Vertex {
+                point: next,
+                index: offset.wrapping_add(1),
+            };
+        }
+        if segment_intersects_rect(prev, next, rect) {
+            return RingRectHit::Crossing;
+        }
+        prev = next;
+    }
+    RingRectHit::None
+}
+
 fn ring_rect_hit(coords: &impl crate::geometry::Coordinates, rect: Bounds) -> RingRectHit {
+    if let Some((xs, ys)) = coords.xy_columns() {
+        return xy_slice_ring_rect_hit(xs, ys, rect);
+    }
     let count = coords.coord_count();
     if count == 0 {
         return RingRectHit::None;
@@ -260,19 +317,120 @@ fn ring_rect_hit(coords: &impl crate::geometry::Coordinates, rect: Bounds) -> Ri
     RingRectHit::None
 }
 
-/// Certify that vertex `index` of a hole-free 3- or 4-edge closed ring lies in
-/// the ring's occupied areal support without running full ray-cast point
-/// location. Retraced 1D spurs (`A->B->C->B->A`) and collinear folds fail this
-/// check and fall back to exact point location.
-fn simple_small_shell_vertex_is_occupied(
+/// Whether closed segment `(a, b)`'s axis-aligned bounding box contains `p`.
+#[inline]
+fn segment_aabb_contains(a: XY, b: XY, p: XY) -> bool {
+    let (minx, maxx) = if a.x <= b.x { (a.x, b.x) } else { (b.x, a.x) };
+    let (miny, maxy) = if a.y <= b.y { (a.y, b.y) } else { (b.y, a.y) };
+    p.x >= minx && p.x <= maxx && p.y >= miny && p.y <= maxy
+}
+
+/// Whether `point` lies strictly outside `ring`'s axis-aligned bounding box
+/// (so `ring` cannot touch or enclose `point` or any sufficiently small ball
+/// around `point`).
+fn ring_bounds_strictly_exclude(ring: &impl crate::geometry::Coordinates, point: XY) -> bool {
+    if let Some((xs, ys)) = ring.xy_columns() {
+        if xs.is_empty() {
+            return true;
+        }
+        let [minx, miny, maxx, maxy] = crate::geometry::xy_bounds_columns(xs, ys);
+        return point.x < minx || point.x > maxx || point.y < miny || point.y > maxy;
+    }
+    let count = ring.coord_count();
+    if count == 0 {
+        return true;
+    }
+    let first = ring.nth_coord(0).xy();
+    let mut minx = first.x;
+    let mut maxx = first.x;
+    let mut miny = first.y;
+    let mut maxy = first.y;
+    for index in 1..count {
+        let p = ring.nth_coord(index).xy();
+        if p.x < minx {
+            minx = p.x;
+        }
+        if p.x > maxx {
+            maxx = p.x;
+        }
+        if p.y < miny {
+            miny = p.y;
+        }
+        if p.y > maxy {
+            maxy = p.y;
+        }
+    }
+    point.x < minx || point.x > maxx || point.y < miny || point.y > maxy
+}
+
+/// Certify that vertex `index` of a closed shell ring has occupied areal
+/// support in any sufficiently small ball `B(v, eps)` around `v`:
+/// 1. The two incident edges `(prev, v)` and `(v, next)` meet at a strict angle
+///    (`orient2d(prev, v, next) != 0`), so `v` is not a collinear fold or 1D
+///    retraced spike.
+/// 2. No other (non-incident) segment of `shell` has an AABB containing `v`, so
+///    within `B(v, eps)` the only shell boundary segments are the two rays from
+///    `v`, whose winding parity differs by 1 across the corner — guaranteeing
+///    at least one occupied wedge in `B(v, eps)`.
+///
+/// Callers with holes must also verify that every hole's AABB strictly excludes
+/// `v` so no hole can touch or surround `B(v, eps)`.
+fn shell_vertex_is_isolated_corner(
     shell: &impl crate::geometry::Coordinates,
     index: usize,
 ) -> bool {
     use crate::geometry::numerics::product::ExactSign;
     use crate::geometry::tessellation::exact::orient2d;
 
+    if let Some((xs, ys)) = shell.xy_columns() {
+        let count = xs.len().min(ys.len());
+        if count < 4 {
+            return false;
+        }
+        let n = count.wrapping_sub(1);
+        let vertex_index = if index >= n { 0 } else { index };
+        let prev_index = if vertex_index == 0 {
+            n.wrapping_sub(1)
+        } else {
+            vertex_index.wrapping_sub(1)
+        };
+        let next_index = if vertex_index.wrapping_add(1) == n {
+            0
+        } else {
+            vertex_index.wrapping_add(1)
+        };
+        let xy = |i: usize| {
+            XY::new(
+                *xs.get(i).expect("ring x index in bounds"),
+                *ys.get(i).expect("ring y index in bounds"),
+            )
+        };
+        let prev = xy(prev_index);
+        let curr = xy(vertex_index);
+        let next = xy(next_index);
+        if orient2d(prev, curr, next) == ExactSign::Zero {
+            return false;
+        }
+        let mut a = xy(0);
+        for (edge_index, (&bx, &by)) in std::iter::zip(
+            xs.get(1..count).expect("ring x tail"),
+            ys.get(1..count).expect("ring y tail"),
+        )
+        .enumerate()
+        {
+            let b = XY::new(bx, by);
+            if edge_index != prev_index
+                && edge_index != vertex_index
+                && segment_aabb_contains(a, b, curr)
+            {
+                return false;
+            }
+            a = b;
+        }
+        return true;
+    }
     let count = shell.coord_count();
-    if !(count == 4 || count == 5) {
+    if count < 4 {
         return false;
     }
     let n = count.wrapping_sub(1);
@@ -293,12 +451,16 @@ fn simple_small_shell_vertex_is_occupied(
     if orient2d(prev, curr, next) == ExactSign::Zero {
         return false;
     }
-    if n == 4 {
-        let opposite_index = vertex_index.wrapping_add(2) % 4;
-        let opposite = shell.nth_coord(opposite_index).xy();
-        if same_point(opposite, curr) {
+    let mut a = shell.nth_coord(0).xy();
+    for edge_index in 0..n {
+        let b = shell.nth_coord(edge_index.wrapping_add(1)).xy();
+        if edge_index != prev_index
+            && edge_index != vertex_index
+            && segment_aabb_contains(a, b, curr)
+        {
             return false;
         }
+        a = b;
     }
     true
 }
@@ -308,19 +470,27 @@ fn polygon_row_intersects_rect(rect: Bounds, row: ShapeRow<'_>) -> Option<bool> 
     let shell = rings.next()?;
     let shell_hit = ring_rect_hit(&shell, rect);
     let mut first_hole = rings.next();
-    let has_holes = first_hole.is_some();
 
     let mut any_ring_hits = !matches!(shell_hit, RingRectHit::None);
     let mut vertex_in_rect = match shell_hit {
         RingRectHit::Vertex { point, index } => {
-            if !has_holes
-                && point.x > rect.minx()
+            if point.x > rect.minx()
                 && point.x < rect.maxx()
                 && point.y > rect.miny()
                 && point.y < rect.maxy()
-                && simple_small_shell_vertex_is_occupied(&shell, index)
+                && shell_vertex_is_isolated_corner(&shell, index)
             {
-                return Some(true);
+                let clear_of_holes = first_hole.as_ref().is_none_or(|hole0| {
+                    ring_bounds_strictly_exclude(hole0, point)
+                        && row
+                            .polygon_rings()
+                            .expect("polygon row has rings")
+                            .skip(2)
+                            .all(|hole| ring_bounds_strictly_exclude(&hole, point))
+                });
+                if clear_of_holes {
+                    return Some(true);
+                }
             }
             Some(point)
         },
@@ -388,17 +558,19 @@ fn polygon_part_intersects_rect(rect: Bounds, polygon: &crate::geometry::Polygon
     {
         return Some(false);
     }
-    let has_holes = !polygon.holes.is_empty();
     let shell_hit = ring_rect_hit(&polygon.shell, rect);
     let mut any_ring_hits = !matches!(shell_hit, RingRectHit::None);
     let mut vertex_in_rect = match shell_hit {
         RingRectHit::Vertex { point, index } => {
-            if !has_holes
-                && point.x > rect.minx()
+            if point.x > rect.minx()
                 && point.x < rect.maxx()
                 && point.y > rect.miny()
                 && point.y < rect.maxy()
-                && simple_small_shell_vertex_is_occupied(&polygon.shell, index)
+                && shell_vertex_is_isolated_corner(&polygon.shell, index)
+                && polygon
+                    .holes
+                    .iter()
+                    .all(|hole| ring_bounds_strictly_exclude(hole, point))
             {
                 return Some(true);
             }
@@ -462,7 +634,7 @@ fn polygon_part_intersects_rect(rect: Bounds, polygon: &crate::geometry::Polygon
 fn rectangle_intersects_shape(
     rect: Bounds,
     shape: &Shape,
-    owners: &mut crate::geometry::SharedShapeOwners,
+    owners: &mut Option<crate::geometry::SharedShapeOwners>,
 ) -> Option<bool> {
     match shape {
         Shape::Empty(..) => Some(false),
@@ -487,7 +659,9 @@ fn rectangle_intersects_shape(
             (!any_unknown).then_some(false)
         },
         Shape::GeometryCollection(parts) => {
-            if !owners.first_collection(parts.as_slice(), parts.members_are_shared()) {
+            let state =
+                owners.get_or_insert_with(crate::geometry::SharedShapeOwners::for_collections);
+            if !state.first_collection(parts.as_slice(), parts.members_are_shared()) {
                 return Some(false);
             }
             let mut any_unknown = false;
@@ -523,11 +697,8 @@ pub(crate) fn rectangle_intersects_row(rect: Bounds, row: ShapeRow<'_>) -> Optio
         ShapeRow::Handle(plan) => plan.shape(),
         ShapeRow::Point(_) | ShapeRow::Packed(_) => return None,
     };
-    rectangle_intersects_shape(
-        rect,
-        shape,
-        &mut crate::geometry::SharedShapeOwners::for_collections(),
-    )
+    let mut owners = None;
+    rectangle_intersects_shape(rect, shape, &mut owners)
 }
 
 #[cfg(test)]

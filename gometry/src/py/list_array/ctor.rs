@@ -57,22 +57,37 @@ impl ListArray {
     /// Adopt an already-built int64 CSR batch — the zero-copy hand-off from
     /// kernels that stream matches directly.
     pub fn from_int64_csr(ids: Vec<usize>, offsets: Vec<i64>) -> Result<Self> {
-        // Row ids are bounded by `isize::MAX` (the Vec length bound), so they
-        // always fit in i64; the in-place cast reuses that allocation on 64-bit
-        // targets. The fallback arm only fires on an allocation-layout mismatch.
-        fn cast_usize_vec(values: Vec<usize>) -> Result<Vec<i64>> {
-            crate::collections::try_cast_vec_in_place(values).or_else(|values| {
-                values
-                    .into_iter()
-                    .map(|value| {
-                        i64::try_from(value).map_err(|_| {
-                            ResourceError::SizeOverflowContext("index does not fit in int64").into()
-                        })
+        Self::from_int64_values_csr(Self::cast_usize_vec(ids)?, offsets)
+    }
+
+    /// Adopt a CSR batch produced directly by a crate-owned [`CsrBuilder`]
+    /// whose offsets are guaranteed monotonic, zero-origin, and matched to
+    /// `ids.len()`.
+    pub(crate) fn from_int64_csr_trusted(ids: Vec<usize>, offsets: Vec<i64>) -> Result<Self> {
+        debug_assert!(validate_csr_offsets(&offsets, ids.len()).is_ok());
+        let row_count = offsets.len().wrapping_sub(1);
+        Ok(Self {
+            values: ListArrayValues::Int64(SharedSlice::from_vec(Self::cast_usize_vec(ids)?)),
+            offsets: SharedSlice::from_vec(offsets),
+            rows: 0..row_count,
+            missing: None,
+        })
+    }
+
+    // Row ids are bounded by `isize::MAX` (the Vec length bound), so they
+    // always fit in i64; the in-place cast reuses that allocation on 64-bit
+    // targets. The fallback arm only fires on an allocation-layout mismatch.
+    fn cast_usize_vec(values: Vec<usize>) -> Result<Vec<i64>> {
+        crate::collections::try_cast_vec_in_place(values).or_else(|values| {
+            values
+                .into_iter()
+                .map(|value| {
+                    i64::try_from(value).map_err(|_| {
+                        ResourceError::SizeOverflowContext("index does not fit in int64").into()
                     })
-                    .collect::<Result<Vec<_>>>()
-            })
-        }
-        Self::from_int64_values_csr(cast_usize_vec(ids)?, offsets)
+                })
+                .collect::<Result<Vec<_>>>()
+        })
     }
 
     pub(super) fn from_geometry_csr(values: PyGeometryArray, offsets: Vec<i64>) -> Result<Self> {

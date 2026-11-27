@@ -447,6 +447,16 @@ pub(crate) fn coverage_union_all(py: Python<'_>, values: &Bound<'_, PyAny>) -> P
     };
     let shape = py
         .detach(move || {
+            if domain == crate::geometry::TopologyDomain::Cartesian
+                && let CoverageSource::Array(array) = &source
+                && let Some(fast) = crate::geometry::coverage_union_packed_polygons_cartesian(
+                    array.storage(),
+                    array.missing(),
+                )
+                .map_err(|err| (err, None))?
+            {
+                return Ok(fast);
+            }
             let shapes = match source {
                 CoverageSource::Array(array) => {
                     array.present_shapes().map_err(|err| (err, None))?

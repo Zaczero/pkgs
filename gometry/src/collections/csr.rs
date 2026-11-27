@@ -7,12 +7,14 @@ pub(crate) trait CsrOffset: Copy + Default + Ord {
 }
 
 impl CsrOffset for i64 {
+    #[inline]
     fn checked_end(end: usize) -> Result<Self> {
         Self::try_from(end).map_err(|_| ResourceError::SizeOverflow.into())
     }
 }
 
 impl CsrOffset for i32 {
+    #[inline]
     fn checked_end(end: usize) -> Result<Self> {
         Self::try_from(end)
             .map_err(|_| crate::geometry::GeometryErrorKind::OffsetCapacityExceeded.into())
@@ -62,6 +64,7 @@ impl<T, Offset: CsrOffset> CsrBuilder<T, Offset> {
     /// Append a checked row end after values have been emitted. This is also
     /// used by packed representations whose physical value count differs from
     /// the logical row count (for example, four vertices per triangle).
+    #[inline]
     pub(crate) fn push_end(&mut self, end: usize) -> Result<()> {
         let end = match Offset::checked_end(end) {
             Ok(end) => end,

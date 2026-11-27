@@ -109,6 +109,7 @@ impl PyGeometryArray {
     /// Visit each logical row's planar bounds in row order, straight off the
     /// packed columns: `None` for a missing or empty row. Mixed storage has
     /// no columnar fold; it visits nothing and returns `false`.
+    #[inline]
     pub(crate) fn try_for_each_element_bounds<E>(
         &self,
         mut visit: impl FnMut(Option<Bounds>) -> std::result::Result<(), E>,

@@ -8,6 +8,8 @@ use crate::geometry::publication::{
     FinishedGeometry, ProducerReceipt, PublicationCall, PublicationOutcome, PublicationRejection,
     StorageTarget, finish_geographic,
 };
+use crate::geometry::storage::{GeometryArrayStorage, ValidityMask};
+use crate::geometry::tessellation::exact::ExactDyadic;
 use crate::geometry::{
     CoordSeq, GeometryErrorKind, OverlayOp, Shape, SourceArcContext, carry_overlay_ordinates,
     polygon_parts_to_shape,
@@ -246,6 +248,305 @@ pub(crate) fn coverage_clean<S: std::borrow::Borrow<Shape>>(
     }
 }
 
+/// Fast zero-`Shape` Cartesian 2D coverage union directly over identity-mapped
+/// packed polygon storage (`PackedStorage::Polygons` with no missing rows and
+/// no Z/M ordinates).
+///
+/// Validates the exact same coverage invariants as [`coverage_union_topo`] —
+/// coincident-row rejection, unmatched-edge midpoint location and proper
+/// crossing checks, and output validity — while keeping all boundary segments
+/// in one flat `Vec<Segment>` and materializing `PreparedPlan` only for the
+/// sparse candidate rows bordering unmatched edges. Returns `Ok(None)` to
+/// defer to the general `Shape` path for singletons, completely disjoint rows,
+/// pinch vertices, or non-identity/nullable/3D storage.
+#[expect(
+    clippy::iter_over_hash_type,
+    reason = "order-independent boolean validity check and edge survivor extraction"
+)]
+pub(crate) fn coverage_union_packed_polygons_cartesian(
+    storage: &GeometryArrayStorage,
+    missing: Option<&ValidityMask>,
+) -> Result<Option<Shape>> {
+    use crate::collections::{try_hash_map, try_hash_map_with_capacity};
+    #[cfg(test)]
+    use crate::geometry::coverage::validate::record_row_candidate_work;
+    use crate::geometry::coverage::validate::{
+        CoverageRowIndex, exact_segment_midpoint, segment_crosses_any,
+    };
+    use crate::geometry::storage::PackedStorage;
+    use crate::geometry::{
+        Bounds, Loc, PointKey, PreparedPlan, Segment, ShapeData, XY, canonical_f64_bits,
+        same_point, undirected_segment_edge_key, xy_bounds_columns,
+    };
+
+    if missing.is_some() {
+        return Ok(None);
+    }
+    let GeometryArrayStorage::Packed(PackedStorage::Polygons {
+        coords,
+        ring_offsets,
+        polygon_offsets,
+        row_map,
+    }) = storage
+    else {
+        return Ok(None);
+    };
+    if !row_map.is_identity() || coords.axes().has_z() || coords.axes().has_m() {
+        return Ok(None);
+    }
+    let poly_offs = polygon_offsets.as_slice();
+    let row_count = poly_offs.len().saturating_sub(1);
+    if row_count < 2 || u32::try_from(row_count).is_err() {
+        return Ok(None);
+    }
+    let xs = coords.xs();
+    let ys = coords.ys();
+    let rings = ring_offsets.as_slice();
+
+    let mut all_segments: Vec<Segment> = Vec::with_capacity(xs.len());
+    let mut seg_ranges: Vec<(usize, usize)> = Vec::with_capacity(row_count);
+    let mut row_bounds: Vec<Option<Bounds>> = Vec::with_capacity(row_count);
+    let mut incidences: HashMap<(PointKey, PointKey), (Segment, u32, u32)> =
+        try_hash_map_with_capacity((xs.len() / 2).max(64))?;
+    let mut non_empty_rows = 0_usize;
+    let mut any_shared = false;
+
+    for (row_idx, pair) in poly_offs.windows(2).enumerate() {
+        let [p_start, p_end] = pair else {
+            unreachable!("two-offset windows contain two values");
+        };
+        let r_start = *p_start as usize;
+        let r_end = *p_end as usize;
+        let seg_start = all_segments.len();
+        if r_start == r_end {
+            seg_ranges.push((seg_start, seg_start));
+            row_bounds.push(None);
+            continue;
+        }
+        let c_start = *rings.get(r_start).expect("admitted ring start") as usize;
+        let c_end = *rings.get(r_end).expect("admitted ring end") as usize;
+        if c_start == c_end {
+            seg_ranges.push((seg_start, seg_start));
+            row_bounds.push(None);
+            continue;
+        }
+        non_empty_rows = non_empty_rows.wrapping_add(1);
+        let [minx, miny, maxx, maxy] = xy_bounds_columns(
+            xs.get(c_start..c_end).expect("admitted polygon xs"),
+            ys.get(c_start..c_end).expect("admitted polygon ys"),
+        );
+        row_bounds.push(Some(Bounds::new_raw(minx, miny, maxx, maxy)));
+        let row_u32 = row_idx as u32;
+        for ring_pair in rings
+            .get(r_start..=r_end)
+            .expect("admitted polygon ring slice")
+            .windows(2)
+        {
+            let [rs, re] = ring_pair else {
+                unreachable!("two-offset windows contain two values");
+            };
+            let rs = *rs as usize;
+            let re = *re as usize;
+            if re.saturating_sub(rs) < 2 {
+                continue;
+            }
+            let rxs = xs.get(rs..re).expect("admitted ring xs");
+            let rys = ys.get(rs..re).expect("admitted ring ys");
+            let mut prev = XY::new(
+                *rxs.first().expect("ring x0"),
+                *rys.first().expect("ring y0"),
+            );
+            for (&x, &y) in rxs.iter().skip(1).zip(rys.iter().skip(1)) {
+                let next = XY::new(x, y);
+                if same_point(prev, next) {
+                    prev = next;
+                    continue;
+                }
+                let segment = Segment {
+                    start: prev,
+                    end: next,
+                };
+                all_segments.push(segment);
+                let key = undirected_segment_edge_key(segment);
+                incidences
+                    .entry(key)
+                    .and_modify(|entry| {
+                        entry.1 = entry.1.saturating_add(1);
+                        any_shared = true;
+                    })
+                    .or_insert((segment, 1, row_u32));
+                prev = next;
+            }
+        }
+        let seg_end = all_segments.len();
+        seg_ranges.push((seg_start, seg_end));
+    }
+
+    if non_empty_rows < 2 || !any_shared {
+        return Ok(None);
+    }
+
+    // Coincident-row check (exact same canonical bounds + edge-multiset check).
+    {
+        let mut by_bounds = try_hash_map_with_capacity(row_count)?;
+        let mut duplicate_bounds = try_hash_map()?;
+        for (index, &bounds) in row_bounds.iter().enumerate() {
+            let Some(bounds) = bounds else { continue };
+            let key = [
+                canonical_f64_bits(bounds.minx()),
+                canonical_f64_bits(bounds.miny()),
+                canonical_f64_bits(bounds.maxx()),
+                canonical_f64_bits(bounds.maxy()),
+            ];
+            match by_bounds.entry(key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(index);
+                },
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let existing = *slot.get();
+                    match duplicate_bounds.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(dup) => {
+                            dup.insert(vec![existing, index]);
+                        },
+                        std::collections::hash_map::Entry::Occupied(mut dup) => {
+                            dup.get_mut().push(index);
+                        },
+                    }
+                },
+            }
+        }
+        drop(by_bounds);
+        for group in duplicate_bounds.into_values() {
+            let mut by_edges = try_hash_map_with_capacity(group.len())?;
+            for index in group {
+                let &(s0, s1) = seg_ranges.get(index).expect("row seg range");
+                let mut edges: Vec<_> = all_segments
+                    .get(s0..s1)
+                    .expect("row seg slice")
+                    .iter()
+                    .copied()
+                    .map(undirected_segment_edge_key)
+                    .collect();
+                edges.sort_unstable();
+                if by_edges.insert(edges, index).is_some() {
+                    return Err(GeometryErrorKind::InvalidCoverage {
+                        operation: "coverage_union_all",
+                    }
+                    .into());
+                }
+            }
+        }
+    }
+
+    // Build flat STR index over non-empty row bounds and validate unmatched edges.
+    let row_index = (row_count >= 65).then(|| {
+        CoverageRowIndex::build(
+            row_bounds
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, bounds)| bounds.map(|b| (idx, b))),
+            non_empty_rows,
+        )
+    });
+
+    // Sparse cache of PreparedPlans materialized only for boundary candidate rows.
+    let mut plan_cache: HashMap<usize, PreparedPlan> = try_hash_map()?;
+    let check_candidate = |segment: Segment,
+                           midpoint: &[ExactDyadic; 3],
+                           candidate_row: usize,
+                           plan_cache: &mut HashMap<usize, PreparedPlan>|
+     -> Result<bool> {
+        let plan = match plan_cache.entry(candidate_row) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let shape = storage.row(candidate_row).to_shape()?;
+                let data = ShapeData::new(shape);
+                data.seed_bounds(row_bounds.get(candidate_row).copied().flatten());
+                entry.insert(PreparedPlan::new(data))
+            },
+        };
+        if plan.locate_exact(midpoint)?.location != Loc::Exterior {
+            return Ok(true);
+        }
+        let &(s0, s1) = seg_ranges.get(candidate_row).expect("candidate seg range");
+        let other_segs = all_segments
+            .get(s0..s1)
+            .expect("candidate seg slice");
+        Ok(segment_crosses_any(segment, other_segs))
+    };
+
+    let mut survivors = Vec::new();
+    let mut has_high_multiplicity = false;
+    for &(segment, count, owner_row) in incidences.values() {
+        if count == 2 {
+            continue;
+        }
+        if count == 1 {
+            survivors.push(segment);
+        } else {
+            has_high_multiplicity = true;
+        }
+        let owner = owner_row as usize;
+        let query = Bounds::new_raw(
+            segment.start.x.min(segment.end.x),
+            segment.start.y.min(segment.end.y),
+            segment.start.x.max(segment.end.x),
+            segment.start.y.max(segment.end.y),
+        );
+        let mut midpoint_cache = None;
+        let offending = if let Some(index) = &row_index {
+            let flow = index.for_each_intersecting(query, |candidate_row, _bounds| {
+                #[cfg(test)]
+                record_row_candidate_work();
+                if candidate_row != owner {
+                    let midpoint = match &midpoint_cache {
+                        Some(mid) => mid,
+                        None => midpoint_cache.insert(exact_segment_midpoint(segment)?),
+                    };
+                    if check_candidate(segment, midpoint, candidate_row, &mut plan_cache)? {
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
+                }
+                Ok::<_, crate::error::Error>(std::ops::ControlFlow::Continue(()))
+            })?;
+            flow.is_break()
+        } else {
+            let mut found = false;
+            for (candidate_row, &bounds) in row_bounds.iter().enumerate() {
+                #[cfg(test)]
+                record_row_candidate_work();
+                if candidate_row != owner && bounds.is_some_and(|b| b.intersects(query)) {
+                    let midpoint = match &midpoint_cache {
+                        Some(mid) => mid,
+                        None => midpoint_cache.insert(exact_segment_midpoint(segment)?),
+                    };
+                    if check_candidate(segment, midpoint, candidate_row, &mut plan_cache)? {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        if offending {
+            return Err(GeometryErrorKind::InvalidCoverage {
+                operation: "coverage_union_all",
+            }
+            .into());
+        }
+    }
+
+    if survivors.is_empty() {
+        return Ok(Some(Shape::empty_polygon()));
+    }
+    if !has_high_multiplicity
+        && let Some(shape) = fast_dissolve_survivors(&survivors)?
+    {
+        return Ok(Some(shape));
+    }
+    Ok(None)
+}
+
 /// Dissolve a valid geographic coverage from its original Q source roots when
 /// raw bounds cross the longitude seam.
 pub(crate) fn coverage_union_topo<S: std::borrow::Borrow<Shape>>(
@@ -329,7 +630,7 @@ fn coverage_union_inner<S: std::borrow::Borrow<Shape>>(
     if prepared
         .edge_incidences
         .values()
-        .all(|&(_, count)| count == 1)
+        .all(|&(_, count, _)| count == 1)
         && prepared.rows.iter().try_fold(true, |ok, row| {
             Ok::<_, crate::error::Error>(ok && row.shape.validate()?.is_none())
         })?
@@ -391,12 +692,12 @@ fn coverage_union_inner<S: std::borrow::Borrow<Shape>>(
             .iter()
             .any(|shape| shape.has_z() || shape.has_m())
         {
-            return dissolve_edge_incidences(&prepared.rows, prepared.edge_incidences);
+            return dissolve_edge_incidences(prepared.edge_incidences);
         }
         return coverage_union_geographic_ordinary(&source_refs, context);
     }
     carry_overlay_ordinates(
-        dissolve_edge_incidences(&prepared.rows, prepared.edge_incidences)?,
+        dissolve_edge_incidences(prepared.edge_incidences)?,
         &source_refs,
         OverlayOp::Union,
         false,
@@ -500,150 +801,92 @@ fn coverage_union_geographic<S: std::borrow::Borrow<Shape>>(
     }
 }
 
-/// O(E) exterior/hole ring reconstruction for valid non-overlapping coverages
-/// whose surviving boundary vertices all have degree 2 (out-degree 1). Each
-/// source ring is oriented so occupied interior lies to the left; surviving
-/// directed edges chain into simple CCW shells and CW holes without entering
-/// `ExactSourceInventory::partition()`. Any pinch vertex (degree > 2),
-/// degenerate winding, or unexpected invalidity falls back to exact partition.
-fn fast_dissolve_coverage_rows(
-    rows: &[super::validate::CoverageRow<'_>],
-    incidences: &HashMap<
-        (crate::geometry::PointKey, crate::geometry::PointKey),
-        (crate::geometry::Segment, usize),
-    >,
-) -> Result<Option<Shape>> {
+/// O(E_survivors) ring reconstruction directly from the surviving exterior
+/// edges (`count == 1`) already extracted in `incidences`, without re-walking
+/// the input polygons. Any pinch vertex (degree != 2), higher-multiplicity
+/// edge (`count > 2`), degenerate ring, or unexpected invalidity falls back to
+/// `ExactSourceInventory`.
+fn fast_dissolve_survivors(survivors: &[crate::geometry::Segment]) -> Result<Option<Shape>> {
     use crate::collections::try_hash_map_with_capacity;
     use crate::geometry::{
-        CoordSeqBuilder, CoordinateAxes, Coordinates as _, Loc, Point, PointKey, Polygon, Ring,
-        RingWinding, Segment, XY, cartesian_polygon_point_location, ring_winding, same_point,
-        undirected_segment_edge_key,
+        Bounds, CoordSeqBuilder, CoordinateAxes, Coordinates as _, Loc, Point, PointKey, Polygon,
+        Ring, RingWinding, XY, cartesian_polygon_point_location, ring_winding,
     };
 
-    if incidences.values().any(|&(_, count)| count > 2) {
-        return Ok(None);
-    }
-
-    let survivor_count = incidences
-        .values()
-        .filter(|&&(_, count)| count == 1)
-        .count();
-    if survivor_count == 0 {
+    if survivors.is_empty() {
         return Ok(Some(Shape::empty_polygon()));
     }
 
-    let mut edges: Vec<(PointKey, XY, PointKey, XY)> = Vec::with_capacity(survivor_count);
-    let mut outgoing: HashMap<PointKey, usize> = try_hash_map_with_capacity(survivor_count)?;
-
-    let mut push_ring_edges = |ring: &Ring, want_ccw: bool| -> Option<()> {
-        let winding = ring_winding(ring);
-        let reverse = match (winding, want_ccw) {
-            (RingWinding::Degenerate, _) => return None,
-            (RingWinding::CounterClockwise, true) | (RingWinding::Clockwise, false) => false,
-            (RingWinding::Clockwise, true) | (RingWinding::CounterClockwise, false) => true,
-        };
-        let count = ring.coord_count();
-        if count < 2 {
-            return None;
+    // Build undirected adjacency over surviving edges only (e.g. 400 exterior
+    // edges for a 10,000-parcel grid instead of re-walking 40,000 edges).
+    let mut adj: HashMap<PointKey, [usize; 2]> = try_hash_map_with_capacity(survivors.len())?;
+    let mut edge_keys: Vec<(PointKey, PointKey)> = Vec::with_capacity(survivors.len());
+    for (edge_idx, &segment) in survivors.iter().enumerate() {
+        let a = PointKey::new(segment.start);
+        let b = PointKey::new(segment.end);
+        if a == b {
+            return Ok(None);
         }
-        let mut prev = ring.nth_coord(0).xy();
-        for index in 1..count {
-            let next = ring.nth_coord(index).xy();
-            if same_point(prev, next) {
-                prev = next;
-                continue;
-            }
-            let key = undirected_segment_edge_key(Segment {
-                start: prev,
-                end: next,
-            });
-            if incidences.get(&key).is_some_and(|&(_, count)| count == 1) {
-                let (start, end) = if reverse { (next, prev) } else { (prev, next) };
-                let start_key = PointKey::new(start);
-                let end_key = PointKey::new(end);
-                let edge_idx = edges.len();
-                if outgoing.insert(start_key, edge_idx).is_some() {
-                    // Pinch vertex (out-degree >= 2): defer to exact partition.
-                    return None;
-                }
-                edges.push((start_key, start, end_key, end));
-            }
-            prev = next;
-        }
-        Some(())
-    };
-
-    for row in rows {
-        match row.shape {
-            Shape::Polygon(polygon) => {
-                if push_ring_edges(&polygon.shell, true).is_none() {
-                    return Ok(None);
-                }
-                for hole in polygon.holes.iter() {
-                    if push_ring_edges(hole, false).is_none() {
+        edge_keys.push((a, b));
+        for key in [a, b] {
+            match adj.entry(key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert([edge_idx, usize::MAX]);
+                },
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let pair = slot.get_mut();
+                    if pair[1] != usize::MAX {
+                        // Degree >= 3 (pinch vertex): defer to exact partition.
                         return Ok(None);
                     }
-                }
-            },
-            Shape::MultiPolygon(polygons) => {
-                for polygon in polygons.iter() {
-                    if push_ring_edges(&polygon.shell, true).is_none() {
-                        return Ok(None);
-                    }
-                    for hole in polygon.holes.iter() {
-                        if push_ring_edges(hole, false).is_none() {
-                            return Ok(None);
-                        }
-                    }
-                }
-            },
-            Shape::Empty(..) => {},
-            Shape::Point(_)
-            | Shape::MultiPoint(_)
-            | Shape::LineString(_)
-            | Shape::MultiLineString(_)
-            | Shape::GeometryCollection(_) => return Ok(None),
+                    pair[1] = edge_idx;
+                },
+            }
         }
     }
-
-    if edges.len() != survivor_count {
+    if adj.values().any(|pair| pair[1] == usize::MAX) {
+        // Dangling vertex (degree 1): defer to exact partition.
         return Ok(None);
     }
 
-    let mut visited = vec![false; edges.len()];
-    let mut shells: Vec<Ring> = Vec::new();
-    let mut holes: Vec<Ring> = Vec::new();
+    let mut visited = vec![false; survivors.len()];
+    let mut rings: Vec<Ring> = Vec::new();
     let mut cycle_points: Vec<XY> = Vec::new();
 
-    for start_edge in 0..edges.len() {
-        if visited.get(start_edge).copied().unwrap_or(true) {
+    for start_edge in 0..survivors.len() {
+        if *visited.get(start_edge).expect("edge index within visited") {
             continue;
         }
         cycle_points.clear();
-        let Some(&(first_key, first_xy, ..)) = edges.get(start_edge) else {
-            return Ok(None);
-        };
-        let mut current_edge = start_edge;
+        let start_seg = *survivors.get(start_edge).expect("edge index in survivors");
+        let &(first_key, mut curr_key) = edge_keys
+            .get(start_edge)
+            .expect("edge index within edge_keys");
+        cycle_points.push(start_seg.start);
+        let mut curr_edge = start_edge;
+        *visited.get_mut(start_edge).expect("edge index in visited") = true;
         loop {
-            let Some(seen) = visited.get_mut(current_edge) else {
+            if curr_key == first_key {
+                break;
+            }
+            let &(_, eb) = edge_keys.get(curr_edge).expect("edge key in bounds");
+            let seg = *survivors.get(curr_edge).expect("edge in survivors");
+            let curr_xy = if curr_key == eb { seg.end } else { seg.start };
+            cycle_points.push(curr_xy);
+
+            let Some(&[e0, e1]) = adj.get(&curr_key) else {
                 return Ok(None);
             };
+            let next_edge = if e0 == curr_edge { e1 } else { e0 };
+            let seen = visited.get_mut(next_edge).expect("next_edge in visited");
             if std::mem::replace(seen, true) {
                 return Ok(None);
             }
-            let Some(&(_, start_xy, end_key, _)) = edges.get(current_edge) else {
-                return Ok(None);
-            };
-            cycle_points.push(start_xy);
-            if end_key == first_key {
-                break;
-            }
-            let Some(&next_edge) = outgoing.get(&end_key) else {
-                return Ok(None);
-            };
-            current_edge = next_edge;
+            let &(na, nb) = edge_keys.get(next_edge).expect("next_edge in edge_keys");
+            curr_key = if na == curr_key { nb } else { na };
+            curr_edge = next_edge;
         }
-        cycle_points.push(first_xy);
+        cycle_points.push(start_seg.start);
         if cycle_points.len() < Ring::MIN_VERTICES_CLOSED {
             return Ok(None);
         }
@@ -654,92 +897,123 @@ fn fast_dissolve_coverage_rows(
         let Some(ring) = Ring::from_closed(builder.finish()?) else {
             return Ok(None);
         };
-        match ring_winding(&ring) {
-            RingWinding::CounterClockwise => shells.push(ring),
-            RingWinding::Clockwise => holes.push(ring),
-            RingWinding::Degenerate => return Ok(None),
+        rings.push(ring);
+    }
+
+    if rings.is_empty() {
+        return Ok(Some(Shape::empty_polygon()));
+    }
+
+    let orient_ring = |ring: Ring, want_ccw: bool| -> Result<Option<Ring>> {
+        match (ring_winding(&ring), want_ccw) {
+            (RingWinding::Degenerate, _) => Ok(None),
+            (RingWinding::CounterClockwise, true) | (RingWinding::Clockwise, false) => {
+                Ok(Some(ring))
+            },
+            (RingWinding::Clockwise, true) | (RingWinding::CounterClockwise, false) => {
+                let count = ring.coord_count();
+                let mut builder = CoordSeqBuilder::with_capacity(CoordinateAxes::XY, count);
+                for index in (0..count).rev() {
+                    builder.push(ring.nth_coord(index));
+                }
+                Ok(Ring::from_closed(builder.finish()?))
+            },
         }
-    }
+    };
 
-    if shells.is_empty() {
-        return Ok(holes.is_empty().then(Shape::empty_polygon));
-    }
-
-    let mut polygons: Vec<Polygon> = if holes.is_empty() {
-        shells
-            .into_iter()
-            .map(|shell| Polygon::new(shell, Vec::new()))
-            .collect()
-    } else if shells.len() == 1 {
-        let shell = shells.into_iter().next().expect("one dissolved shell");
-        let shell_poly = Polygon::new(shell, Vec::new());
-        let Some(shell_bounds) = shell_poly.bounds() else {
+    let mut polygons: Vec<Polygon> = if rings.len() == 1 {
+        let ring = rings.into_iter().next().expect("single ring");
+        let Some(shell) = orient_ring(ring, true)? else {
             return Ok(None);
         };
-        for hole in &holes {
-            let Some(hole_bounds) = crate::geometry::Bounds::from_coords(hole.coords()) else {
-                return Ok(None);
-            };
-            if hole_bounds.minx() < shell_bounds.minx()
-                || hole_bounds.maxx() > shell_bounds.maxx()
-                || hole_bounds.miny() < shell_bounds.miny()
-                || hole_bounds.maxy() > shell_bounds.maxy()
-            {
-                return Ok(None);
-            }
-            let probe = hole.nth_coord(0);
-            if cartesian_polygon_point_location(&shell_poly, probe) != Loc::Interior {
-                return Ok(None);
-            }
-        }
-        vec![Polygon::new(shell_poly.shell, holes)]
+        vec![Polygon::new(shell, Vec::new())]
     } else {
-        let mut shell_polys: Vec<(Polygon, crate::geometry::Bounds, f64, Vec<Ring>)> =
-            Vec::with_capacity(shells.len());
-        for shell in shells {
-            let poly = Polygon::new(shell, Vec::new());
-            let Some(bounds) = poly.bounds() else {
+        // Multiple simple rings: classify outer shells (even nesting depth) vs
+        // holes (odd nesting depth) by descending area and point-in-polygon.
+        let mut entries: Vec<(Ring, Bounds, f64)> = Vec::with_capacity(rings.len());
+        for ring in rings {
+            let Some(bounds) = Bounds::from_coords(ring.coords()) else {
                 return Ok(None);
             };
-            let area = poly.area();
-            shell_polys.push((poly, bounds, area, Vec::new()));
+            let Some(ccw) = orient_ring(ring, true)? else {
+                return Ok(None);
+            };
+            let area = Polygon::new(ccw.clone(), Vec::new()).area();
+            entries.push((ccw, bounds, area));
         }
-        for hole in holes {
-            let Some(hole_bounds) = crate::geometry::Bounds::from_coords(hole.coords()) else {
-                return Ok(None);
-            };
-            let hole_area = Polygon::new(hole.clone(), Vec::new()).area();
-            let probe = hole.nth_coord(0);
-            let mut best: Option<(usize, f64)> = None;
-            for (index, (shell_poly, shell_bounds, shell_area, _)) in shell_polys.iter().enumerate()
-            {
-                if *shell_area <= hole_area
-                    || hole_bounds.minx() < shell_bounds.minx()
-                    || hole_bounds.maxx() > shell_bounds.maxx()
-                    || hole_bounds.miny() < shell_bounds.miny()
-                    || hole_bounds.maxy() > shell_bounds.maxy()
+        entries.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
+
+        let mut shells: Vec<(Polygon, Vec<Ring>)> = Vec::new();
+        let mut parents: Vec<Option<usize>> = vec![None; entries.len()];
+        let mut depths: Vec<usize> = vec![0; entries.len()];
+        let entry_polys: Vec<Polygon> = entries
+            .iter()
+            .map(|(ring, _, _)| Polygon::new(ring.clone(), Vec::new()))
+            .collect();
+
+        for i in 0..entries.len() {
+            let (ring_i, bounds_i, area_i) = entries.get(i).expect("ring entry in bounds");
+            let probe = ring_i.nth_coord(0);
+            let mut parent: Option<usize> = None;
+            let mut depth = 0_usize;
+            for j in (0..i).rev() {
+                let (_, bounds_j, area_j) = entries.get(j).expect("outer ring entry in bounds");
+                if *area_j <= *area_i
+                    || bounds_i.minx() < bounds_j.minx()
+                    || bounds_i.maxx() > bounds_j.maxx()
+                    || bounds_i.miny() < bounds_j.miny()
+                    || bounds_i.maxy() > bounds_j.maxy()
                 {
                     continue;
                 }
-                if best.is_some_and(|(_, best_area)| *shell_area >= best_area) {
-                    continue;
-                }
-                if cartesian_polygon_point_location(shell_poly, probe) == Loc::Interior {
-                    best = Some((index, *shell_area));
+                let poly_j = entry_polys.get(j).expect("outer polygon in bounds");
+                if cartesian_polygon_point_location(poly_j, probe) == Loc::Interior {
+                    if parent.is_none() {
+                        parent = Some(j);
+                    }
+                    depth = depth.wrapping_add(1);
                 }
             }
-            let Some((owner_idx, _)) = best else {
-                return Ok(None);
-            };
-            shell_polys
-                .get_mut(owner_idx)
-                .expect("assigned owner shell index is in bounds")
-                .3
-                .push(hole);
+            *parents.get_mut(i).expect("parent slot in bounds") = parent;
+            *depths.get_mut(i).expect("depth slot in bounds") = depth;
         }
-        shell_polys
+
+        let mut entry_to_shell: Vec<Option<usize>> = vec![None; entries.len()];
+        for (i, ((ring, _, _), (&depth, &parent))) in entries
             .into_iter()
-            .map(|(poly, _, _, assigned_holes)| Polygon::new(poly.shell, assigned_holes))
+            .zip(depths.iter().zip(parents.iter()))
+            .enumerate()
+        {
+            if depth.is_multiple_of(2) {
+                let shell_idx = shells.len();
+                *entry_to_shell
+                    .get_mut(i)
+                    .expect("shell index slot in bounds") = Some(shell_idx);
+                shells.push((Polygon::new(ring, Vec::new()), Vec::new()));
+            } else {
+                let Some(parent_idx) = parent else {
+                    return Ok(None);
+                };
+                let Some(shell_idx) = entry_to_shell
+                    .get(parent_idx)
+                    .copied()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                let Some(hole) = orient_ring(ring, false)? else {
+                    return Ok(None);
+                };
+                shells
+                    .get_mut(shell_idx)
+                    .expect("owner shell index in bounds")
+                    .1
+                    .push(hole);
+            }
+        }
+        shells
+            .into_iter()
+            .map(|(poly, assigned_holes)| Polygon::new(poly.shell, assigned_holes))
             .collect()
     };
 
@@ -753,27 +1027,31 @@ fn fast_dissolve_coverage_rows(
     Ok(Some(candidate))
 }
 
-/// Dissolve the validation product's exterior incidences: fast O(E) directed
+/// Dissolve the validation product's exterior incidences: fast O(E_survivors)
 /// half-edge chaining for simple non-pinched boundaries, with exact partition
 /// fallback for pinch vertices or unexpected degeneracies.
 fn dissolve_edge_incidences(
-    rows: &[super::validate::CoverageRow<'_>],
     incidences: HashMap<
         (crate::geometry::PointKey, crate::geometry::PointKey),
-        (crate::geometry::Segment, usize),
+        (crate::geometry::Segment, usize, usize),
     >,
 ) -> Result<Shape> {
-    if let Some(shape) = fast_dissolve_coverage_rows(rows, &incidences)? {
-        return Ok(shape);
-    }
-    let mut survivors = Vec::with_capacity(incidences.len());
-    for (segment, count) in incidences.into_values() {
+    let mut has_high_multiplicity = false;
+    let mut survivors = Vec::new();
+    for (segment, count, _) in incidences.into_values() {
         if count == 1 {
             survivors.push(segment);
+        } else if count > 2 {
+            has_high_multiplicity = true;
         }
     }
     if survivors.is_empty() {
         return Ok(Shape::empty_polygon());
+    }
+    if !has_high_multiplicity
+        && let Some(shape) = fast_dissolve_survivors(&survivors)?
+    {
+        return Ok(shape);
     }
     survivors
         .sort_unstable_by_key(|segment| crate::geometry::undirected_segment_edge_key(*segment));

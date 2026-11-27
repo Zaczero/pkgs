@@ -85,6 +85,12 @@ impl LiveHandles {
         self.len == 0
     }
 
+    /// True when every handle in `0..end` is live (no skipped empties or
+    /// removals within the bulk tree's handle span).
+    pub(super) const fn contains_all_up_to(&self, end: usize) -> bool {
+        matches!(&self.ranges, LiveRanges::Contiguous(range) if range.start == 0 && range.end >= end)
+    }
+
     pub(super) fn contains(&self, handle: usize) -> bool {
         #[cfg(test)]
         MEMBERSHIP_CHECKS.with(|count| count.set(count.get().saturating_add(1)));

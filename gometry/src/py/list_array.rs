@@ -951,22 +951,32 @@ impl ListArray {
         let row_ids = {
             let this = slf.borrow();
             let this = &*this;
-            if this.values_window().is_empty() {
+            let values_len = this.values_window().len();
+            if values_len == 0 {
                 Vec::new()
             } else {
-                py.detach(|| {
-                    let offsets = this.visible_offsets();
-                    let values_window = Self::values_window_in(offsets);
-                    let mut row_ids = Vec::with_capacity(values_window.len());
-                    for (logical_row, pair) in offsets.windows(2).enumerate() {
-                        let [start, end] = pair else {
-                            unreachable!("two-offset windows contain two values");
-                        };
-                        let count = end.wrapping_sub(*start) as usize;
-                        row_ids.extend(std::iter::repeat_n(logical_row as i64, count));
+                let offsets = this.visible_offsets();
+                let expand = || {
+                    let mut row_ids = Vec::with_capacity(values_len);
+                    for (logical_row, &[start, end]) in offsets.array_windows::<2>().enumerate() {
+                        let count = end.wrapping_sub(start) as usize;
+                        if count == 0 {
+                            continue;
+                        }
+                        let row = logical_row as i64;
+                        if count == 1 {
+                            row_ids.push(row);
+                        } else {
+                            row_ids.resize(row_ids.len().wrapping_add(count), row);
+                        }
                     }
                     row_ids
-                })
+                };
+                if values_len >= 1024 || offsets.len() >= 1024 {
+                    py.detach(expand)
+                } else {
+                    expand()
+                }
             }
         };
         let row_ids = int64_array(py, row_ids)?;

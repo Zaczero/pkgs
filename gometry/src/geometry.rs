@@ -253,7 +253,7 @@ pub(crate) use coverage::{
     CoverageCleanOutput, CoverageOverlapRule, HashMapExt, coverage_clean_output,
     coverage_invalid_edges_cartesian, coverage_invalid_edges_geographic_finished,
     coverage_is_valid, coverage_is_valid_with_domain, coverage_simplify_with_context,
-    coverage_union_topo,
+    coverage_union_packed_polygons_cartesian, coverage_union_topo,
 };
 pub(in crate::geometry) use coverage::{TopologyGuard, simplify_chain_guarded, triangle_area};
 #[cfg(test)]

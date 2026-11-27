@@ -62,7 +62,6 @@ impl PreparedPlan {
         self.prepare_point_queries(1)?.locate_stored(point)
     }
 
-    #[cfg(test)]
     pub(in crate::geometry) fn locate_exact(
         &self,
         point: &[ExactDyadic; 3],

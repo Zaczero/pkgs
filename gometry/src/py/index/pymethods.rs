@@ -679,7 +679,11 @@ impl PySpatialIndex {
             return int64_array(py, matches);
         }
         if let Some(array) = exact_geometry_array(&geom) {
-            let groups = py.detach(|| self.candidate_array(array, distance, unit))?;
+            let groups = if array.len() >= 64 {
+                py.detach(|| self.candidate_array(array, distance, unit))?
+            } else {
+                self.candidate_array(array, distance, unit)?
+            };
             return groups.into_py_any(py);
         }
         Err(PyTypeError::new_err("expected Geometry or GeometryArray"))

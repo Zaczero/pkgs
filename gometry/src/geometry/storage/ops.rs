@@ -404,11 +404,79 @@ impl GeometryArrayStorage {
     /// Visit each stored row's planar bounds in row order, straight off the
     /// packed columns: `None` for an empty row or a non-finite point. Mixed
     /// storage visits nothing and returns `false`.
+    #[inline]
     pub(crate) fn try_for_each_element_bounds<E>(
         &self,
         mut visit: impl FnMut(Option<Bounds>) -> std::result::Result<(), E>,
     ) -> std::result::Result<bool, E> {
         match self {
+            Self::Packed(PackedStorage::Points { coords, row_map }) if row_map.is_identity() => {
+                let xs = coords.xs();
+                let ys = coords.ys();
+                for (&x, &y) in std::iter::zip(xs, ys) {
+                    let bounds = (x.is_finite() && y.is_finite())
+                        .then(|| Bounds::new_raw(x, y, x, y));
+                    visit(bounds)?;
+                }
+            },
+            Self::Packed(PackedStorage::Lines {
+                coords,
+                offsets,
+                row_map,
+            }) if row_map.is_identity() => {
+                let xs = coords.xs();
+                let ys = coords.ys();
+                for &[start, end] in offsets.as_slice().array_windows::<2>() {
+                    let start = start as usize;
+                    let end = end as usize;
+                    let bounds = (start < end).then(|| {
+                        let [minx, miny, maxx, maxy] = crate::geometry::xy_bounds_columns(
+                            xs.get(start..end)
+                                .expect("admitted line offset range within xs"),
+                            ys.get(start..end)
+                                .expect("admitted line offset range within ys"),
+                        );
+                        Bounds::new_raw(minx, miny, maxx, maxy)
+                    });
+                    visit(bounds)?;
+                }
+            },
+            Self::Packed(PackedStorage::Polygons {
+                coords,
+                ring_offsets,
+                polygon_offsets,
+                row_map,
+            }) if row_map.is_identity() => {
+                let xs = coords.xs();
+                let ys = coords.ys();
+                let rings = ring_offsets.as_slice();
+                for &[poly_start, poly_end] in polygon_offsets.as_slice().array_windows::<2>() {
+                    let ring_start = poly_start as usize;
+                    let ring_end = poly_end as usize;
+                    let bounds = if ring_start == ring_end {
+                        None
+                    } else {
+                        let coord_start = *rings
+                            .get(ring_start)
+                            .expect("admitted polygon ring start within ring offsets")
+                            as usize;
+                        let coord_end = *rings
+                            .get(ring_end)
+                            .expect("admitted polygon ring end within ring offsets")
+                            as usize;
+                        (coord_start < coord_end).then(|| {
+                            let [minx, miny, maxx, maxy] = crate::geometry::xy_bounds_columns(
+                                xs.get(coord_start..coord_end)
+                                    .expect("admitted polygon coord range within xs"),
+                                ys.get(coord_start..coord_end)
+                                    .expect("admitted polygon coord range within ys"),
+                            );
+                            Bounds::new_raw(minx, miny, maxx, maxy)
+                        })
+                    };
+                    visit(bounds)?;
+                }
+            },
             Self::Packed(_) => {
                 for logical in 0..self.len() {
                     visit(self.row(logical).quick_bounds())?;

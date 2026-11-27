@@ -25,7 +25,8 @@ mod validate;
 #[cfg(test)]
 pub(crate) use clean::coverage_clean;
 pub(crate) use clean::{
-    CoverageCleanOutput, CoverageOverlapRule, coverage_clean_output, coverage_union_topo,
+    CoverageCleanOutput, CoverageOverlapRule, coverage_clean_output,
+    coverage_union_packed_polygons_cartesian, coverage_union_topo,
 };
 pub(crate) use rank::{
     BorderTieBreak, ScaledLength, ScaledLengthSum, longest_border_owner,

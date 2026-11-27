@@ -150,8 +150,8 @@ pub(crate) fn cartesian_row_point_location(
     coverage: bool,
 ) -> Loc {
     let mut location = StreamingLocation::for_stored_point(point);
-    let mut shared = SharedShapeOwners::for_collections();
-    let mut owners = coverage.then_some(&mut shared);
+    let mut shared = coverage.then(SharedShapeOwners::for_collections);
+    let mut owners = shared.as_mut();
     location
         .visit_row(row, &mut owners)
         .expect("stored point location does not construct exact values");
