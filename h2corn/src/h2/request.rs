@@ -668,10 +668,10 @@ pub(super) fn decode_discarded_header_block(
     block: Bytes,
 ) -> Result<(), DecoderError> {
     let mut bytes = block;
-    match decoder.decode_block(&mut bytes, |_| Ok::<(), !>(())) {
+    match decoder.decode_block(&mut bytes, |_| Ok::<(), std::convert::Infallible>(())) {
         Ok(()) => Ok(()),
         Err(DecodeBlockError::Compression(err)) => Err(err),
-        Err(DecodeBlockError::Rejected(never)) => never,
+        Err(DecodeBlockError::Rejected(never)) => match never {},
     }
 }
 

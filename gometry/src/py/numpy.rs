@@ -216,7 +216,7 @@ pub(crate) fn frozen_i64_view<T>(
 where
     T: ImmutableI64Owner + PyClass<Frozen = pyo3::pyclass::boolean_struct::True>,
 {
-    frozen_slice_view_or::<T, i64, !>(
+    frozen_slice_view_or::<T, i64, std::convert::Infallible>(
         slf,
         |owner| {
             // Production seal gate — same trait the compile-fail fixture path-includes.

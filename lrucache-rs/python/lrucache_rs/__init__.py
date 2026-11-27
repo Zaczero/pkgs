@@ -60,8 +60,8 @@ class LRUCache(_Cache, MutableMapping[_K, _V]):
     if not TYPE_CHECKING:
 
         @classmethod
-        def __class_getitem__(cls, item: object) -> GenericAlias:
-            return GenericAlias(cls, item)
+        def __class_getitem__(cls, _item: object) -> GenericAlias:
+            return GenericAlias(cls, _item)
 
     def __getitem__(self, key: _K, /) -> _V:
         """Return the value for ``key`` and mark it most recently used.

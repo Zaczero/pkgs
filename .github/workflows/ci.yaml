@@ -126,7 +126,7 @@ jobs:
           fi
           echo "selection=$selection" >> "$GITHUB_OUTPUT"
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         if: steps.detect.outputs.selection != '[]' || steps.detect.outputs.lint-rust == 'true'
         with:
           enable-cache: false
@@ -178,9 +178,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: actionlint,zizmor
+          tool: zizmor
+
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}" -o "$RUNNER_TEMP/$archive"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Lint GitHub Actions workflows
         run: |
@@ -196,7 +208,7 @@ jobs:
           bun install --frozen-lockfile
           bun run typecheck
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
 
@@ -236,7 +248,7 @@ jobs:
           python-version: ${{ needs.detect.outputs.primary-python }}
           check-latest: true
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         if: matrix.language == 'rust'
         with:
           toolchain: ${{ needs.detect.outputs.rust-toolchain }}
@@ -298,13 +310,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: ${{ needs.detect.outputs.rust-toolchain }}
           components: rustfmt
           cache: false
 
-      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit
 
@@ -336,7 +348,7 @@ jobs:
           python-version: ${{ needs.detect.outputs.primary-python }}
           check-latest: true
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         # zizmor: ignore[cache-poisoning] -- Checks produce no distribution artifacts.
         with:
           toolchain: ${{ needs.detect.outputs.rust-toolchain }}
@@ -374,15 +386,13 @@ jobs:
           python-version: ${{ needs.detect.outputs.primary-python }}
           check-latest: true
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         # zizmor: ignore[cache-poisoning] -- Verification produces no distribution artifacts.
         with:
           toolchain: ${{ needs.detect.outputs.rust-toolchain }}
           cache-key: kani-${{ env.KANI_VERSION }}
           cache-on-failure: false
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - uses: ./.github/actions/compiler-cache # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
 
       - name: Install Kani
         run: |

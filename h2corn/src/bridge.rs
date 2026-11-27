@@ -887,7 +887,11 @@ struct ReceiveWaiterQueue {
 }
 
 impl ReceiveWaiterQueue {
-    const fn is_idle(&self) -> bool {
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "VecDeque::is_empty is not const on Kani's bundled rustc"
+    )]
+    fn is_idle(&self) -> bool {
         self.active_ticket.is_none() && self.queue.is_empty()
     }
 

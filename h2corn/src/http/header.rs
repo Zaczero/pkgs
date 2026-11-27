@@ -449,7 +449,12 @@ pub(crate) fn request_authority_is_valid(value: &[u8]) -> bool {
     }
 
     if let Some(rest) = value.strip_prefix(b"[") {
-        let Some((host, suffix)) = rest.split_once(|&byte| byte == b']') else {
+        let Some((host, suffix)) = rest
+            .iter()
+            .position(|&byte| byte == b']')
+            .and_then(|end| rest.split_at_checked(end))
+            .and_then(|(head, tail)| tail.split_first().map(|(_, suffix)| (head, suffix)))
+        else {
             return false;
         };
         if host.is_empty() || host.contains(&b'[') {

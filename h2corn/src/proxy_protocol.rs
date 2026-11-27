@@ -399,7 +399,12 @@ fn parse_proxy_v1(line: &[u8]) -> Result<Option<ProxyInfo>, H2CornError> {
         if current.is_empty() {
             return None;
         }
-        if let Some((part, tail)) = current.split_once(|&byte| byte == b' ') {
+        if let Some((part, tail)) = current
+            .iter()
+            .position(|&byte| byte == b' ')
+            .and_then(|space| current.split_at_checked(space))
+            .and_then(|(head, rest)| rest.split_first().map(|(_, tail)| (head, tail)))
+        {
             *line = tail;
             Some(part)
         } else {

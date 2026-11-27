@@ -1,6 +1,6 @@
 [package]
 name = "gometry"
-version = "1.1.0"
+version = "2.0.0"
 edition.workspace = true
 description = "A geospatial engine for Python, written in Rust"
 repository = "https://github.com/Zaczero/pkgs/tree/main/gometry"
@@ -56,7 +56,7 @@ pyo3 = { workspace = true, default-features = false, features = [
   "multiple-pymethods"
 ] }
 pyo3-extra.workspace = true
-rstar = { version = "0.13.0", default-features = false }
+rstar = { version = "0.14.0", default-features = false }
 serde = { workspace = true, default-features = false, features = ["std", "derive"] }
 # `float_roundtrip`: correctly-rounded binary64 parse so GeoJSON text→f64→text
 # is bit-identical (R15-G). Measured ~+5% on full Value parse of the countries

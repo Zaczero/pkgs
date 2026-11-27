@@ -42,14 +42,30 @@ pub fn runtime_gil_enabled(py: Python<'_>) -> PyResult<bool> {
     }
 }
 
-/// Snapshot the current Python `contextvars.Context` via CPython's C API.
+/// Snapshot the current Python `contextvars.Context`.
+///
+/// Uses CPython's `PyContext_CopyCurrent` directly on non-limited builds and
+/// caches `contextvars.copy_context` under `Py_LIMITED_API` (`abi3`/`abi3t`).
 #[inline]
 pub fn copy_current_context(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    // SAFETY: `py` witnesses interpreter attachment; `PyContext_CopyCurrent`
-    // returns a new reference to the copied `Context` or null with an exception set.
-    let ptr = unsafe { pyo3::ffi::PyContext_CopyCurrent() };
-    // SAFETY: `ptr` is an owned reference on success and null on error.
-    unsafe { Bound::from_owned_ptr_or_err(py, ptr) }.map(Bound::unbind)
+    std::cfg_select! {
+        Py_LIMITED_API => {
+            static COPY_CONTEXT: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+            let func = COPY_CONTEXT.get_or_try_init(py, || {
+                py.import("contextvars")?
+                    .getattr(pyo3::intern!(py, "copy_context"))
+                    .map(Bound::unbind)
+            })?;
+            func.call0(py)
+        },
+        _ => {
+            // SAFETY: `py` witnesses interpreter attachment; `PyContext_CopyCurrent`
+            // returns a new reference to the copied `Context` or null with an exception set.
+            let ptr = unsafe { pyo3::ffi::PyContext_CopyCurrent() };
+            // SAFETY: `ptr` is an owned reference on success and null on error.
+            unsafe { Bound::from_owned_ptr_or_err(py, ptr) }.map(Bound::unbind)
+        },
+    }
 }
 
 /// Register sequence-pattern support before freezing the native type.
