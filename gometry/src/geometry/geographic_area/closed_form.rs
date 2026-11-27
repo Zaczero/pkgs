@@ -30,15 +30,13 @@ fn one_minus_sinc(u: f64) -> f64 {
 #[inline]
 fn edge_density_average(
     density: &GeographicAreaDensity,
-    theta0: f64,
-    theta1: f64,
+    theta_bar: f64,
     theta_ref: f64,
+    half_diff: f64,
+    delta: f64,
 ) -> f64 {
     let count = density.count;
-    let theta_bar = f64::midpoint(theta0, theta1);
-    let delta = 0.5 * (theta1 - theta0);
     let half_sum = f64::midpoint(theta_bar, theta_ref);
-    let half_diff = 0.5 * (theta_bar - theta_ref);
 
     let (s_sum_1, c_sum_1) = half_sum.sin_cos();
     let (s_diff_1, c_diff_1) = half_diff.sin_cos();
@@ -150,8 +148,10 @@ fn integrate_ring(
         GeodeticPole::South => -1.0,
     };
     let colat_scale = lat_scale * pole_dir;
+    let mid_y = f64::midpoint(min_y, max_y);
+    let ref_y = if use_mid_ref { mid_y } else { pole_lat };
     let theta_ref = if use_mid_ref {
-        (pole_lat - f64::midpoint(min_y, max_y)) * colat_scale
+        (pole_lat - mid_y) * colat_scale
     } else {
         0.0
     };
@@ -160,20 +160,22 @@ fn integrate_ring(
     let mut sum = BoundedSum::default();
     let mut error_bound = 0.0_f64;
     prev = ring.nth_coord(0);
-    let mut prev_theta = (pole_lat - prev.y) * colat_scale;
 
     for index in 1..count {
         let next = ring.nth_coord(index);
         let connection = axis
             .chart_connection(prev.x, next.x)
             .expect("area geometry longitude edge was admitted");
-        let next_theta = (pole_lat - next.y) * colat_scale;
         let delta_lon_native = (connection.end.get() - connection.start.get())
             + f64::from(connection.source_lift) * period;
         let delta_lon = delta_lon_native * lon_scale;
 
         if delta_lon != 0.0 {
-            let avg = edge_density_average(density, prev_theta, next_theta, theta_ref);
+            let y_bar = f64::midpoint(prev.y, next.y);
+            let theta_bar = (pole_lat - y_bar) * colat_scale;
+            let half_diff = 0.5 * (ref_y - y_bar) * colat_scale;
+            let delta = 0.5 * (prev.y - next.y) * colat_scale;
+            let avg = edge_density_average(density, theta_bar, theta_ref, half_diff, delta);
             let contrib = delta_lon * avg;
             if !contrib.is_finite() {
                 return Ok(None);
@@ -183,31 +185,54 @@ fn integrate_ring(
             // Chebyshev recurrence across up to 9 harmonics, and coordinate conversion.
             let scale_ref = contrib
                 .abs()
-                .max(delta_lon.abs() * (f64::midpoint(prev_theta, next_theta) - theta_ref).abs() * coeff_l1);
+                .max(delta_lon.abs() * (2.0 * half_diff).abs() * coeff_l1);
             error_bound += (16.0 * f64::EPSILON) * scale_ref;
         }
 
         prev = next;
-        prev_theta = next_theta;
     }
 
     let value = sum.value();
     let total_error = error_bound + sum.error();
-    if !value.is_normal() || !total_error.is_finite() || total_error > 1.0e-12 * value.abs() {
+    if !value.is_normal() || !total_error.is_finite() || total_error > 1.0e-13 * value.abs() {
         return Ok(None);
     }
     Ok(Some((value.abs(), total_error)))
 }
 
 /// Attempt to compute `polygon` area in a single certified f64 pass.
-/// Returns `Ok(Some(area))` only when every ring and the final shell-minus-holes
-/// sum are certified to `< 1e-14` relative error; otherwise returns `Ok(None)`
-/// so the caller falls back to the exact Taylor/`ExactDyadic` engine.
+/// Returns `Ok(Some(area))` only for well-conditioned, north-up polygons with
+/// substantial latitude span and vertex count where every ring and the final
+/// shell-minus-holes sum are certified to `< 1e-13` relative error; small,
+/// narrow, south-directed, or near-cancelling polygons return `Ok(None)` so
+/// they stay on the exact Taylor/`ExactDyadic` engine.
 pub(super) fn try_closed_form_polygon_area(
     metric: &impl super::ChartMetric,
     polygon: &Polygon,
     frame: GeographicFrame,
 ) -> Result<Option<f64>> {
+    if frame.latitude_orientation_sign() <= 0.0 {
+        return Ok(None);
+    }
+    let total_edges = polygon
+        .rings()
+        .map(|ring| ring.coord_count().wrapping_sub(1))
+        .fold(0_usize, usize::wrapping_add);
+    if total_edges < 16 {
+        return Ok(None);
+    }
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for index in 0..polygon.shell.coord_count() {
+        let y = polygon.shell.nth_coord(index).y;
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let lat_span_rad = (max_y - min_y) * frame.latitude_radians_per_unit();
+    if !lat_span_rad.is_finite() || lat_span_rad < 0.01 {
+        return Ok(None);
+    }
+
     let density = metric.chart_area_density(0.0, GeodeticPole::North);
     let semi_major = density.semi_major;
     let r2 = semi_major * semi_major;
@@ -227,6 +252,7 @@ pub(super) fn try_closed_form_polygon_area(
 
     let mut total = BoundedSum::default();
     let mut total_error = 0.0_f64;
+    let mut shell_mag = 0.0_f64;
 
     for (ring_index, ring) in polygon.rings().enumerate() {
         let Some((ring_mag, ring_err)) =
@@ -234,6 +260,9 @@ pub(super) fn try_closed_form_polygon_area(
         else {
             return Ok(None);
         };
+        if ring_index == 0 {
+            shell_mag = ring_mag;
+        }
         let signed = if ring_index == 0 { ring_mag } else { -ring_mag };
         total.push(Bounded::exact(signed));
         total_error += ring_err;
@@ -243,7 +272,8 @@ pub(super) fn try_closed_form_polygon_area(
     let combined_error = total_error + total.error();
     if !integral.is_normal()
         || !combined_error.is_finite()
-        || combined_error > 1.0e-12 * integral.abs()
+        || integral.abs() < 1.0e-3 * shell_mag
+        || combined_error > 1.0e-13 * integral.abs()
     {
         return Ok(None);
     }

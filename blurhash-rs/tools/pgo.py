@@ -1,4 +1,4 @@
-"""Train native and Pillow BlurHash paths across component and image regimes."""
+"""Train native and Pillow BlurHash paths across practical thumbnail and preview regimes."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import pgo_process
 
 GENERATE_FLAGS = ()
 PACKAGE = Path(__file__).resolve().parents[1]
-OPERATIONS = 4_093
+OPERATIONS = 1_690
 stage_generator = pgo_process.stage_generator
 verify_runtime = pgo_process.verify_runtime
 known_profile_diagnostic = pgo_process.known_profile_diagnostic
@@ -32,9 +32,30 @@ def test(output: Path) -> None:
     pgo_process.run_tests(output, PACKAGE)
 
 
+def _synth_rgb(width: int, height: int, pattern: str, rng: random.Random, seed_bias: int) -> bytes:
+    if pattern == 'gradient':
+        return bytes(
+            channel
+            for y in range(height)
+            for x in range(width)
+            for channel in (
+                (x * 255 // max(width - 1, 1) + seed_bias) & 255,
+                (y * 255 // max(height - 1, 1) + seed_bias * 3) & 255,
+                ((x + y) * 255 // max(width + height - 2, 1)) & 255,
+            )
+        )
+    if pattern == 'blocks':
+        return bytes(
+            ((x // 8 * 37 + y // 8 * 73 + seed_bias * 19 + c * 53) & 255)
+            for y in range(height)
+            for x in range(width)
+            for c in range(3)
+        )
+    return rng.randbytes(width * height * 3)
+
+
 def train() -> None:
     from blurhash_rs import (
-        BlurhashDecodeError,
         _lib,
         blurhash_decode,
         blurhash_encode,
@@ -45,72 +66,58 @@ def train() -> None:
 
     rng = random.Random(327851)
     units = 0
-    for width, height, nx, ny, mode, pattern in (
-        (16, 16, 1, 1, 'RGB', 'solid'),
-        (24, 32, 3, 4, 'L', 'gradient'),
-        (64, 40, 4, 3, 'RGB', 'noise'),
-        (48, 64, 5, 4, 'RGBA', 'checker'),
-        (96, 64, 8, 3, 'RGB', 'gradient'),
-        (64, 96, 9, 5, 'RGB', 'noise'),
-        (160, 120, 4, 3, 'RGB', 'gradient'),
-        (96, 96, 9, 9, 'RGB', 'checker'),
-    ):
-        if pattern == 'solid':
-            data = bytes((40, 120, 210)) * (width * height)
-        elif pattern == 'gradient':
-            data = bytes(
-                channel
-                for y in range(height)
-                for x in range(width)
-                for channel in (
-                    x * 255 // (width - 1),
-                    y * 255 // (height - 1),
-                    (x + y) * 255 // (width + height - 2),
-                )
-            )
-        elif pattern == 'checker':
-            data = bytes(
-                (240 if (x // 4 + y // 4) % 2 else 15)
-                for y in range(height)
-                for x in range(width)
-                for _ in range(3)
-            )
-        else:
-            data = rng.randbytes(width * height * 3)
-        image = Image.frombytes('RGB', (width, height), data).convert(mode)
-        data = image.convert('RGB').tobytes()
-        value = encode_rgb(data, width, height, nx, ny)
-        units += 1
-        for index in range(100):
-            punch = (1.0, 1.0, 1.0, 0.65, 1.8)[index % 5]
+    # Practical everyday thumbnail and preview regimes: 4x3 is dominant, with
+    # rarer component counts and Pillow modes represented without faulty inputs.
+    regimes = (
+        (32, 32, 4, 3, 'RGB', 'gradient', 60),
+        (64, 48, 4, 3, 'RGB', 'blocks', 80),
+        (64, 48, 4, 3, 'RGBA', 'noise', 40),
+        (128, 96, 4, 3, 'RGB', 'blocks', 50),
+        (128, 96, 5, 4, 'RGB', 'gradient', 30),
+        (96, 64, 6, 4, 'L', 'gradient', 25),
+        (160, 120, 4, 3, 'RGB', 'noise', 35),
+        (256, 192, 4, 3, 'RGB', 'blocks', 25),
+        (320, 240, 4, 3, 'RGB', 'gradient', 15),
+        (96, 96, 3, 3, 'P', 'blocks', 20),
+        (96, 64, 8, 6, 'RGB', 'noise', 12),
+        (64, 64, 9, 9, 'RGB', 'blocks', 8),
+    )
+    for width, height, nx, ny, mode, pattern, reps in regimes:
+        # Generate a small pool of distinct frames per regime so branch/clamping
+        # distributions are not over-specialized to one constant buffer.
+        pool = []
+        for variant in range(4):
+            raw = _synth_rgb(width, height, pattern, rng, variant * 17)
+            image = Image.frombytes('RGB', (width, height), raw).convert(mode)
+            rgb = image.convert('RGB').tobytes()
+            expected = encode_rgb(rgb, width, height, nx, ny)
+            pool.append((image, rgb, expected))
+        for step in range(reps):
+            image, rgb, expected = pool[step & 3]
+            # punch=1.0 is the standard default; occasional non-unit punch covers
+            # contrast scaling without training degenerate punch=0.0.
+            punch = 1.0 if step % 10 != 9 else (1.2 if step % 20 == 9 else 0.85)
             if (
-                encode_rgb(data, width, height, nx, ny) != value
-                or blurhash_encode(image, nx, ny) != value
+                encode_rgb(rgb, width, height, nx, ny) != expected
+                or blurhash_encode(image, nx, ny) != expected
             ):
                 raise RuntimeError('BlurHash training encoding changed')
             if (
-                len(decode_rgb(value, width, height, punch)) != width * height * 3
-                or blurhash_decode(value, width, height, punch=punch).size
+                len(decode_rgb(expected, width, height, punch)) != width * height * 3
+                or blurhash_decode(expected, width, height, punch=punch).size
                 != (width, height)
-                or len(decode_rgb(value, width, height, 0.0)) != width * height * 3
             ):
                 raise RuntimeError('BlurHash training rendering failed')
-            units += 5
-    # Varying image sizes exercise cosine-table construction and cache eviction,
-    # alongside the repeated-size thumbnail sessions above.
-    for width in range(17, 58):
-        data = rng.randbytes(width * 11 * 3)
-        value = encode_rgb(data, width, 11, 4, 3)
-        if len(decode_rgb(value, width, 11, 1.0)) != width * 11 * 3:
+            units += 4
+    # Varying thumbnail dimensions exercise cosine-table construction and cache
+    # eviction alongside the repeated-size sessions above.
+    for width in range(20, 65):
+        height = 16 + (width % 13)
+        rgb = rng.randbytes(width * height * 3)
+        value = encode_rgb(rgb, width, height, 4, 3)
+        if len(decode_rgb(value, width, height, 1.0)) != width * height * 3:
             raise RuntimeError('BlurHash training size variation failed')
         units += 2
-    for value in ('', 'bad', '0'):
-        try:
-            blurhash_decode(value, 32, 32)
-        except BlurhashDecodeError:
-            units += 1
-        else:
-            raise RuntimeError('BlurHash training accepted a malformed hash')
     pgo_process.completed(units, Path(_lib.__file__))
 
 

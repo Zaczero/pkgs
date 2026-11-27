@@ -1,4 +1,4 @@
-"""Train polyline encoding and decoding through the Python API."""
+"""Train polyline encoding and decoding across realistic route scales and precisions."""
 
 from __future__ import annotations
 
@@ -32,6 +32,18 @@ def test(output: Path) -> None:
     pgo_process.run_tests(output, PACKAGE)
 
 
+def _route(
+    rng: random.Random, size: int, step: float, start_lat: float, start_lon: float
+) -> list[tuple[float, float]]:
+    lat, lon = start_lat, start_lon
+    points: list[tuple[float, float]] = []
+    for _ in range(size):
+        lat = max(-85.0, min(85.0, lat + rng.uniform(-step, step)))
+        lon = max(-179.0, min(179.0, lon + rng.uniform(-step, step)))
+        points.append((lat, lon))
+    return points
+
+
 def train() -> None:
     from polyline_rs import (
         _lib,
@@ -43,22 +55,40 @@ def train() -> None:
 
     rng = random.Random(5482)
     units = 0
-    for size in (3, 24, 180):
-        points = []
-        latitude, longitude = 43.0, -72.0
-        for _ in range(size):
-            latitude += rng.uniform(-0.004, 0.004)
-            longitude += rng.uniform(-0.004, 0.004)
-            points.append((latitude, longitude))
-        encoded = encode_latlon(points)
-        if len(decode_latlon(encoded)) != size:
-            raise RuntimeError('polyline training setup failed')
-        for _ in range(2000):
+    # Diverse route shapes: urban turns (1-2 byte VLQ), highway legs (2-3 byte
+    # VLQ), and regional/flight jumps (3-5 byte VLQ) across both precision=5
+    # (Google/standard, 75%) and precision=6 (OSRM/Valhalla, 25%).
+    regimes = (
+        # (size, step_deg, precision, reps)
+        (8, 0.002, 5, 1_500),
+        (40, 0.008, 5, 1_200),
+        (200, 0.04, 5, 800),
+        (800, 0.015, 5, 250),
+        (120, 2.5, 5, 750),
+        (24, 0.004, 6, 800),
+        (160, 0.05, 6, 500),
+        (600, 0.25, 6, 200),
+    )
+    for size, step, precision, reps in regimes:
+        pool = []
+        for start_lat, start_lon in ((43.0, -72.0), (-33.8, 151.2), (0.1, -0.1), (52.5, 13.4)):
+            latlon = _route(rng, size, step, start_lat, start_lon)
+            lonlat = [(lon, lat) for lat, lon in latlon]
+            enc_latlon = encode_latlon(latlon, precision=precision)
+            enc_lonlat = encode_lonlat(lonlat, precision=precision)
+            if (
+                len(decode_latlon(enc_latlon, precision=precision)) != size
+                or len(decode_lonlat(enc_lonlat, precision=precision)) != size
+            ):
+                raise RuntimeError('polyline training setup failed')
+            pool.append((latlon, lonlat, enc_latlon, enc_lonlat))
+        for idx in range(reps):
+            latlon, lonlat, enc_latlon, enc_lonlat = pool[idx & 3]
             if not (
-                encode_latlon(points)
-                and encode_lonlat(points)
-                and decode_latlon(encoded)
-                and decode_lonlat(encoded)
+                encode_latlon(latlon, precision=precision)
+                and encode_lonlat(lonlat, precision=precision)
+                and decode_latlon(enc_latlon, precision=precision)
+                and decode_lonlat(enc_lonlat, precision=precision)
             ):
                 raise RuntimeError('polyline training returned an empty result')
             units += 4

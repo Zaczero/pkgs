@@ -1,0 +1,233 @@
+"""Train everyday gometry workloads across geometry, indexing, grids, CRS, and codecs."""
+
+from __future__ import annotations
+
+import math
+import random
+import sys
+from pathlib import Path
+
+import pgo_process
+
+GENERATE_FLAGS = ()
+PACKAGE = Path(__file__).resolve().parents[1]
+OPERATIONS = 120
+EXPECTED_FUNCTIONS = [
+    '15geographic_area12polygon_area',
+    '7overlay',
+    '13segment_index',
+]
+stage_generator = pgo_process.stage_generator
+verify_runtime = pgo_process.verify_runtime
+known_profile_diagnostic = pgo_process.known_profile_diagnostic
+
+
+def collect(output: Path) -> Path:
+    from gometry import _lib
+
+    return pgo_process.collect(
+        output,
+        Path(__file__),
+        Path(_lib.__file__),
+        units=OPERATIONS,
+        functions=EXPECTED_FUNCTIONS,
+    )
+
+
+def test(output: Path) -> None:
+    pgo_process.run_tests(
+        output,
+        PACKAGE,
+        ignore=('test_public_docs.py', 'test_viz.py', 'tooling'),
+    )
+
+
+def _regular_ngon(cx: float, cy: float, r: float, sides: int, phase: float) -> list[tuple[float, float]]:
+    ring = [
+        (
+            cx + r * math.cos(phase + 2.0 * math.pi * k / sides),
+            cy + r * math.sin(phase + 2.0 * math.pi * k / sides),
+        )
+        for k in range(sides)
+    ]
+    ring.append(ring[0])
+    return ring
+
+
+def train() -> None:
+    import gometry as gm
+    import numpy as np
+    from gometry import _lib
+
+    rng = random.Random(2026112701)
+    units = 0
+
+    # 1. Projected Cartesian geometries: packed points, lines, rectangles,
+    #    irregular polygons, and holed polygons (independent synthetic layout).
+    n_pts = 8_000
+    px = np.array([rng.uniform(0.0, 50_000.0) for _ in range(n_pts)], dtype=np.float64)
+    py = np.array([rng.uniform(0.0, 50_000.0) for _ in range(n_pts)], dtype=np.float64)
+    pts_proj = gm.points(px, py, crs=3857)
+    units += 1
+
+    # Grid of edge-sharing parcels for coverage operations & spatial indexing.
+    grid_n = 28
+    cell = 1_500.0
+    parcels_list = []
+    for r in range(grid_n):
+        for c in range(grid_n):
+            x0, y0 = c * cell, r * cell
+            parcels_list.append(gm.box(x0, y0, x0 + cell, y0 + cell, crs=3857))
+    parcels = gm.GeometryArray(parcels_list, crs=3857)
+    units += 1
+
+    # Irregular & holed polygons + lines for predicates, overlay, and measurements.
+    poly_a_list = []
+    poly_b_list = []
+    lines_list = []
+    holed_list = []
+    for i in range(400):
+        cx = rng.uniform(1_000.0, 48_000.0)
+        cy = rng.uniform(1_000.0, 48_000.0)
+        rad = rng.uniform(250.0, 1_400.0)
+        sides = 7 + (i % 9)
+        shell = _regular_ngon(cx, cy, rad, sides, i * 0.31)
+        poly_a_list.append(gm.Polygon(shell, crs=3857))
+        shell_b = _regular_ngon(cx + rad * 0.45, cy + rad * 0.35, rad * 0.9, sides, i * 0.17)
+        poly_b_list.append(gm.Polygon(shell_b, crs=3857))
+        if i % 3 == 0:
+            hole = _regular_ngon(cx, cy, rad * 0.42, 6, 0.2)
+            holed_list.append(gm.Polygon(shell, [hole], crs=3857))
+        line_pts = [
+            (cx + rng.uniform(-rad, rad), cy + rng.uniform(-rad, rad))
+            for _ in range(4 + (i % 6))
+        ]
+        lines_list.append(gm.LineString(line_pts, crs=3857))
+
+    polys_a = gm.GeometryArray(poly_a_list, crs=3857)
+    polys_b = gm.GeometryArray(poly_b_list, crs=3857)
+    lines = gm.GeometryArray(lines_list, crs=3857)
+    mixed_proj = gm.GeometryArray(
+        [
+            *[gm.Point(float(px[i]), float(py[i]), crs=3857) for i in range(250)],
+            *lines_list[:250],
+            *parcels_list[:250],
+            *holed_list[:130],
+        ],
+        crs=3857,
+    )
+    units += 4
+
+    # 2. Spatial indexing, viewport queries, nearest neighbor, and joins (projected).
+    vx0 = np.array([rng.uniform(0.0, 44_000.0) for _ in range(128)])
+    vy0 = np.array([rng.uniform(0.0, 44_000.0) for _ in range(128)])
+    vw = np.array([rng.uniform(1_200.0, 5_500.0) for _ in range(128)])
+    vh = np.array([rng.uniform(1_200.0, 5_500.0) for _ in range(128)])
+    viewports = gm.boxes(vx0, vy0, vx0 + vw, vy0 + vh, crs=3857)
+
+    idx_mixed = gm.SpatialIndex(mixed_proj)
+    idx_parcels = gm.SpatialIndex(parcels)
+    for _ in range(6):
+        _ = idx_mixed.candidates(viewports).to_pairs()
+        _ = idx_mixed.query(viewports, predicate='intersects')
+        _ = idx_parcels.query(viewports, predicate='intersects')
+        _ = idx_parcels.nearest(pts_proj[:1_000], k=1)
+        _ = gm.join(pts_proj[:2_000], parcels, predicate='within')
+        units += 5
+
+    # 3. Pairwise predicates, prepared topology, measurements, and constructive/overlay.
+    for _ in range(4):
+        _ = gm.intersects(polys_a, polys_b)
+        _ = gm.contains(parcels[:400], pts_proj[:400])
+        _ = gm.distance(polys_a[:200], polys_b[:200])
+        _ = polys_a.area
+        _ = lines.length
+        _ = gm.intersection(polys_a[:120], polys_b[:120])
+        _ = gm.difference(polys_a[:80], polys_b[:80])
+        _ = gm.union_all(polys_a[:120])
+        _ = gm.coverage_union_all(parcels[:256])
+        _ = lines[:150].buffer(120.0)
+        _ = polys_a[:200].simplify(25.0)
+        units += 11
+
+    # 4. Geographic (EPSG:4326) operations: geodesic distance, ellipsoidal chart-edge
+    #    area, geographic spatial index & joins, and CRS reprojection.
+    lons_a = np.array([rng.uniform(-165.0, 165.0) for _ in range(4_000)])
+    lats_a = np.array([rng.uniform(-65.0, 65.0) for _ in range(4_000)])
+    lons_b = np.array([rng.uniform(-165.0, 165.0) for _ in range(4_000)])
+    lats_b = np.array([rng.uniform(-65.0, 65.0) for _ in range(4_000)])
+    gpts_a = gm.points(lons_a, lats_a, crs=4326)
+    gpts_b = gm.points(lons_b, lats_b, crs=4326)
+
+    geo_polys_list = []
+    for i in range(180):
+        lon0 = rng.uniform(-160.0, 160.0)
+        lat0 = rng.uniform(-58.0, 58.0)
+        rad = rng.uniform(0.6, 4.5)
+        shell = _regular_ngon(lon0, lat0, rad, 10 + (i % 12), i * 0.23)
+        if i % 4 == 0:
+            hole = _regular_ngon(lon0, lat0, rad * 0.35, 6, 0.1)
+            geo_polys_list.append(gm.Polygon(shell, [hole], crs=4326))
+        else:
+            geo_polys_list.append(gm.Polygon(shell, crs=4326))
+    geo_polys = gm.GeometryArray(geo_polys_list, crs=4326)
+    gvx0 = np.array([rng.uniform(-155.0, 145.0) for _ in range(64)])
+    gvy0 = np.array([rng.uniform(-55.0, 45.0) for _ in range(64)])
+    geo_viewports = gm.boxes(gvx0, gvy0, gvx0 + 6.0, gvy0 + 5.0, crs=4326)
+    idx_geo = gm.SpatialIndex(geo_polys)
+
+    for _ in range(3):
+        _ = gm.distance(gpts_a, gpts_b)
+        _ = geo_polys.area
+        _ = idx_geo.query(geo_viewports, predicate='intersects')
+        _ = gm.join(gpts_a[:2_000], geo_polys, predicate='within')
+        _ = gpts_a[:2_000].to_crs(3857)
+        _ = pts_proj[:2_000].to_crs(4326)
+        units += 6
+
+    # 5. Discrete global grids: H3, S2, Geohash, and XYZ tiles.
+    cover_region = gm.Polygon(_regular_ngon(10.0, 48.0, 1.8, 16, 0.1), crs=4326)
+    h3_region_cells = gm.h3_cover(cover_region, 6)
+    for _ in range(2):
+        _ = gm.h3_cells(gpts_a[:2_000], resolution=8)
+        _ = h3_region_cells.compact()
+        _ = gm.s2_cells(gpts_a[:2_000], level=12)
+        _ = gm.s2_cover(cover_region, min_level=6, max_level=10, target_cells=64)
+        _ = gm.geohash_cells(gpts_a[:2_000], precision=6)
+        _ = gm.tile_cover(cover_region, 9)
+        units += 6
+
+    # 6. Serialization & interchange: WKB, WKT, GeoJSON, Arrow, and MVT.
+    wkb = polys_a.to_wkb()
+    wkt = polys_a[:200].to_wkt()
+    geojson = geo_polys[:80].to_geojson()
+    arrow_arr = polys_a.to_arrow()
+    mvt_tile = gm.Tile(x=532, y=348, zoom=10)
+    layer_geom = gm.GeometryArray(
+        [
+            gm.Polygon(
+                _regular_ngon(7.0 + i * 0.01, 50.5 + (i % 7) * 0.01, 0.008, 6, 0.0),
+                crs=4326,
+            )
+            for i in range(60)
+        ],
+        crs=4326,
+    )
+    mvt_features = gm.Features(layer_geom, [{'height': i} for i in range(60)])
+    prepared_mvt = gm.mvt_prepare(mvt_features, tile=mvt_tile)
+    mvt_bytes = gm.to_mvt(prepared_mvt, layer='buildings')
+    for _ in range(2):
+        _ = gm.from_wkb(wkb)
+        _ = gm.from_wkt(wkt)
+        _ = gm.from_geojson(geojson, as_features=False)
+        _ = gm.from_arrow(arrow_arr)
+        _ = gm.from_mvt(mvt_bytes, tile=mvt_tile)
+        units += 5
+
+    pgo_process.completed(units, Path(_lib.__file__))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] != ['train']:
+        raise SystemExit('expected train')
+    train()

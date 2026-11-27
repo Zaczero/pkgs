@@ -42,8 +42,34 @@ def pipeline_flags(config: dict) -> list[str]:
     return [] if config.get('preinline', True) else ['-Cllvm-args=-disable-preinline']
 
 
-def check_profile(profile: Path, package: Path, config: dict) -> dict:
+_PLATFORM_TARGETS = {
+    'manylinux_x86_64': 'x86_64-unknown-linux-gnu',
+    'manylinux_aarch64': 'aarch64-unknown-linux-gnu',
+}
+
+
+def configured_builds(config: dict) -> list[str]:
+    if 'builds' in config:
+        return list(config['builds'])
+    return [config['build']]
+
+
+def target_for_build(config: dict, build_id: str | None = None) -> str:
+    if build_id is not None:
+        platform = build_id.split('-', maxsplit=1)[1]
+        if platform in _PLATFORM_TARGETS:
+            return _PLATFORM_TARGETS[platform]
+        raise ValueError(f'unsupported PGO wheel platform: {platform}')
+    if 'target' in config:
+        return config['target']
+    return target_for_build(config, configured_builds(config)[0])
+
+
+def check_profile(
+    profile: Path, package: Path, config: dict, *, target: str | None = None
+) -> dict:
     reject_overriding_flags()
+    expected_target = target or target_for_build(config)
     manifest = json.loads(profile.with_name('profile.json').read_text())
     if file_identity(profile)['sha256'] != manifest['sha256']:
         raise RuntimeError('accepted profile digest changed')
@@ -56,7 +82,7 @@ def check_profile(profile: Path, package: Path, config: dict) -> dict:
         )
     if manifest.get('rustflags', []) != pipeline_flags(config):
         raise RuntimeError('accepted profile belongs to different target flags')
-    if manifest['target'] != config['target'] or manifest['python'] != sys.version:
+    if manifest['target'] != expected_target or manifest['python'] != sys.version:
         raise RuntimeError(
             'accepted profile belongs to a different target or Python build'
         )
@@ -115,20 +141,28 @@ def verify_wheel(
 
 
 def build(
-    package: Path, config: dict, adapter, phase: str, output: Path, profile: Path | None
+    package: Path,
+    config: dict,
+    adapter,
+    phase: str,
+    output: Path,
+    profile: Path | None,
+    *,
+    target: str | None = None,
 ) -> Path:
     reject_overriding_flags()
+    resolved_target = target or target_for_build(config)
     if phase == 'use':
         if profile is None:
             raise ValueError('profile-use requires --profile')
-        check_profile(profile, package, config)
+        check_profile(profile, package, config, target=resolved_target)
     delta = flags(phase, config, adapter, profile)
     wheel = build_wheel(
         package,
         output,
-        target=config['target'],
+        target=resolved_target,
         compatibility='linux',
-        cargo_config=(f'target.{config["target"]}.rustflags={json.dumps(delta)}',),
+        cargo_config=(f'target.{resolved_target}.rustflags={json.dumps(delta)}',),
         stage=adapter.stage_generator() if phase == 'generate' else None,
     )
     if phase == 'use':
@@ -148,15 +182,41 @@ def python_members(record: dict) -> dict:
     }
 
 
-def release(package: Path, config: dict, adapter, output: Path, work: Path) -> None:
+def source_python_members(package: Path) -> dict[str, str]:
+    python_root = package / 'python'
+    return {
+        path.relative_to(python_root).as_posix(): file_identity(path)['sha256']
+        for path in sorted(python_root.rglob('*'))
+        if path.is_file()
+        and '__pycache__' not in path.parts
+        and path.suffix in {'.py', '.pyi'}
+    }
+
+
+def release(
+    package: Path,
+    config: dict,
+    adapter,
+    output: Path,
+    work: Path,
+    *,
+    build_id: str | None = None,
+) -> None:
+    selected_build = build_id or os.environ.get('PGO_BUILD') or configured_builds(config)[0]
+    if selected_build not in configured_builds(config):
+        raise ValueError(
+            f'{package.name}: PGO build {selected_build!r} is not configured'
+        )
+    resolved_target = target_for_build(config, selected_build)
     work.mkdir(parents=True)
     output.mkdir(parents=True, exist_ok=True)
     source = source_identity(package)
+    expected_python = source_python_members(package)
     (work / 'build-spec.json').write_text(
         json.dumps(
             {
                 'compilation': compilation_identity(package),
-                'target': config['target'],
+                'target': resolved_target,
                 'rustflags': pipeline_flags(config),
             },
             indent=2,
@@ -193,7 +253,7 @@ def release(package: Path, config: dict, adapter, output: Path, work: Path) -> N
         )
     environment = {
         **os.environ,
-        'CIBW_BUILD': config['build'],
+        'CIBW_BUILD': selected_build,
         'CIBW_SKIP': '',
         'CIBW_TEST_SKIP': '',
         'CIBW_CONTAINER_ENGINE': engine + f' --volume {work}:/pgo',
@@ -202,7 +262,7 @@ def release(package: Path, config: dict, adapter, output: Path, work: Path) -> N
     }
     wheels = {}
     profile = None
-    for phase in ('baseline', 'generate', 'use'):
+    for phase in ('generate', 'use'):
         stage = work / phase
         stage.mkdir()
         compiler_config = work / f'{phase}.toml'
@@ -216,7 +276,7 @@ def release(package: Path, config: dict, adapter, output: Path, work: Path) -> N
             Path(container_profile) if profile else None,
         )
         compiler_config.write_text(
-            f'[target.{config["target"]}]\nrustflags = {json.dumps(delta)}\n'
+            f'[target.{resolved_target}]\nrustflags = {json.dumps(delta)}\n'
         )
         entry = f'python {{project}}/tools/pgo.py {package.name}'
         test = (
@@ -232,7 +292,7 @@ def release(package: Path, config: dict, adapter, output: Path, work: Path) -> N
                 'release-dist',
                 '--locked',
                 '--target',
-                config['target'],
+                resolved_target,
                 '--config',
                 f'/pgo/{phase}.toml',
             ]),
@@ -243,12 +303,13 @@ def release(package: Path, config: dict, adapter, output: Path, work: Path) -> N
         }
         if phase == 'use':
             env['CIBW_BEFORE_BUILD'] = (
-                entry + f' check-profile --profile {container_profile}'
+                entry
+                + f' check-profile --profile {container_profile} --target {resolved_target}'
             )
         context = adapter.stage_generator() if phase == 'generate' else nullcontext()
         with context, (stage / 'build.log').open('w') as log:
             print(
-                f'building {phase} {config["build"]}; log: {stage / "build.log"}',
+                f'building {phase} {selected_build}; log: {stage / "build.log"}',
                 file=sys.stderr,
                 flush=True,
             )
@@ -286,10 +347,9 @@ def release(package: Path, config: dict, adapter, output: Path, work: Path) -> N
         elif phase == 'use':
             verify_feedback(stage / 'build.log', adapter)
     if len({wheel.name for wheel in wheels.values()}) != 1:
-        raise RuntimeError('baseline/generator/use wheel identities differ')
-    baseline = json.loads((work / 'baseline/tests/wheel.json').read_text())
+        raise RuntimeError('generator/use wheel identities differ')
     candidate = json.loads((work / 'use/tests/wheel.json').read_text())
-    if python_members(baseline) != python_members(candidate):
+    if python_members(candidate) != expected_python:
         raise RuntimeError('profile-use wheel retained Python collection changes')
     if source['build_inputs'] != source_identity(package)['build_inputs']:
         raise RuntimeError('release source changed during PGO')
@@ -300,7 +360,8 @@ def release(package: Path, config: dict, adapter, output: Path, work: Path) -> N
     (work / 'release.json').write_text(
         json.dumps(
             {
-                'identifier': config['build'],
+                'identifier': selected_build,
+                'target': resolved_target,
                 'optimization': 'pgo',
                 'source': source,
                 'profile': file_identity(profile),
@@ -325,6 +386,7 @@ def main() -> None:
     build_parser.add_argument('phase', choices=('baseline', 'generate', 'use'))
     build_parser.add_argument('--output', type=Path, required=True)
     build_parser.add_argument('--profile', type=Path)
+    build_parser.add_argument('--target')
     collect_parser = commands.add_parser(
         'collect', help='Train the installed generator and freeze its profile'
     )
@@ -342,9 +404,11 @@ def main() -> None:
         help='Verify profile bytes and compiler identity before building',
     )
     check_parser.add_argument('--profile', type=Path, required=True)
+    check_parser.add_argument('--target')
     release_parser = commands.add_parser(
         'release', help='Prepare the selected publication wheel with cibuildwheel'
     )
+    release_parser.add_argument('--build')
     release_parser.add_argument('--output', type=Path, required=True)
     release_parser.add_argument('--work', type=Path, required=True)
     arguments = parser.parse_args()
@@ -358,6 +422,7 @@ def main() -> None:
                 arguments.phase,
                 arguments.output.resolve(),
                 arguments.profile,
+                target=arguments.target,
             )
         )
     elif arguments.command == 'collect':
@@ -400,7 +465,7 @@ def main() -> None:
         adapter.test(output)
         verify_wheel(arguments.wheel, module, adapter)
     elif arguments.command == 'check-profile':
-        check_profile(arguments.profile, package, config)
+        check_profile(arguments.profile, package, config, target=arguments.target)
     else:
         release(
             package,
@@ -408,6 +473,7 @@ def main() -> None:
             adapter,
             arguments.output.resolve(),
             arguments.work.resolve(),
+            build_id=arguments.build,
         )
 
 

@@ -21,8 +21,10 @@ def stage_generator():
 def verify_runtime(*, generator: bool) -> None:
     from h2corn import _lib
 
-    if sys.version_info[:2] != (3, 15) or sysconfig.get_config_var('Py_GIL_DISABLED'):
-        raise RuntimeError('h2corn PGO currently qualifies GIL-build CPython 3.15')
+    if sys.implementation.name != 'cpython' or sysconfig.get_config_var(
+        'Py_GIL_DISABLED'
+    ):
+        raise RuntimeError('h2corn PGO requires a GIL-build CPython interpreter')
     if not getattr(sys, '_is_gil_enabled', lambda: False)():
         raise RuntimeError('h2corn PGO requires the runtime GIL')
     if (

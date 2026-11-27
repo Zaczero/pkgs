@@ -405,16 +405,18 @@ def resolve_matrix(
         for abi in (('optimized', 'abi3t') if has_rust else ('optimized',))
     ]
     if pgo := info.get('pgo'):
-        platform = pgo['build'].split('-', maxsplit=1)[1]
-        pgo_runner = {
-            'manylinux_x86_64': LINUX_TEST_RUNNER,
-            'manylinux_aarch64': 'ubuntu-26.04-arm',
-        }.get(platform)
-        if pgo_runner is None:
-            fail(f'{package}: PGO wheel platform is not qualified: {platform}')
-        for cell in build_matrix:
-            if cell['runner'] == pgo_runner and cell['abi'] == 'optimized':
-                cell['pgo-build'] = pgo['build']
+        pgo_builds = pgo['builds'] if 'builds' in pgo else [pgo['build']]
+        for pgo_build in pgo_builds:
+            platform = pgo_build.split('-', maxsplit=1)[1]
+            pgo_runner = {
+                'manylinux_x86_64': LINUX_TEST_RUNNER,
+                'manylinux_aarch64': 'ubuntu-26.04-arm',
+            }.get(platform)
+            if pgo_runner is None:
+                fail(f'{package}: PGO wheel platform is not qualified: {platform}')
+            for cell in build_matrix:
+                if cell['runner'] == pgo_runner and cell['abi'] == 'optimized':
+                    cell['pgo-build'] = pgo_build
 
     for cell in build_matrix:
         tests = [

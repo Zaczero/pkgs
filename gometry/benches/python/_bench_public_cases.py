@@ -587,6 +587,8 @@ def _compare_from_geojson(
 
     if right is None:
         raise OracleMismatch('from_geojson requires competitor')
+    if hasattr(left, 'geometries'):
+        left = left.geometries  # type: ignore[union-attr]
     if len(left) != 217:  # type: ignore[arg-type]
         raise OracleMismatch(
             'from_geojson country count',
@@ -1850,7 +1852,7 @@ def build_from_geojson() -> PublicCase:
     def gometry_call():
         import gometry as gm
 
-        return gm.from_geojson(text, as_features=False)
+        return gm.from_geojson(text)
 
     def competitor_call():
         import shapely

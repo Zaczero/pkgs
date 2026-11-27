@@ -47,8 +47,7 @@ python-source = "python"
 exclude = ["**/__pycache__/**", "**/*.py[co]"]
 
 [tool.ci.pgo]
-build = "cp315-manylinux_x86_64"
-target = "x86_64-unknown-linux-gnu"
+builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
 adapter = "tools.pgo"
 
 [tool.pyright]

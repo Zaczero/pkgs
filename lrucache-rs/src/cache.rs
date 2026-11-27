@@ -57,6 +57,7 @@ enum CommitPlan<'py> {
     Replace {
         slot: Slot,
         pair: Bound<'py, PyTuple>,
+        previous: Bound<'py, PyTuple>,
     },
     Remove {
         slot: Slot,
@@ -146,6 +147,7 @@ impl LRUCache {
                         CommitPlan::Replace {
                             slot: entry.slot,
                             pair: (entry.pair.get_item(0)?, value).into_pyobject(py)?,
+                            previous: entry.pair,
                         }
                     }
                 },
@@ -181,7 +183,15 @@ impl LRUCache {
                     guard.touch(slot);
                     None
                 },
-                CommitPlan::Replace { slot, pair } => {
+                CommitPlan::Replace {
+                    slot,
+                    pair,
+                    previous,
+                } => {
+                    retired = Some(Entry {
+                        slot,
+                        pair: previous,
+                    });
                     self.write(py, slot, pair.as_any());
                     guard.changed_value(slot);
                     None

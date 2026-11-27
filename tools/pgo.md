@@ -6,8 +6,7 @@ wheel with the same `release-dist` Cargo profile. Packages opt in through
 
 ```toml
 [tool.ci.pgo]
-build = "cp315-manylinux_x86_64"
-target = "x86_64-unknown-linux-gnu"
+builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
 adapter = "bench.pgo.adapter"
 test-groups = ["freethreaded", "grpc-interop"]
 ```
@@ -15,11 +14,12 @@ test-groups = ["freethreaded", "grpc-interop"]
 `wheels.py` owns distribution builds, source identities, build receipts, and
 installed-wheel byte checks for both PGO and benchmark consumers.
 
-On release tags, the shared build matrix routes that identifier to PGO and
-excludes it from the ordinary wheel build. Other CI runs build it normally, as
-they do the other identifiers. The release command runs all three phases through
-cibuildwheel, tests the installed baseline and final wheels, and copies only the
-tested profile-use wheel into `dist`.
+On release tags, the shared build matrix routes each listed identifier on its
+matching Linux runner to PGO and excludes it from the ordinary wheel build.
+Other CI runs build it normally, as they do the other identifiers. The release
+command runs `generate` (with profile collection) and `use` (with installed-wheel
+tests and clean Python-member verification against the source tree) through
+cibuildwheel, and copies only the tested profile-use wheel into `dist`.
 Actions retains the profiles, collection receipts, wheel identities, and build
 and test logs in a separate `pgo-*` artifact with the repository's default
 retention. Download that artifact while it is retained if the profile is needed

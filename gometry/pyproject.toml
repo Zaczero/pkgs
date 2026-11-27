@@ -61,6 +61,7 @@ geopandas = ["geopandas>=1.1.4"]
 viz = ["arro3-core", "lonboard>=0.16.0"]
 
 [dependency-groups]
+pgo = []
 dev = [
   { include-group = "freethreaded" },
   "geopandas>=1.2.0",
@@ -117,6 +118,11 @@ build-backend = "maturin"
 test-batch-size = 1
 # Remove when the Python 3.15 development group can include lonboard.
 typecheck-python = "3.14"
+
+[tool.ci.pgo]
+builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
+adapter = "tools.pgo"
+test-groups = ["freethreaded"]
 
 [tool.cibuildwheel]
 test-command = """python -c "import gometry as gm; \

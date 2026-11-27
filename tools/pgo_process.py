@@ -51,7 +51,7 @@ def collect(
     }
     plan_bytes = (json.dumps(plan, indent=2) + '\n').encode()
     (output / 'plan.json').write_bytes(plan_bytes)
-    raw = leaf / 'worker.profraw'
+    raw_pattern = leaf / 'worker_%m_%p.profraw'
     log_path = leaf / 'training.log'
     with log_path.open('w') as log:
         try:
@@ -60,7 +60,7 @@ def collect(
                 cwd=leaf,
                 env={
                     **os.environ,
-                    'LLVM_PROFILE_FILE': str(raw),
+                    'LLVM_PROFILE_FILE': str(raw_pattern),
                     'PYTHONPATH': os.pathsep.join(
                         filter(
                             None,
@@ -72,7 +72,7 @@ def collect(
                 stderr=log,
                 text=True,
                 check=True,
-                timeout=120,
+                timeout=300,
             )
         except subprocess.CalledProcessError as error:
             raise RuntimeError(f'training process failed; see {log_path}') from error
@@ -84,6 +84,9 @@ def collect(
     image_sha256 = digest(image)
     if json.loads(result.stdout) != {'units': units, 'image_sha256': image_sha256}:
         raise RuntimeError('training used the wrong image or completed work')
+    raw_files = sorted(leaf.glob('worker_*.profraw'))
+    if not raw_files:
+        raise RuntimeError(f'training produced no raw profiles in {leaf}')
     receipt = output / 'collection.json'
     receipt.write_text(
         json.dumps(
@@ -93,7 +96,10 @@ def collect(
                     {
                         **plan['leaves'][0],
                         'image_sha256': image_sha256,
-                        'raw_files': [{'path': str(raw), 'sha256': digest(raw)}],
+                        'raw_files': [
+                            {'path': str(raw), 'sha256': digest(raw)}
+                            for raw in raw_files
+                        ],
                     }
                 ],
             },
