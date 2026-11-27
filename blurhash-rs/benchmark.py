@@ -246,11 +246,12 @@ def _run_suite(impl: str, pyperf_args: list[str]) -> int:
             )
 
     else:
-        from blurhash_rs import blurhash_decode, blurhash_encode
+        from blurhash_rs import decode as blurhash_decode
+        from blurhash_rs import encode as blurhash_encode
 
     from blurhash_rs import _lib
-    from blurhash_rs import blurhash_decode as decode_reference
-    from blurhash_rs import blurhash_encode as encode_reference
+    from blurhash_rs import decode as decode_reference
+    from blurhash_rs import encode as encode_reference
 
     # pyperf spawns worker processes by re-running the "program". Since we
     # parse custom CLI args ourselves, we must include them in program_args so

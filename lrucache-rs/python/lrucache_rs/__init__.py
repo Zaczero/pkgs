@@ -9,7 +9,8 @@ from collections.abc import (
     ValuesView,
 )
 from operator import index
-from typing import TypeVar, final, overload
+from types import GenericAlias
+from typing import TYPE_CHECKING, SupportsIndex, TypeVar, final, overload
 
 from lrucache_rs._lib import Cache as _Cache
 from lrucache_rs._views import CacheItemsView, CacheKeysView, CacheValuesView
@@ -36,30 +37,69 @@ class LRUCache(_Cache, MutableMapping[_K, _V]):
     cache. Equality that continually changes membership may prevent a lookup
     from stabilizing.
 
-    Invalid capacities raise ValueError. Values without Python's integer
-    index protocol raise TypeError.
+    Parameters
+    ----------
+    maxsize : SupportsIndex
+        Positive maximum entry count within the native index range.
+
+    Raises
+    ------
+    ValueError
+        If ``maxsize`` is nonpositive or exceeds the native capacity limit.
+    TypeError
+        If ``maxsize`` does not support Python's integer index protocol
+        (``__index__``).
     """
 
     __slots__ = ()
     __hash__ = None  # type: ignore[assignment]
 
-    def __new__(cls, maxsize: int) -> 'LRUCache[_K, _V]':
+    def __new__(cls, maxsize: SupportsIndex) -> 'LRUCache[_K, _V]':
         return super().__new__(cls, index(maxsize))
 
-    @classmethod
-    def __class_getitem__(cls, _item: object) -> 'type[LRUCache[_K, _V]]':
-        return cls
+    if not TYPE_CHECKING:
+
+        @classmethod
+        def __class_getitem__(cls, item: object) -> GenericAlias:
+            return GenericAlias(cls, item)
 
     def __getitem__(self, key: _K, /) -> _V:
+        """Return the value for ``key`` and mark it most recently used.
+
+        Raises
+        ------
+        KeyError
+            If ``key`` is not in the cache.
+        TypeError
+            If ``key`` is unhashable.
+        """
         entry: tuple[_K, _V] | None = self._get(key)
         if entry is None:
             raise KeyError(key)
         return entry[1]
 
     def __setitem__(self, key: _K, value: _V, /) -> None:
+        """Store ``value`` for ``key`` and mark it most recently used.
+
+        Evicts the least-recently-used entry when inserting into a full cache.
+
+        Raises
+        ------
+        TypeError
+            If ``key`` is unhashable.
+        """
         self._set(key, value)
 
     def __delitem__(self, key: _K, /) -> None:
+        """Remove ``key`` from the cache.
+
+        Raises
+        ------
+        KeyError
+            If ``key`` is not in the cache.
+        TypeError
+            If ``key`` is unhashable.
+        """
         entry = self._remove(key)
         if entry is None:
             raise KeyError(key)
@@ -71,16 +111,30 @@ class LRUCache(_Cache, MutableMapping[_K, _V]):
     @overload
     def get(self, key: _K, /, default: _D) -> _V | _D: ...
     def get(self, key: _K, /, default: _D | None = None) -> _V | _D | None:
-        """Retrieve a value and mark a present key most recently used."""
+        """Retrieve a value and mark a present key most recently used.
+
+        Raises
+        ------
+        TypeError
+            If ``key`` is unhashable.
+        """
         entry: tuple[_K, _V] | None = self._get(key)
         return default if entry is None else entry[1]
 
     @overload
-    def peek(self, key: _K, /) -> _V | None: ...
+    def peek(self, key: _K, /, default: None = None) -> _V | None: ...
+    @overload
+    def peek(self, key: _K, /, default: _V) -> _V: ...
     @overload
     def peek(self, key: _K, /, default: _D) -> _V | _D: ...
     def peek(self, key: _K, /, default: _D | None = None) -> _V | _D | None:
-        """Retrieve a value without changing recency."""
+        """Retrieve a value without changing recency.
+
+        Raises
+        ------
+        TypeError
+            If ``key`` is unhashable.
+        """
         entry: tuple[_K, _V] | None = self._peek(key)
         return default if entry is None else entry[1]
 
@@ -91,7 +145,15 @@ class LRUCache(_Cache, MutableMapping[_K, _V]):
     @overload
     def pop(self, key: _K, default: _D, /) -> _V | _D: ...
     def pop(self, key: _K, /, *default: _D) -> _V | _D:
-        """Remove a key atomically, returning its value or the supplied default."""
+        """Remove a key atomically, returning its value or the supplied default.
+
+        Raises
+        ------
+        KeyError
+            If ``key`` is not in the cache and no default was provided.
+        TypeError
+            If ``key`` is unhashable or more than one default is supplied.
+        """
         if len(default) > 1:
             raise TypeError('pop accepts at most one default')
         entry: tuple[_K, _V] | None = self._remove(key)
@@ -106,7 +168,13 @@ class LRUCache(_Cache, MutableMapping[_K, _V]):
     @overload
     def setdefault(self, key: _K, /, default: _V) -> _V: ...
     def setdefault(self, key: _K, /, default: _V | None = None) -> _V | None:
-        """Return and touch an existing value, or atomically insert the default."""
+        """Return and touch an existing value, or atomically insert the default.
+
+        Raises
+        ------
+        TypeError
+            If ``key`` is unhashable.
+        """
         entry: tuple[_K, _V | None] = self._setdefault(key, default)
         return entry[1]
 
@@ -123,7 +191,13 @@ class LRUCache(_Cache, MutableMapping[_K, _V]):
         return CacheKeysView(self)
 
     def popitem(self) -> tuple[_K, _V]:
-        """Remove and return the least-recently-used pair, or raise KeyError."""
+        """Remove and return the least-recently-used ``(key, value)`` pair.
+
+        Raises
+        ------
+        KeyError
+            If the cache is empty.
+        """
         entry = self._popitem()
         if entry is None:
             raise KeyError('popitem(): cache is empty')

@@ -19,6 +19,8 @@ impl fmt::Display for Coordinate {
 
 #[derive(Debug, Error)]
 pub(crate) enum PolylineError {
+    #[error("order must be 'lonlat' or 'latlon'")]
+    InvalidOrder,
     #[error(
         "precision {precision} must produce a finite, nonzero scale and inverse and finite decoded coordinates"
     )]

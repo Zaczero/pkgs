@@ -38,7 +38,8 @@ report.save("comparison.svg")
 
 This writes a chart and `comparison.md`, a table of the same values. Use
 `dark=True` for dark backgrounds, or a `.png` filename for raster output.
-`report.figure()` returns a Matplotlib figure for further customization.
+`report.figure()` returns a [Matplotlib](https://matplotlib.org/) figure for
+further customization.
 
 Dots show medians. Lines show 95% bootstrap intervals across runs, not the
 range of individual operation times. A single run has no interval. The report
@@ -46,7 +47,7 @@ does not declare winners from overlapping or separated lines.
 
 ## Import pyperf
 
-Read pyperf JSON and draw charts with the same installation:
+Read [pyperf](https://pyperf.readthedocs.io/) JSON and draw charts with the same installation:
 
 ```python
 from benchroom import Report

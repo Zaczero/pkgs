@@ -24,7 +24,7 @@ def collect(output: Path) -> Path:
         Path(__file__),
         Path(_lib.__file__),
         units=OPERATIONS,
-        functions=['___pyfunction_shortlink_encode', '___pyfunction_shortlink_decode'],
+        functions=['___pyfunction_encode', '___pyfunction_decode'],
     )
 
 
@@ -33,7 +33,7 @@ def test(output: Path) -> None:
 
 
 def train() -> None:
-    from osm_shortlink import _lib, shortlink_decode, shortlink_encode
+    from osm_shortlink import _lib, decode, encode
 
     rng = random.Random(715893)
     # Weight everyday web-map zooms (4..19) more heavily while keeping full
@@ -56,18 +56,18 @@ def train() -> None:
         (rng.uniform(-180.0, 180.0), rng.uniform(-60.0, 60.0), 10 + (i % 8))
         for i in range(18)
     )
-    codes = [shortlink_encode(*point) for point in points]
+    codes = [encode(lon, lat, zoom=zoom) for lon, lat, zoom in points]
     units = 0
     for _ in range(150):
-        for point, code in zip(points, codes, strict=True):
-            if shortlink_encode(*point) != code:
+        for (lon, lat, zoom), code in zip(points, codes, strict=True):
+            if encode(lon, lat, zoom=zoom) != code:
                 raise RuntimeError('shortlink training encoding changed')
-            if shortlink_decode(code)[2] != point[2]:
+            if decode(code).zoom != zoom:
                 raise RuntimeError('shortlink training zoom changed')
             units += 2
     for _ in range(1_500):
         for code in ('0EEQjE--', '0OP4tXGMB', 'ecetE--', '0EEQjE..'):
-            if len(shortlink_decode(code)) != 3:
+            if len(decode(code)) != 3:
                 raise RuntimeError('shortlink training resolution failed')
             units += 1
     pgo_process.completed(units, Path(_lib.__file__))

@@ -16,18 +16,19 @@ pip install zid
 ## Basic usage
 
 ```py
-from zid import parse_zid_timestamp, zid, zids
+from zid import generate, generate_many, timestamp_ms
 
-identifier = zid()
-batch = zids(3)
-print(identifier, parse_zid_timestamp(identifier))  # Values vary on each run.
+identifier = generate()
+batch = generate_many(3)
+print(identifier, timestamp_ms(identifier))  # Values vary on each run.
 ```
 
 ## Reservation and clock behavior
 
-Calls share a thread-safe generator. `zids(n)` reserves a contiguous batch at
-one logical timestamp; other threads cannot interleave identifiers inside it.
-Reservation order determines numerical order, not the order calls finish.
+Calls share a thread-safe generator. `generate_many(n)` reserves a contiguous
+batch at one logical timestamp; other threads cannot interleave identifiers
+inside it. Reservation order determines numerical order, not the order calls
+finish.
 
 The sequence starts randomly at each new millisecond. When it fills, the
 generator advances its logical clock rather than waiting. Backward clock
@@ -55,13 +56,11 @@ _lock = Lock()
 _last_zid = -1
 
 
-def zids(n: int, /) -> list[int]:
+def generate_many(n: int, /) -> list[int]:
     global _last_zid
     n = index(n)
-    if n < 0:
-        raise OverflowError('Count must be nonnegative')
-    if n > 65536:
-        raise ValueError('Count must be at most 65536')
+    if not 0 <= n <= 65536:
+        raise ValueError(f'n must be between 0 and 65536, got {n}')
     if n == 0:
         return []
     with _lock:
@@ -84,11 +83,11 @@ def zids(n: int, /) -> list[int]:
     return list(range(first, first + n))
 
 
-def zid() -> int:
-    return zids(1)[0]
+def generate() -> int:
+    return generate_many(1)[0]
 
 
-def parse_zid_timestamp(zid: int) -> int:
+def timestamp_ms(zid: int, /) -> int:
     zid = index(zid)
     if not 0 <= zid <= 0xFFFF_FFFF_FFFF_FFFF:
         raise OverflowError('Expected an unsigned 64-bit integer')
@@ -99,25 +98,21 @@ def parse_zid_timestamp(zid: int) -> int:
 
 ## API reference
 
-### `zid()`
+### `generate()`
 
 Return one integer identifier using the shared reservation state.
 Raise `OverflowError` when the timestamp horizon is exhausted.
 
-### `zids(n, /)`
+### `generate_many(n, /)`
 
 Accept an integer count from `0` through `65536` and return a list of that many
 contiguous increasing integers at one logical timestamp. Zero returns an empty
-list without reading the clock or reserving state. A negative count raises
-`OverflowError`; a count above `65536` raises `ValueError`. Timestamp exhaustion
-raises `OverflowError`.
+list without reading the clock or reserving state. A count below `0` or above
+`65536` raises `ValueError`. Timestamp exhaustion raises `OverflowError`.
+Both implementations require integer inputs (`__index__` is accepted);
+non-integer inputs raise `TypeError`.
 
-The native package converts counts to a platform-sized unsigned integer first;
-integers too large for that representation raise `OverflowError` during argument
-conversion. Both implementations require integer inputs (`__index__` is
-accepted); non-integer inputs raise `TypeError`.
-
-### `parse_zid_timestamp(zid)`
+### `timestamp_ms(zid, /)`
 
 Accept an unsigned 64-bit integer and return its upper 48 bits as an integer
 UNIX millisecond timestamp. For generated ZIDs only 47 timestamp bits are used.

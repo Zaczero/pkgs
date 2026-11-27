@@ -2,11 +2,13 @@
 
 [![PyPI - Python Version](https://shields.monicz.dev/pypi/pyversions/starlette-compress)](https://pypi.org/p/starlette-compress)
 
-**starlette-compress** compresses ASGI HTTP responses with Zstandard, Brotli, or
-Gzip. Use it with [Starlette](https://www.starlette.io), FastAPI, or another
-ASGI application on Python 3.11+.
+**starlette-compress** compresses [ASGI](https://asgi.readthedocs.io/) HTTP
+responses with Zstandard, Brotli, or Gzip. Use it with
+[Starlette](https://www.starlette.io), [FastAPI](https://fastapi.tiangolo.com/),
+or another ASGI application on Python 3.11+.
 
-Works with asyncio and Trio, including streaming responses and server-sent events.
+Works with asyncio and [Trio](https://trio.readthedocs.io/), including
+streaming responses and server-sent events.
 
 ## Installation
 
@@ -64,6 +66,7 @@ message below the threshold is forwarded unchanged. Once an ordinary response
 sends `more_body=True`, compression begins without buffering to reach the
 threshold, even if the entire response is small. Streaming-registered types
 (e.g. `text/event-stream`) bypass the threshold for one-shot bodies too.
+Negative values raise `ValueError` at setup.
 See the [constructor reference](starlette_compress/__init__.py) for defaults.
 
 ```py
@@ -81,8 +84,8 @@ app = Starlette(middleware=middleware)
 
 Adjust compression levels to trade compression work for output size. Supported
 levels and defaults are in the [constructor reference](starlette_compress/__init__.py).
-Enabled Brotli qualities and Gzip levels outside their documented ranges raise
-`ValueError` when the middleware is constructed.
+Enabled Zstandard levels, Brotli qualities, and Gzip levels outside their
+documented ranges raise `ValueError` when the middleware is constructed.
 
 ```py
 from starlette.applications import Starlette
@@ -97,14 +100,23 @@ app = Starlette(middleware=middleware)
 
 ### Supporting custom content types
 
-Unknown content types are not compressed. Add or remove types before serving
-requests; see the [default media types](starlette_compress/_utils.py).
+Unknown content types are not compressed. Configure `content_types` per
+middleware instance by deriving from `DEFAULT_CONTENT_TYPES`; see the
+[default media types](starlette_compress/_utils.py). The active normalized sets
+are inspectable via `middleware.content_types` and
+`middleware.streaming_content_types`.
 
 ```py
-from starlette_compress import add_compress_type, remove_compress_type
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette_compress import CompressMiddleware, DEFAULT_CONTENT_TYPES
 
-add_compress_type("application/my-custom-type")
-remove_compress_type("application/json")
+custom_types = (DEFAULT_CONTENT_TYPES | {"application/my-custom-type"}) - {
+    "application/json"
+}
+app = Starlette(
+    middleware=[Middleware(CompressMiddleware, content_types=custom_types)]
+)
 ```
 
 ### Server-sent events (SSE)
@@ -120,22 +132,44 @@ The middleware forwards `http.response.start` immediately so clients such as
 it until the first body. On pathsend-capable scopes, start is deferred to the
 first body or pathsend message so a file send is never advertised as compressed.
 
-To opt out:
+To opt out of compressing `text/event-stream`:
 
 ```py
-from starlette_compress import remove_compress_type
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette_compress import CompressMiddleware, DEFAULT_CONTENT_TYPES
 
-remove_compress_type("text/event-stream")
+app = Starlette(
+    middleware=[
+        Middleware(
+            CompressMiddleware,
+            content_types=DEFAULT_CONTENT_TYPES - {"text/event-stream"},
+        )
+    ]
+)
 ```
 
 NDJSON / JSONL are not registered by default. Opt in for compressed,
-incremental line delivery:
+incremental line delivery via `streaming_content_types` (types passed here are
+automatically included in `content_types`):
 
 ```py
-from starlette_compress import add_compress_type
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette_compress import (
+    CompressMiddleware,
+    DEFAULT_STREAMING_CONTENT_TYPES,
+)
 
-add_compress_type("application/x-ndjson", streaming=True)
-add_compress_type("application/jsonl", streaming=True)
+app = Starlette(
+    middleware=[
+        Middleware(
+            CompressMiddleware,
+            streaming_content_types=DEFAULT_STREAMING_CONTENT_TYPES
+            | {"application/x-ndjson", "application/jsonl"},
+        )
+    ]
+)
 ```
 
 Flushing makes compressed bytes available from the codec; proxy and CDN
@@ -159,7 +193,7 @@ combined. No header, no eligible enabled coding, or `identity` alone uses the
 identity path. This middleware falls back to identity rather than returning
 406 when no enabled coding is eligible.
 
-Only registered media types are eligible (parameters and case are ignored).
+Only configured media types are eligible (parameters and case are ignored).
 Missing or unknown types, informational responses, status 204/205/304,
 `Content-Range`, and an existing non-identity `Content-Encoding` bypass
 compression. A delayed-start response whose first body is terminal gets its
@@ -168,10 +202,10 @@ merge `Accept-Encoding` into `Vary`, including the identity path, except
 ordinary bodies below threshold. Raw pathsend forwarding preserves the
 original headers.
 
-Ordinary streams have no per-message flush guarantee; register a type as
-[streaming](#server-sent-events-sse) for incremental delivery. Omitted
-`more_body` means `False`. Registration is case-insensitive and idempotent; a
-plain re-add retains streaming membership, and removal clears both memberships.
+Ordinary streams have no per-message flush guarantee; include a type in
+`streaming_content_types` (see [Server-sent events (SSE)](#server-sent-events-sse))
+for incremental delivery. Omitted `more_body` means `False`. Media types are
+normalized case-insensitively when the middleware is constructed.
 
 `http.response.pathsend` is forwarded uncompressed when it is the first
 content message. The identity path preserves zero-copy capability; an encoded
@@ -185,8 +219,8 @@ propagate to the application/server.
 
 The [middleware reference](starlette_compress/__init__.py) lists
 defaults and compression-level ranges. The
-[`add_compress_type` and `remove_compress_type` reference](starlette_compress/_utils.py)
-describes registry operations and default media types.
+[default media-type definitions](starlette_compress/_utils.py) list the
+built-in compressible and streaming types.
 
 [Issues and questions](https://github.com/Zaczero/pkgs/issues) ·
 [Private security reports](https://github.com/Zaczero/pkgs/security/advisories/new) ·

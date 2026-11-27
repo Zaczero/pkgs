@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from starlette_compress._responder import PendingStart, ResponsePhase
 from starlette_compress._utils import (
+    DEFAULT_CONTENT_TYPES,
+    DEFAULT_STREAMING_CONTENT_TYPES,
     StartVerdict,
     classify_start_message,
     mutable_response_headers,
@@ -15,12 +17,22 @@ if TYPE_CHECKING:
 class IdentityResponder:
     __slots__ = (
         'app',
+        'content_types',
         'minimum_size',
+        'streaming_content_types',
     )
 
-    def __init__(self, app: ASGIApp, minimum_size: int) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        minimum_size: int,
+        content_types: frozenset[str] = DEFAULT_CONTENT_TYPES,
+        streaming_content_types: frozenset[str] = DEFAULT_STREAMING_CONTENT_TYPES,
+    ) -> None:
         self.app = app
         self.minimum_size = minimum_size
+        self.content_types = content_types
+        self.streaming_content_types = streaming_content_types
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         state: ResponsePhase | PendingStart = ResponsePhase.AWAITING_START
@@ -35,7 +47,9 @@ class IdentityResponder:
                 if state is not ResponsePhase.AWAITING_START:
                     raise RuntimeError('http.response.start has already been received')
 
-                verdict = classify_start_message(message)
+                verdict = classify_start_message(
+                    message, self.content_types, self.streaming_content_types
+                )
                 if verdict is StartVerdict.SKIP:
                     state = ResponsePhase.FORWARDING
                     await send(message)

@@ -10,10 +10,10 @@ pub(crate) enum TotpError {
     StepSecondsMustBePositive,
     #[error("time must be finite and fit in signed 64-bit seconds")]
     TimeSecondsOutOfRange,
-    #[error("time window is outside the signed 64-bit counter range")]
-    TimeWindowOutOfRange,
+    #[error("counter is outside the signed 64-bit counter range")]
+    CounterOutOfRange,
     #[error("algorithm must be sha1, sha256, or sha512")]
     InvalidAlgorithm,
-    #[error("time and time_window cannot both be set")]
-    TimeAndTimeWindowBothSet,
+    #[error("time and counter cannot both be set")]
+    TimeAndCounterBothSet,
 }

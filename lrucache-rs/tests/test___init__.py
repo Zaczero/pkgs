@@ -1,6 +1,8 @@
 import gc
 import sys
+import types
 import weakref
+from typing import get_args, get_origin
 
 import pytest
 from lrucache_rs import LRUCache
@@ -19,7 +21,12 @@ def test_unrepresentable_maxsize(maxsize):
 
 
 def test_maxsize_attribute():
-    cache = LRUCache[str, int](7)
+    alias = LRUCache[str, int]
+    assert isinstance(alias, types.GenericAlias)
+    assert get_origin(alias) is LRUCache
+    assert get_args(alias) == (str, int)
+    cache = alias(7)
+    assert isinstance(cache, LRUCache)
     assert cache.maxsize == 7
 
 
@@ -28,7 +35,7 @@ def test_maxsize_uses_index_protocol():
         def __index__(self):
             return 3
 
-    assert LRUCache(Capacity()).maxsize == 3  # type: ignore[arg-type]
+    assert LRUCache(Capacity()).maxsize == 3
     with pytest.raises(TypeError):
         LRUCache(1.5)  # type: ignore[arg-type]
 
@@ -266,6 +273,9 @@ def test_peek_default():
     cache = LRUCache[str, int](2)
     sentinel = object()
     assert cache.peek('missing') is None
+    assert cache.peek('missing', None) is None
+    assert cache.peek('missing', 0) == 0
+    assert cache.peek('missing', default=0) == 0
     assert cache.peek('missing', sentinel) is sentinel
 
 

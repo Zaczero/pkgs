@@ -2,17 +2,19 @@
 
 <a id="why"></a>
 
-Keep your PyO3 extension's typing stubs, runtime API, and Rust docstrings in
-sync. `pyo3stubs` checks hand-authored `.pyi` files and fills in their
-documentation without replacing precise overloads or return types. CPython 3.11+.
+Keep your [PyO3](https://pyo3.rs/) extension's typing stubs, runtime API, and
+Rust docstrings in sync. `pyo3stubs` checks hand-authored `.pyi` files and fills
+in their documentation without replacing precise overloads or return types.
+CPython 3.11+.
 
-[Install](#install) · [First check](#first-check) ·
+[Installation](#installation) · [First check](#first-check) ·
 [Configuration and gate reference](REFERENCE.md) ·
 [Report an issue](https://github.com/Zaczero/pkgs/issues)
 
-## Install
+## Installation
 
-Add to your PyO3 project's development dependencies:
+Add to your PyO3 project's development dependencies (typically alongside
+[maturin](https://www.maturin.rs/) and [pytest](https://docs.pytest.org/)):
 
 ```bash
 uv add --dev pyo3stubs maturin pytest
@@ -101,8 +103,9 @@ uv run pyo3stubs --help
 ```
 
 `check-all` runs gates concurrently and reports every outcome in registry order.
-Among the default gates, `validity` and `stubtest` invoke `mypy`, and `pyright`
-invokes Pyright (Node.js). A disabled, inactive, or `nothing to check` result is
+Among the default gates, `validity` and `stubtest` invoke
+[mypy](https://mypy-lang.org/), and `pyright` invokes
+[Pyright](https://microsoft.github.io/pyright/) (Node.js). A disabled, inactive, or `nothing to check` result is
 visible but does not change its exit status; a collector crash is reported as a
 violation, and the remaining gates still run. `reference` prints the
 configuration and gate reference to standard output.

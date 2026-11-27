@@ -26,7 +26,7 @@ def collect(output: Path) -> Path:
         Path(__file__),
         Path(_lib.__file__),
         units=OPERATIONS,
-        functions=['totp_generate', 'totp_verify', 'verify_with_mac', 'Secret6decode'],
+        functions=['generate', 'verify', 'verify_with_mac', 'Secret6decode'],
     )
 
 
@@ -35,7 +35,7 @@ def test(output: Path) -> None:
 
 
 def train() -> None:
-    from totp_rs import _lib, totp_generate, totp_time_window, totp_verify
+    from totp_rs import _lib, counter, generate, verify
 
     rng = random.Random(820175)
     units = 0
@@ -57,15 +57,14 @@ def train() -> None:
         raw = rng.randbytes(size)
         encoded = base64.b32encode(raw).decode()
         formatted = ' '.join(
-            encoded[index : index + 8].lower()
-            for index in range(0, len(encoded), 8)
+            encoded[index : index + 8].lower() for index in range(0, len(encoded), 8)
         )
         for secret in (encoded, raw, formatted):
-            counter = rng.randrange(1_000_000, 2_000_000)
+            step_counter = rng.randrange(1_000_000, 2_000_000)
             codes = []
             for offset in (-1, 0, 1):
                 digest = hmac.digest(
-                    raw, (counter + offset).to_bytes(8, 'big'), algorithm
+                    raw, (step_counter + offset).to_bytes(8, 'big'), algorithm
                 )
                 start = digest[-1] & 15
                 value = int.from_bytes(digest[start : start + 4], 'big')
@@ -85,31 +84,28 @@ def train() -> None:
                 (wrong, False),
             )
             for _ in range(iterations):
-                if totp_time_window(counter * 30) != counter:
+                if counter(step_counter * 30) != step_counter:
                     raise RuntimeError('TOTP training counter conversion failed')
-                if (
-                    len(totp_generate(secret, digits=digits, algorithm=algorithm))
-                    != digits
-                ):
+                if len(generate(secret, digits=digits, algorithm=algorithm)) != digits:
                     raise RuntimeError('TOTP training clock generation failed')
                 if (
-                    totp_generate(
+                    generate(
                         secret,
                         digits=digits,
                         algorithm=algorithm,
-                        time_window=counter,
+                        counter=step_counter,
                     )
                     != codes[1]
                 ):
                     raise RuntimeError('TOTP training generation failed')
                 for code, accepted in verify_mix:
                     if (
-                        totp_verify(
+                        verify(
                             secret,
                             code,
                             digits=digits,
                             algorithm=algorithm,
-                            time=counter * 30,
+                            time=step_counter * 30,
                             window=1,
                         )
                         != accepted

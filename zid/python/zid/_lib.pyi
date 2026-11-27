@@ -1,26 +1,70 @@
-def zid() -> int:
-    """Reserve one increasing identifier in this process's shared state.
+__all__ = ['generate', 'generate_many', 'timestamp_ms']
 
-    Logical time advances on sequence exhaustion and does not move backward.
-    Raises OverflowError when the 47-bit timestamp horizon is exhausted.
-    Independently initialized processes can collide.
-    Forked children must exec before generation; there is no automatic reset.
+def generate() -> int:
+    """Reserve one increasing, signed-64-bit-compatible identifier in this process's shared state.
+
+    Logical milliseconds advance on sequence exhaustion and never move backward.
+    Independently initialized processes can collide. Forked children must exec
+    before generation; there is no automatic reset.
+
+    Returns
+    -------
+    int
+        A nonnegative 63-bit integer identifier.
+
+    Raises
+    ------
+    OverflowError
+        If the 47-bit millisecond timestamp horizon is exhausted.
     """
 
-def zids(n: int, /) -> list[int]:
-    """Reserve 0 through 65536 contiguous identifiers at one logical timestamp.
+def generate_many(n: int, /) -> list[int]:
+    """Reserve ``n`` contiguous increasing identifiers at one logical millisecond.
 
-    Zero returns [] without reserving. Negative counts raise OverflowError;
-    counts above 65536 raise ValueError. Timestamp exhaustion raises OverflowError.
-    Counts beyond the native platform's unsigned pointer-sized range also raise
-    OverflowError during argument conversion. Non-integer inputs raise TypeError.
-    Concurrent calls reserve disjoint intervals in reservation order.
-    Forked children must exec before generation; there is no automatic reset.
+    Zero returns an empty list without reserving. Concurrent calls reserve
+    disjoint intervals in reservation order. Forked children must exec before
+    generation; there is no automatic reset.
+
+    Parameters
+    ----------
+    n : int
+        Number of identifiers to reserve, from 0 through 65536 inclusive.
+
+    Returns
+    -------
+    list[int]
+        Contiguous increasing 63-bit integer identifiers.
+
+    Raises
+    ------
+    ValueError
+        If ``n`` is negative or greater than 65536.
+    TypeError
+        If ``n`` is not an integer (``__index__``).
+    OverflowError
+        If the 47-bit millisecond timestamp horizon is exhausted.
     """
 
-def parse_zid_timestamp(zid: int) -> int:
-    """Extract the upper 48 bits of an unsigned 64-bit integer as milliseconds.
+def timestamp_ms(zid: int, /) -> int:
+    """Extract the upper 48 bits of an unsigned 64-bit integer as UNIX milliseconds.
 
-    Generated ZIDs use only 47 timestamp bits and may lead physical time.
-    Out-of-range integers raise OverflowError. This does not validate provenance.
+    Generated ZIDs use only 47 timestamp bits and may lead physical time. This
+    function extracts bits and does not validate provenance.
+
+    Parameters
+    ----------
+    zid : int
+        Unsigned 64-bit integer identifier.
+
+    Returns
+    -------
+    int
+        Logical UNIX millisecond timestamp in the upper 48 bits.
+
+    Raises
+    ------
+    OverflowError
+        If ``zid`` is outside the unsigned 64-bit integer range.
+    TypeError
+        If ``zid`` is not an integer (``__index__``).
     """

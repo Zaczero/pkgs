@@ -24,6 +24,13 @@ class Cache:
         -------
         Cache
             Initialized native storage for the public Python mapping.
+
+        Raises
+        ------
+        ValueError
+            If ``maxsize`` is nonpositive or exceeds the native capacity limit.
+        TypeError
+            If ``maxsize`` is not an integer.
         """
 
     @property

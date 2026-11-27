@@ -1,9 +1,12 @@
 import gc
 import weakref
 from math import ulp
+from typing import Any, Literal
 
 import pytest
-from polyline_rs import decode_latlon, decode_lonlat, encode_latlon, encode_lonlat
+from polyline_rs import decode, encode
+
+Order = Literal['lonlat', 'latlon']
 
 
 @pytest.mark.parametrize(
@@ -49,29 +52,41 @@ from polyline_rs import decode_latlon, decode_lonlat, encode_latlon, encode_lonl
 def test_encode_decode(coords, precision, expected):
     coords_iter = ((v for v in c) for c in coords)
     coords_lonlat = tuple((x, y) for y, x in coords)
-    assert encode_latlon(coords, precision) == expected
-    assert encode_latlon(coords_iter, precision) == expected
-    assert encode_lonlat(coords_lonlat, precision) == expected
+    assert encode(coords, precision=precision, order='latlon') == expected
+    assert encode(coords_iter, precision=precision, order='latlon') == expected
+    assert encode(coords_lonlat, precision=precision) == expected
+    assert encode(coords_lonlat, precision=precision, order='lonlat') == expected
     # These golden coordinates lie on the encoded grid; decoding may differ
     # from the Python literal by one binary64 ulp, never by a whole grid unit.
     assert all(
         actual == pytest.approx(expected_value, abs=ulp(expected_value))
         for decoded, expected_coord in zip(
-            decode_latlon(expected, precision), coords, strict=True
+            decode(expected, precision=precision, order='latlon'), coords, strict=True
         )
         for actual, expected_value in zip(decoded, expected_coord, strict=True)
     )
     assert all(
         actual == pytest.approx(expected_value, abs=ulp(expected_value))
         for decoded, expected_coord in zip(
-            decode_lonlat(expected, precision), coords_lonlat, strict=True
+            decode(expected, precision=precision), coords_lonlat, strict=True
         )
         for actual, expected_value in zip(decoded, expected_coord, strict=True)
     )
 
 
-@pytest.mark.parametrize('encode', [encode_latlon, encode_lonlat])
-def test_encode_preserves_length_provider_errors(encode):
+def test_invalid_order_and_kwonly_options():
+    with pytest.raises(ValueError, match="order must be 'lonlat' or 'latlon'"):
+        encode([], order='xy')  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match="order must be 'lonlat' or 'latlon'"):
+        decode('', order='xy')  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError):
+        encode([], 5)  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError):
+        decode('', 5)  # pyright: ignore[reportCallIssue]
+
+
+@pytest.mark.parametrize('order', ['latlon', 'lonlat'])
+def test_encode_preserves_length_provider_errors(order: Order):
     sentinel = ValueError('length provider sentinel')
 
     class Coordinates:
@@ -82,12 +97,12 @@ def test_encode_preserves_length_provider_errors(encode):
             raise sentinel
 
     with pytest.raises(ValueError, match='length provider sentinel') as caught:
-        encode(Coordinates())
+        encode(Coordinates(), order=order)
     assert caught.value is sentinel
 
 
-@pytest.mark.parametrize('encode', [encode_latlon, encode_lonlat])
-def test_encode_acquires_iterator_before_querying_length(encode):
+@pytest.mark.parametrize('order', ['latlon', 'lonlat'])
+def test_encode_acquires_iterator_before_querying_length(order: Order):
     sentinel = TypeError('iterator provider sentinel')
 
     class Coordinates:
@@ -98,7 +113,7 @@ def test_encode_acquires_iterator_before_querying_length(encode):
             raise AssertionError('length must not precede iterator admission')
 
     with pytest.raises(TypeError) as caught:
-        encode(Coordinates())
+        encode(Coordinates(), order=order)
     assert caught.value is sentinel
 
 
@@ -109,19 +124,19 @@ def test_encode_accepts_extra_tuple_values_and_subclass_iterators():
         def __iter__(self):
             return iter((0.000006, 0.000002))
 
-    assert encode_latlon([(0.000006, 0.000002, float('nan'))]) == 'A?'
-    assert encode_latlon([CustomTuple((42.0, 42.0))]) == 'A?'
+    assert encode([(0.000006, 0.000002, float('nan'))], order='latlon') == 'A?'
+    assert encode([CustomTuple((42.0, 42.0))], order='latlon') == 'A?'
     with pytest.raises(ValueError, match='coordinate'):
-        encode_latlon([(0.0,)])
+        encode([(0.0,)], order='latlon')
 
 
-@pytest.mark.parametrize('decode', [decode_latlon, decode_lonlat])
-def test_decoded_points_do_not_prevent_collection_of_containing_cycles(decode):
+@pytest.mark.parametrize('order', ['latlon', 'lonlat'])
+def test_decoded_points_do_not_prevent_collection_of_containing_cycles(order: Order):
     class Owner:
-        points: list[object]
+        points: list[Any]
 
     owner = Owner()
-    points = decode('?A' * 100)
+    points = decode('?A' * 100, order=order)
     assert all(
         type(point) is tuple
         and len(point) == 2
@@ -146,8 +161,8 @@ def test_decoded_points_do_not_prevent_collection_of_containing_cycles(decode):
     ids=['maximum-wire-coordinate', 'minimum-wire-coordinate'],
 )
 def test_decode_accepts_full_signed_coordinate_range(polyline, latitude):
-    assert decode_latlon(polyline, 0) == [(latitude, 0.0)]
-    assert decode_lonlat(polyline, 0) == [(0.0, latitude)]
+    assert decode(polyline, precision=0, order='latlon') == [(latitude, 0.0)]
+    assert decode(polyline, precision=0, order='lonlat') == [(0.0, latitude)]
 
 
 @pytest.mark.parametrize(
@@ -164,44 +179,44 @@ def test_decode_accepts_full_signed_coordinate_range(polyline, latitude):
 )
 def test_decode_rejects_malformed_input(polyline):
     with pytest.raises(ValueError, match='polyline'):
-        decode_latlon(polyline)
+        decode(polyline, order='latlon')
     with pytest.raises(ValueError, match='polyline'):
-        decode_lonlat(polyline)
+        decode(polyline, order='lonlat')
 
 
 def test_encode_rounds_scaled_values_per_spec():
     # 0.000006 * 1e5 = 0.6 must round to 1 (the reference implementations
     # round; truncation would encode 0 and bias toward zero).
-    assert encode_latlon([(0.000006, 0.000002)], 5) == 'A?'
-    assert encode_latlon([(-0.000006, -0.000002)], 5) == '@?'
+    assert encode([(0.000006, 0.000002)], precision=5, order='latlon') == 'A?'
+    assert encode([(-0.000006, -0.000002)], precision=5, order='latlon') == '@?'
 
 
 @pytest.mark.parametrize(
-    ('encoder', 'coordinates', 'precision', 'message'),
+    ('order', 'coordinates', 'precision', 'message'),
     [
         pytest.param(
-            encode_latlon,
+            'latlon',
             [(30.0, 0.0)],
             8,
             'latitude at index 0',
             id='precision-8-latitude-30',
         ),
         pytest.param(
-            encode_lonlat,
+            'lonlat',
             [(0.0, 30.0)],
             8,
             'latitude at index 0',
             id='precision-8-lonlat-order',
         ),
         pytest.param(
-            encode_latlon,
+            'latlon',
             [(0.0, 180.0), (0.0, -180.0)],
             7,
             'longitude delta at index 1',
             id='longitude-delta-exceeds-i32',
         ),
         pytest.param(
-            encode_lonlat,
+            'lonlat',
             [(180.0, 0.0), (-180.0, 0.0)],
             7,
             'longitude delta at index 1',
@@ -210,10 +225,10 @@ def test_encode_rounds_scaled_values_per_spec():
     ],
 )
 def test_encode_rejects_unrepresentable_coordinates_and_deltas(
-    encoder, coordinates, precision, message
+    order: Order, coordinates, precision, message
 ):
     with pytest.raises(ValueError, match=message):
-        encoder(coordinates, precision)
+        encode(coordinates, precision=precision, order=order)
 
 
 @pytest.mark.parametrize(
@@ -226,8 +241,8 @@ def test_encode_rejects_unrepresentable_coordinates_and_deltas(
 def test_encode_accepts_signed_i32_coordinate_endpoints(
     coordinates, precision, expected
 ):
-    encoded = encode_latlon(coordinates, precision)
-    decoded = decode_latlon(encoded, precision)[0]
+    encoded = encode(coordinates, precision=precision, order='latlon')
+    decoded = decode(encoded, precision=precision, order='latlon')[0]
     assert decoded == pytest.approx(expected, abs=1e-7)
 
 
@@ -242,22 +257,21 @@ def test_encode_accepts_signed_i32_coordinate_endpoints(
 )
 def test_encode_rejects_nonfinite_coordinates(coordinates, axis):
     with pytest.raises(ValueError, match=f'{axis} at index 0'):
-        encode_latlon(coordinates, 5)
+        encode(coordinates, precision=5, order='latlon')
 
 
 @pytest.mark.parametrize('precision', [-(2**31), -299, 309, 2**31 - 1])
 def test_encode_and_decode_reject_unusable_precision_scales(precision):
-    for encoder in (encode_latlon, encode_lonlat):
+    for order in ('latlon', 'lonlat'):
         with pytest.raises(ValueError, match=f'precision {precision}'):
-            encoder([], precision)
-    for decoder in (decode_latlon, decode_lonlat):
+            encode([], precision=precision, order=order)
         with pytest.raises(ValueError, match=f'precision {precision}'):
-            decoder('', precision)
+            decode('', precision=precision, order=order)
 
 
 @pytest.mark.parametrize('precision', [-298, 308])
 def test_encode_and_decode_accept_finite_precision_scale_boundaries(precision):
-    assert encode_latlon([], precision) == ''
-    assert encode_lonlat([], precision) == ''
-    assert decode_latlon('', precision) == []
-    assert decode_lonlat('', precision) == []
+    assert encode([], precision=precision, order='latlon') == ''
+    assert encode([], precision=precision, order='lonlat') == ''
+    assert decode('', precision=precision, order='latlon') == []
+    assert decode('', precision=precision, order='lonlat') == []

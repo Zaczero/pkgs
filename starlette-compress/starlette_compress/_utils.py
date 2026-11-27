@@ -90,7 +90,7 @@ def parse_accept_encoding(accept_encoding: str) -> frozenset[str]:
 # Based on
 # - https://github.com/h5bp/server-configs-nginx/blob/main/h5bp/web_performance/compression.conf#L38
 # - https://developers.cloudflare.com/speed/optimization/content/compression/
-_compress_content_types: set[str] = {
+DEFAULT_CONTENT_TYPES: frozenset[str] = frozenset({
     'application/atom+xml',
     'application/connect+json',
     'application/connect+proto',
@@ -159,36 +159,18 @@ _compress_content_types: set[str] = {
     'text/x-markdown',
     'text/x-script',
     'text/xml',
-}
+})
 
 # Content types that commit early, bypass minimum_size, and flush per ASGI body message.
-_streaming_content_types: set[str] = {
+DEFAULT_STREAMING_CONTENT_TYPES: frozenset[str] = frozenset({
     'text/event-stream',
-}
-
-
-def add_compress_type(content_type: str, *, streaming: bool = False) -> None:
-    """Add a new content-type to be compressed.
-
-    When ``streaming=True``, also register the type for early commit, minimum_size
-    bypass, and per-message compressor flush. A plain re-add does not demote an
-    existing streaming membership.
-    """
-    content_type = content_type.lower()
-    _compress_content_types.add(content_type)
-    if streaming:
-        _streaming_content_types.add(content_type)
-
-
-def remove_compress_type(content_type: str) -> None:
-    """Remove a content-type from being compressed (and from streaming types)."""
-    content_type = content_type.lower()
-    _compress_content_types.discard(content_type)
-    _streaming_content_types.discard(content_type)
+})
 
 
 def classify_start_message(
     message: Message,
+    content_types: frozenset[str] = DEFAULT_CONTENT_TYPES,
+    streaming_content_types: frozenset[str] = DEFAULT_STREAMING_CONTENT_TYPES,
 ) -> StartVerdict:
     """Classify whether a response start should be compressed.
 
@@ -225,8 +207,8 @@ def classify_start_message(
     except UnicodeDecodeError:
         return StartVerdict.SKIP
 
-    if media_type not in _compress_content_types:
+    if media_type not in content_types:
         return StartVerdict.SKIP
-    if media_type in _streaming_content_types:
+    if media_type in streaming_content_types:
         return StartVerdict.STREAMING
     return StartVerdict.BUFFERED

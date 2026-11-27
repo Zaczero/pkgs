@@ -1,7 +1,12 @@
-from totp_rs._lib import totp_generate, totp_time_window, totp_verify
+from typing import Literal, TypeAlias
+
+from totp_rs._lib import counter, generate, verify
+
+Algorithm: TypeAlias = Literal['sha1', 'sha256', 'sha512']
 
 __all__ = [
-    'totp_generate',
-    'totp_time_window',
-    'totp_verify',
+    'Algorithm',
+    'counter',
+    'generate',
+    'verify',
 ]

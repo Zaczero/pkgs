@@ -1,65 +1,86 @@
 from collections.abc import Iterable
+from typing import Literal
 
-def encode_lonlat(coordinates: Iterable[Iterable[float]], precision: int = 5) -> str:
-    """Encode coordinate rows whose first two values are (longitude, latitude).
+__all__ = ['decode', 'encode']
 
-    Extra row values are ignored. Coordinates are rounded half away from zero
-    after scaling. The rounded scaled coordinates and their successive deltas
-    must fit signed 32-bit integers. Precision is accepted when its decimal
-    scale and inverse are finite and positive and the decoded signed 32-bit
-    coordinate range remains finite.
+def encode(
+    coordinates: Iterable[Iterable[float]],
+    *,
+    precision: int = 5,
+    order: Literal['lonlat', 'latlon'] = 'lonlat',
+) -> str:
+    """Encode coordinate pairs into a Google Encoded Polyline string.
 
-    Raises:
-        ValueError: If a row is too short, a coordinate or delta is not
-            representable, or precision cannot be represented by the codec.
-        TypeError: If a coordinate row is not iterable or a value cannot be
-            converted to a float. Exceptions raised by user-defined iterators
-            propagate.
-        OverflowError: If precision or a coordinate value is outside its
-            supported Python-to-native numeric range.
+    Extra values in each coordinate row are ignored. Coordinates are rounded
+    half away from zero after scaling. The rounded scaled coordinates and their
+    successive deltas must fit signed 32-bit integers. Precision is accepted
+    when its decimal scale and inverse are finite and positive and the decoded
+    signed 32-bit coordinate range remains finite.
+
+    Parameters
+    ----------
+    coordinates : Iterable[Iterable[float]]
+        Sequence or iterable of coordinate pairs ordered according to ``order``.
+    precision : int, default 5
+        Decimal precision (typically ``5`` for Google Polylines or ``6`` for
+        OSRM/Valhalla).
+    order : {'lonlat', 'latlon'}, default 'lonlat'
+        Axis order of each input coordinate pair.
+
+    Returns
+    -------
+    str
+        The ASCII-encoded polyline string.
+
+    Raises
+    ------
+    ValueError
+        If ``order`` is invalid, a row has fewer than two values, a coordinate
+        or delta is not representable, or ``precision`` cannot be represented
+        by the codec.
+    TypeError
+        If ``coordinates`` or a coordinate row is not iterable, a value cannot
+        be converted to a float, or a typed option has an incompatible Python
+        type. Exceptions raised by user-defined iterators propagate.
+    OverflowError
+        If ``precision`` or a coordinate value is outside its supported
+        Python-to-native numeric range.
     """
 
-def encode_latlon(coordinates: Iterable[Iterable[float]], precision: int = 5) -> str:
-    """Encode coordinate rows whose first two values are (latitude, longitude).
-
-    Extra row values are ignored. Coordinates are rounded half away from zero
-    after scaling. The rounded scaled coordinates and their successive deltas
-    must fit signed 32-bit integers. Precision is accepted when its decimal
-    scale and inverse are finite and positive and the decoded signed 32-bit
-    coordinate range remains finite.
-
-    Raises:
-        ValueError: If a row is too short, a coordinate or delta is not
-            representable, or precision cannot be represented by the codec.
-        TypeError: If a coordinate row is not iterable or a value cannot be
-            converted to a float. Exceptions raised by user-defined iterators
-            propagate.
-        OverflowError: If precision or a coordinate value is outside its
-            supported Python-to-native numeric range.
-    """
-
-def decode_lonlat(polyline: str, precision: int = 5) -> list[tuple[float, float]]:
-    """Decode a polyline string to (longitude, latitude) coordinate pairs.
+def decode(
+    polyline: str,
+    *,
+    precision: int = 5,
+    order: Literal['lonlat', 'latlon'] = 'lonlat',
+) -> list[tuple[float, float]]:
+    """Decode a Google Encoded Polyline string into coordinate pairs.
 
     Surrounding whitespace is stripped. The decoder accepts only the encoded
     ASCII value range and rejects malformed or overflowing values.
 
-    Raises:
-        ValueError: If precision is not representable or the encoded values
-            are invalid, incomplete, or overflow signed 32-bit coordinates.
-        TypeError: If ``polyline`` is not a string.
-        OverflowError: If precision is outside the signed 32-bit integer range.
-    """
+    Parameters
+    ----------
+    polyline : str
+        The encoded polyline string.
+    precision : int, default 5
+        Decimal precision matching the encoder.
+    order : {'lonlat', 'latlon'}, default 'lonlat'
+        Axis order of each returned coordinate pair.
 
-def decode_latlon(polyline: str, precision: int = 5) -> list[tuple[float, float]]:
-    """Decode a polyline string to (latitude, longitude) coordinate pairs.
+    Returns
+    -------
+    list[tuple[float, float]]
+        Decoded coordinate pairs ordered according to ``order``.
 
-    Surrounding whitespace is stripped. The decoder accepts only the encoded
-    ASCII value range and rejects malformed or overflowing values.
-
-    Raises:
-        ValueError: If precision is not representable or the encoded values
-            are invalid, incomplete, or overflow signed 32-bit coordinates.
-        TypeError: If ``polyline`` is not a string.
-        OverflowError: If precision is outside the signed 32-bit integer range.
+    Raises
+    ------
+    ValueError
+        If ``order`` is invalid, ``precision`` is not representable, or the
+        encoded values are invalid, incomplete, or overflow signed 32-bit
+        coordinates.
+    TypeError
+        If ``polyline`` or ``order`` is not a string, or ``precision`` is not
+        an integer.
+    OverflowError
+        If ``precision`` is outside the signed 32-bit integer range.
     """

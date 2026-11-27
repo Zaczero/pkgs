@@ -1,14 +1,11 @@
+import array
 import base64
 import math
 from collections.abc import Callable
 from functools import partial
-from typing import Literal
 
 import pytest
-from totp_rs import totp_generate, totp_time_window, totp_verify
-
-Algorithm = Literal['sha1', 'sha256', 'sha512']
-
+from totp_rs import Algorithm, counter, generate, verify
 
 SECRET_SHA1 = b'12345678901234567890'
 SECRET_SHA256 = b'12345678901234567890123456789012'
@@ -22,9 +19,9 @@ SECRET_SHA512_B32 = (
 )
 
 _TIME_OPERATIONS = [
-    pytest.param(totp_time_window, id='counter'),
-    pytest.param(partial(totp_generate, SECRET_SHA1), id='generate'),
-    pytest.param(partial(totp_verify, SECRET_SHA1, '123456'), id='verify'),
+    pytest.param(counter, id='counter'),
+    pytest.param(partial(generate, SECRET_SHA1), id='generate'),
+    pytest.param(partial(verify, SECRET_SHA1, '123456'), id='verify'),
 ]
 
 
@@ -55,7 +52,7 @@ def test_rfc6238_vectors(
     secret: bytes, algorithm: Algorithm, time: int, expected: str
 ) -> None:
     assert (
-        totp_generate(
+        generate(
             secret,
             digits=8,
             algorithm=algorithm,
@@ -65,7 +62,7 @@ def test_rfc6238_vectors(
         )
         == expected
     )
-    assert totp_verify(
+    assert verify(
         secret,
         expected,
         digits=8,
@@ -75,7 +72,7 @@ def test_rfc6238_vectors(
         t0=0,
         window=0,
     )
-    assert totp_verify(
+    assert verify(
         secret,
         f' {expected[:4]} {expected[4:6]}-{expected[6:]}\n',
         digits=8,
@@ -85,7 +82,7 @@ def test_rfc6238_vectors(
         t0=0,
         window=0,
     )
-    assert not totp_verify(
+    assert not verify(
         secret,
         expected[:-1] + ('0' if expected[-1] != '0' else '1'),
         digits=8,
@@ -97,24 +94,21 @@ def test_rfc6238_vectors(
     )
 
 
-def test_time_window_and_time_window_override() -> None:
-    assert totp_time_window(0, step_seconds=30, t0=0) == 0
-    assert totp_time_window(29, step_seconds=30, t0=0) == 0
-    assert totp_time_window(30, step_seconds=30, t0=0) == 1
-    assert totp_time_window(59, step_seconds=30, t0=0) == 1
-    assert totp_time_window(60, step_seconds=30, t0=0) == 2
+def test_counter_and_counter_override() -> None:
+    assert counter(0, step_seconds=30, t0=0) == 0
+    assert counter(29, step_seconds=30, t0=0) == 0
+    assert counter(30, step_seconds=30, t0=0) == 1
+    assert counter(59, step_seconds=30, t0=0) == 1
+    assert counter(60, step_seconds=30, t0=0) == 2
 
-    w = totp_time_window(59, step_seconds=30, t0=0)
+    c = counter(59, step_seconds=30, t0=0)
+    assert generate(SECRET_SHA1, digits=8, algorithm='sha1', counter=c) == '94287082'
     assert (
-        totp_generate(SECRET_SHA1, digits=8, algorithm='sha1', time_window=w)
-        == '94287082'
-    )
-    assert (
-        totp_generate(
+        generate(
             SECRET_SHA1,
             digits=8,
             algorithm='sha1',
-            time_window=w,
+            counter=c,
             step_seconds=0,
         )
         == '94287082'
@@ -122,9 +116,9 @@ def test_time_window_and_time_window_override() -> None:
 
 
 def test_negative_t0_hybrid() -> None:
-    assert totp_time_window(0, step_seconds=30, t0=-30) == 1
+    assert counter(0, step_seconds=30, t0=-30) == 1
 
-    code = totp_generate(
+    code = generate(
         SECRET_SHA1,
         digits=8,
         algorithm='sha1',
@@ -132,7 +126,7 @@ def test_negative_t0_hybrid() -> None:
         t0=-60,
         step_seconds=30,
     )
-    assert totp_verify(
+    assert verify(
         SECRET_SHA1,
         code,
         digits=8,
@@ -143,13 +137,13 @@ def test_negative_t0_hybrid() -> None:
         window=0,
     )
 
-    w = totp_time_window(-1, step_seconds=30, t0=-60)
-    assert totp_verify(
+    c = counter(-1, step_seconds=30, t0=-60)
+    assert verify(
         SECRET_SHA1,
         code,
         digits=8,
         algorithm='sha1',
-        time_window=w,
+        counter=c,
         window=0,
     )
 
@@ -159,7 +153,7 @@ def test_verify_window_allows_drift() -> None:
     code = 94287082
 
     # Act / Assert: verifying at t=61s is counter=2, so window=1 should accept (delta=-1).
-    assert totp_verify(
+    assert verify(
         SECRET_SHA1,
         code,
         digits=8,
@@ -169,7 +163,7 @@ def test_verify_window_allows_drift() -> None:
         t0=0,
         window=1,
     )
-    assert not totp_verify(
+    assert not verify(
         SECRET_SHA1,
         code,
         digits=8,
@@ -182,9 +176,7 @@ def test_verify_window_allows_drift() -> None:
 
 
 def test_time_accepts_float_seconds() -> None:
-    assert totp_time_window(59.9, step_seconds=30, t0=0) == totp_time_window(
-        59, step_seconds=30, t0=0
-    )
+    assert counter(59.9, step_seconds=30, t0=0) == counter(59, step_seconds=30, t0=0)
 
 
 @pytest.mark.parametrize('operation', _TIME_OPERATIONS)
@@ -229,7 +221,7 @@ def test_time_derivation_rejects_nonfinite_or_out_of_range_seconds(
     ],
 )
 def test_time_seconds_floor_without_saturating(timestamp: float, expected: int) -> None:
-    assert totp_time_window(timestamp, step_seconds=1) == expected
+    assert counter(timestamp, step_seconds=1) == expected
 
 
 @pytest.mark.parametrize(
@@ -243,7 +235,7 @@ def test_time_seconds_floor_without_saturating(timestamp: float, expected: int) 
 def test_secret_accepts_base32_str(
     secret_bytes: bytes, secret_b32: str, algorithm: Algorithm
 ) -> None:
-    expected = totp_generate(
+    expected = generate(
         secret_bytes,
         digits=8,
         algorithm=algorithm,
@@ -252,7 +244,7 @@ def test_secret_accepts_base32_str(
         t0=0,
     )
     assert (
-        totp_generate(
+        generate(
             secret_b32,
             digits=8,
             algorithm=algorithm,
@@ -263,7 +255,7 @@ def test_secret_accepts_base32_str(
         == expected
     )
     assert (
-        totp_generate(
+        generate(
             secret_b32.rstrip('='),
             digits=8,
             algorithm=algorithm,
@@ -274,7 +266,7 @@ def test_secret_accepts_base32_str(
         == expected
     )
     assert (
-        totp_generate(
+        generate(
             secret_b32.lower().rstrip('='),
             digits=8,
             algorithm=algorithm,
@@ -286,55 +278,77 @@ def test_secret_accepts_base32_str(
     )
 
 
+def test_secret_accepts_buffer_objects() -> None:
+    expected = generate(SECRET_SHA1, digits=8, time=59)
+    interleaved = bytes(byte for value in SECRET_SHA1 for byte in (value, 0))
+    for secret in (
+        bytearray(SECRET_SHA1),
+        memoryview(SECRET_SHA1),
+        memoryview(bytearray(SECRET_SHA1)),
+        memoryview(interleaved)[::2],
+        array.array('B', SECRET_SHA1),
+    ):
+        assert generate(secret, digits=8, time=59) == expected
+        assert verify(secret, expected, digits=8, time=59, window=0)
+
+    released = memoryview(SECRET_SHA1)
+    released.release()
+    with pytest.raises(ValueError, match='released'):
+        generate(released, time=59)
+
+    with pytest.raises(BufferError):
+        generate(memoryview(array.array('I', [1, 2, 3])), time=59)
+
+
 @pytest.mark.parametrize('length', range(10))
 def test_base32_partial_groups_and_ignored_characters(length: int) -> None:
     secret = bytes(range(length))
     encoded = base64.b32encode(secret).decode().rstrip('=')
     spaced = ' \t=\n'.join(encoded)
-    assert totp_generate(spaced, time_window=7) == totp_generate(secret, time_window=7)
+    assert generate(spaced, counter=7) == generate(secret, counter=7)
 
 
 def test_invalid_inputs() -> None:
     with pytest.raises(ValueError, match='step_seconds must be positive'):
-        totp_time_window(0, step_seconds=0)
+        counter(0, step_seconds=0)
 
     for digits in (0, 10):
         with pytest.raises(
             ValueError,
             match=f'digits must be between 1 and 9, got {digits}',
         ):
-            totp_generate(SECRET_SHA1, digits=digits)
+            generate(SECRET_SHA1, digits=digits)
 
     with pytest.raises(
         ValueError,
         match='algorithm must be sha1, sha256, or sha512',
     ):
-        totp_generate(SECRET_SHA1, algorithm='md5')  # pyright: ignore[reportArgumentType]
+        generate(SECRET_SHA1, algorithm='md5')  # pyright: ignore[reportArgumentType]
 
     with pytest.raises(
         ValueError,
-        match='time and time_window cannot both be set',
+        match='time and counter cannot both be set',
     ):
-        totp_generate(SECRET_SHA1, time=0, time_window=0)
+        generate(SECRET_SHA1, time=0, counter=0)  # pyright: ignore[reportCallIssue, reportArgumentType]
 
     with pytest.raises(
         ValueError,
-        match='time and time_window cannot both be set',
+        match='time and counter cannot both be set',
     ):
-        totp_verify(
+        verify(  # pyright: ignore[reportCallIssue]
             SECRET_SHA1,
             '94287082',
             digits=8,
             time=59,
-            time_window=1,
+            counter=1,  # pyright: ignore[reportArgumentType]
         )
 
     for code in ('not-a-code', '12345', '1234567'):
-        assert not totp_verify(SECRET_SHA1, code, digits=6)
+        assert not verify(SECRET_SHA1, code, digits=6)
 
-    assert not totp_verify(SECRET_SHA1, '123456', digits=1)
-    assert not totp_verify(SECRET_SHA1, 10_000_000_000, digits=9)
-    assert not totp_verify(SECRET_SHA1, -1, digits=6)
+    assert not verify(SECRET_SHA1, '123456', digits=1)
+    assert not verify(SECRET_SHA1, 10_000_000_000, digits=9)
+    assert not verify(SECRET_SHA1, -1, digits=6)
 
 
 @pytest.mark.parametrize('code', ['not-a-code', '123456', -1, 10**100])
@@ -343,20 +357,26 @@ def test_invalid_secret_is_not_hidden_by_candidate(code: str | int) -> None:
         ValueError,
         match='secret contains an invalid Base32 character at index 0',
     ):
-        totp_verify('0', code)
+        verify('0', code)
 
 
-@pytest.mark.parametrize('secret', [None, 123, bytearray(b'secret')])
+@pytest.mark.parametrize('secret', [None, 123, []])
 def test_secret_type_errors(secret: object) -> None:
-    with pytest.raises(TypeError, match='secret must be bytes or a Base32 string'):
-        totp_generate(secret)  # pyright: ignore[reportArgumentType]
-    with pytest.raises(TypeError, match='secret must be bytes or a Base32 string'):
-        totp_verify(secret, '123456')  # pyright: ignore[reportArgumentType]
-    with pytest.raises(TypeError, match='secret must be bytes or a Base32 string'):
-        totp_verify(secret, 'not-a-code')  # pyright: ignore[reportArgumentType]
+    with pytest.raises(
+        TypeError, match='secret must be a bytes-like object or a Base32 string'
+    ):
+        generate(secret)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(
+        TypeError, match='secret must be a bytes-like object or a Base32 string'
+    ):
+        verify(secret, '123456')  # pyright: ignore[reportArgumentType]
+    with pytest.raises(
+        TypeError, match='secret must be a bytes-like object or a Base32 string'
+    ):
+        verify(secret, 'not-a-code')  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.parametrize('code', [None, 123456.0, b'123456', [], object()])
 def test_code_type_errors(code: object) -> None:
     with pytest.raises(TypeError, match='code must be a string or an integer'):
-        totp_verify(SECRET_SHA1, code)  # pyright: ignore[reportArgumentType]
+        verify(SECRET_SHA1, code)  # pyright: ignore[reportArgumentType]

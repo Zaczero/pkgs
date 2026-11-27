@@ -9,7 +9,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pyperf
-from totp_rs import _lib, totp_generate, totp_time_window, totp_verify
+from totp_rs import _lib, counter, generate, verify
 
 from benchmark_cases import ALGORITHMS, case_definitions
 
@@ -62,39 +62,37 @@ def main():
     definitions = case_definitions(args.impl)
     for algorithm, raw_secret in ALGORITHMS:
         secret = base64.b32encode(raw_secret).decode('ascii')
-        expected = totp_generate(secret, algorithm=algorithm, time=now)
-        expected_prev = totp_generate(secret, algorithm=algorithm, time=prev)
+        expected = generate(secret, algorithm=algorithm, time=now)
+        expected_prev = generate(secret, algorithm=algorithm, time=prev)
         if args.impl == 'pyotp':
             digest = getattr(hashlib, algorithm)
             provider = pyotp.TOTP(secret, digits=6, interval=30, digest=digest)
-            generate = partial(provider.at, now)
-            verify = partial(provider.verify, for_time=now, valid_window=1)
+            generate_code = partial(provider.at, now)
+            verify_code = partial(provider.verify, for_time=now, valid_window=1)
         else:
-            generate = partial(totp_generate, secret, algorithm=algorithm, time=now)
-            verify = partial(
-                totp_verify, secret, algorithm=algorithm, time=now, window=1
+            generate_code = partial(generate, secret, algorithm=algorithm, time=now)
+            verify_code = partial(
+                verify, secret, algorithm=algorithm, time=now, window=1
             )
-        assert generate() == expected
-        assert verify(expected)
-        assert verify(expected_prev)
-        assert not verify('999999')
+        assert generate_code() == expected
+        assert verify_code(expected)
+        assert verify_code(expected_prev)
+        assert not verify_code('999999')
         comparison_calls = {
-            'generate': generate,
-            'verify-current': partial(verify, expected),
-            'verify-previous': partial(verify, expected_prev),
-            'verify-invalid': partial(verify, '999999'),
+            'generate': generate_code,
+            'verify-current': partial(verify_code, expected),
+            'verify-previous': partial(verify_code, expected_prev),
+            'verify-invalid': partial(verify_code, '999999'),
         }
         for case in definitions:
             if case['group'] != 'comparison' or case['algorithm'] != algorithm:
                 continue
             runner.bench_func(case['name'], comparison_calls[case['operation']])
         if args.impl == 'totp-rs':
-            counter = totp_time_window(now)
-            generate_raw = partial(
-                totp_generate, raw_secret, algorithm=algorithm, time=now
-            )
+            step_counter = counter(now)
+            generate_raw = partial(generate, raw_secret, algorithm=algorithm, time=now)
             generate_counter = partial(
-                totp_generate, raw_secret, algorithm=algorithm, time_window=counter
+                generate, raw_secret, algorithm=algorithm, counter=step_counter
             )
             assert generate_raw() == expected
             assert generate_counter() == expected
@@ -107,7 +105,7 @@ def main():
                     continue
                 runner.bench_func(case['name'], native_calls[case['operation']])
     if args.impl == 'totp-rs':
-        runner.bench_func('Extract time counter', totp_time_window, now)
+        runner.bench_func('Extract time counter', counter, now)
 
 
 if __name__ == '__main__':

@@ -2,9 +2,10 @@
 
 <a id="why-use-this"></a>
 
-Block requests to private and non-global IP addresses in an existing HTTPX
-`AsyncClient`. Add your own destination rules without changing HTTPX's request
-API. Python 3.11+, with asyncio or Trio.
+Block requests to private and non-global IP addresses in an existing
+[HTTPX](https://www.python-httpx.org/) `AsyncClient`. Add your own destination
+rules without changing HTTPX's request API. Python 3.11+, with asyncio or
+[Trio](https://trio.readthedocs.io/).
 
 ## Installation
 
@@ -110,7 +111,8 @@ lifecycle. Cross-thread or cross-event-loop configuration is not supported.
 
 For a new connection, the connector selects an IP, applies the global-address and
 custom checks, and opens the data-bearing connection to that exact numeric IP
-and port. HTTPX and HTTPcore retain the logical origin for pooling, TLS certificate
+and port. HTTPX and [HTTPcore](https://www.encode.io/httpcore/) retain the
+logical origin for pooling, TLS certificate
 verification/SNI, redirects, cookies and Host authority. Absolute redirects that
 need another connection receive that destination's policy check.
 

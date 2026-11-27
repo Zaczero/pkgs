@@ -138,7 +138,10 @@ impl<'a> RgbEncoder<'a> {
 
 fn validate_component_count(axis: Axis, count: u8) -> Result<(), BlurhashError> {
     if unlikely(count == 0 || usize::from(count) > MAX_COMPONENTS) {
-        return Err(BlurhashError::InvalidComponentCount { axis, got: count });
+        return Err(BlurhashError::InvalidComponentCount {
+            axis,
+            got: count.to_string(),
+        });
     }
     Ok(())
 }

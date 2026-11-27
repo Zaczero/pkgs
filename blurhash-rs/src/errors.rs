@@ -26,7 +26,7 @@ pub(crate) enum BlurhashError {
     #[error("RGB buffer must contain {expected} bytes, got {got}")]
     InvalidRGBBufferLength { expected: usize, got: usize },
     #[error("{axis} component count must be between 1 and 9, got {got}")]
-    InvalidComponentCount { axis: Axis, got: u8 },
+    InvalidComponentCount { axis: Axis, got: String },
     #[error("blurhash contains an invalid value at index {index}")]
     BlurhashMalformed { index: usize },
     #[error("blurhash must contain {expected} bytes, got {got}")]

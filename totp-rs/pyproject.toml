@@ -31,8 +31,14 @@ Repository = "https://github.com/Zaczero/pkgs/tree/main/totp-rs"
 [dependency-groups]
 pgo = []
 dev = [
+  { include-group = "freethreaded" },
   "benchroom",
+  "pyo3stubs",
   "pyotp",
+]
+
+# Native parser dependencies in dev do not have free-threaded builds.
+freethreaded = [
   "pytest-timeout>=2.4",
   "pytest-xdist[psutil]>=3.8",
   "pytest>=9.1",
@@ -40,6 +46,7 @@ dev = [
 
 [tool.uv.sources]
 benchroom = { path = "../benchroom", editable = true }
+pyo3stubs = { path = "../pyo3stubs", editable = true }
 
 [build-system]
 requires = ["maturin~=1.14"]
@@ -59,6 +66,7 @@ exclude = ["**/__pycache__/**", "**/*.py[co]"]
 builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
 adapter = "tools.pgo"
 preinline = false
+test-groups = ["freethreaded"]
 
 [tool.pyright]
 extraPaths = ["python"]

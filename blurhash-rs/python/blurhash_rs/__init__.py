@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 
-from PIL import Image
-
 from blurhash_rs._lib import decode_rgb, encode_rgb
 
 TYPE_CHECKING = False
@@ -11,15 +9,19 @@ if TYPE_CHECKING:
     from os import PathLike
     from typing import IO
 
+    from PIL import Image
+
 __all__ = [
     'BlurhashDecodeError',
-    'blurhash_decode',
-    'blurhash_encode',
+    'decode',
+    'decode_rgb',
+    'encode',
+    'encode_rgb',
 ]
 
 
 class BlurhashDecodeError(ValueError):
-    """A hash or output-dimension error raised by :func:`blurhash_decode`.
+    """A hash or output-dimension error raised by :func:`decode`.
 
     This is a :class:`ValueError`. The ``blurhash`` attribute retains the input
     passed to the decoder.
@@ -30,7 +32,7 @@ class BlurhashDecodeError(ValueError):
         self.blurhash = blurhash
 
 
-def blurhash_encode(
+def encode(
     image: Image.Image | str | bytes | PathLike[str] | PathLike[bytes] | IO[bytes],
     x_components: int = 4,
     y_components: int = 3,
@@ -65,6 +67,8 @@ def blurhash_encode(
     OSError
         If Pillow cannot read the image source.
     """
+    from PIL import Image
+
     with (
         nullcontext(image)
         if isinstance(image, Image.Image)
@@ -77,12 +81,12 @@ def blurhash_encode(
         return encode_rgb(data, width, height, x_components, y_components)
 
 
-def blurhash_decode(
+def decode(
     blurhash: str,
     width: int,
     height: int,
     *,
-    punch: float = 1,
+    punch: float = 1.0,
 ) -> Image.Image:
     """Decode a BlurHash into an RGB Pillow image.
 
@@ -119,13 +123,15 @@ def blurhash_decode(
     MemoryError
         If Pillow or Python cannot allocate the output image.
     """
+    from PIL import Image
+
     if width <= 0 or height <= 0:
         raise BlurhashDecodeError(
             blurhash,
             f'width and height must be positive, got {width}x{height}',
         )
     try:
-        data = decode_rgb(blurhash, width, height, punch)
+        data = decode_rgb(blurhash, width, height, punch=punch)
     except (OverflowError, ValueError) as e:
         raise BlurhashDecodeError(blurhash, str(e)) from e
     else:

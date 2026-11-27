@@ -1,8 +1,6 @@
-from polyline_rs._lib import decode_latlon, decode_lonlat, encode_latlon, encode_lonlat
+from polyline_rs._lib import decode, encode
 
 __all__ = [
-    'decode_latlon',
-    'decode_lonlat',
-    'encode_latlon',
-    'encode_lonlat',
+    'decode',
+    'encode',
 ]

@@ -1,9 +1,10 @@
 # blurhash-rs
 
 Encode images as compact [BlurHash](https://blurha.sh) placeholders and decode
-them into Pillow previews. Written in Rust, for Python 3.11+.
+them into [Pillow](https://python-pillow.org/) previews or raw RGB bytes.
+Written in Rust, for Python 3.11+.
 
-## Install
+## Installation
 
 ```sh
 pip install blurhash-rs
@@ -13,40 +14,41 @@ pip install blurhash-rs
 
 ```py
 from PIL import Image
-from blurhash_rs import blurhash_encode, blurhash_decode
+from blurhash_rs import decode, encode
 
 image = Image.new("RGB", (24, 16), (40, 100, 180))
-blurhash = blurhash_encode(image)
-preview = blurhash_decode(blurhash, 32, 24)
+blurhash = encode(image)
+preview = decode(blurhash, 32, 24)
 
 print(blurhash)
 ```
 
-`preview` is a 32 × 24 RGB image.
+`preview` is a 32 × 24 RGB image. For raw 8-bit RGB buffers without importing
+Pillow, use `encode_rgb` and `decode_rgb`.
 
 ## Encode an image file
 
 ```py
 from PIL import Image
-from blurhash_rs import blurhash_encode
+from blurhash_rs import encode
 
 # Use your image's path.
 with Image.open("photo.jpg") as opened:
     image = opened.copy()
 
 image.thumbnail((100, 100))
-blurhash = blurhash_encode(image, x_components=4, y_components=3)
+blurhash = encode(image, x_components=4, y_components=3)
 ```
 
-You can also pass a filename directly to `blurhash_encode`. Images you supply
-remain open and unchanged. Alpha is discarded, so composite transparent images
-onto your chosen background first.
+You can also pass a filename directly to `encode`. Images you supply remain
+open and unchanged. Alpha is discarded, so composite transparent images onto
+your chosen background first.
 
 ## Benchmarks
 
 **About 122–345× faster encoding and 14–21× faster decoding** than
-`blurhash-python` for 32–128 pixel square RGB Pillow images using 4 by 3
-components.
+[`blurhash-python`](https://github.com/woltapp/blurhash-python) for 32–128 pixel
+square RGB [Pillow](https://python-pillow.org/) images using 4 by 3 components.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/encode-dark.svg">
@@ -83,30 +85,32 @@ and a shared Ryzen 9 5950X workstation running Linux 7.3.5. Table values are
 medians of twelve worker-process means; chart whiskers show 95% bootstrap intervals.
 
 [Full workload medians](benchmarks/results.md) ·
-Raw PyPerf results: [blurhash-rs](benchmarks/blurhash-rs.json),
+Raw [PyPerf](https://pyperf.readthedocs.io/) results: [blurhash-rs](benchmarks/blurhash-rs.json),
 [blurhash](benchmarks/blurhash.json), and
 [blurhash-python](benchmarks/blurhash-python.json) ·
 [Benchmark source](benchmark.py)
 
 ## API reference
 
-### `blurhash_encode`
+### `encode` and `encode_rgb`
 
-Pass a Pillow `Image` or a source accepted by `Image.open`. The x- and
-y-component counts, each from 1 through 9, control the hash's detail.
+Pass a Pillow `Image` or a source accepted by `Image.open` to `encode`, or raw
+RGB bytes with positive dimensions to `encode_rgb`. The `x_components` and
+`y_components` counts, each from 1 through 9 (default `4` and `3`), control the
+hash's detail.
 
-### `blurhash_decode`
+### `decode` and `decode_rgb`
 
-Pass a hash and positive output dimensions to get an RGB Pillow `Image`.
-Use finite, nonnegative `punch` values to control contrast: zero shows the
-constant DC color, values between zero and one reduce contrast, and values
-above one increase it.
+Pass a hash and positive output dimensions to get an RGB Pillow `Image`
+(`decode`) or packed RGB bytes (`decode_rgb`). Use finite, nonnegative `punch`
+values (default `1.0`) to control contrast: zero shows the constant DC color,
+values between zero and one reduce contrast, and values above one increase it.
 
 ### `BlurhashDecodeError`
 
 This exception reports an invalid hash, image dimension, or contrast scale
-from `blurhash_decode`. Its `blurhash` attribute contains the hash passed to
-the decoder.
+from `decode`. Its `blurhash` attribute contains the hash passed to the
+decoder.
 
 [Full reference](python/blurhash_rs/__init__.py) ·
 [Issues and questions](https://github.com/Zaczero/pkgs/issues) ·

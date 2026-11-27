@@ -2,7 +2,7 @@ from fractions import Fraction
 from math import isclose, nextafter, sqrt
 
 import pytest
-from osm_shortlink import shortlink_decode, shortlink_encode
+from osm_shortlink import ShortlinkLocation, decode, encode
 
 
 @pytest.mark.parametrize(
@@ -17,22 +17,37 @@ from osm_shortlink import shortlink_decode, shortlink_encode
     ],
 )
 def test_encode_decode(input: tuple[float, float, int]):
-    encoded = shortlink_encode(*input)
-    decoded = shortlink_decode(encoded)
-    assert input[2] == decoded[2]  # zoom must be equal
-    distance = sqrt((input[0] - decoded[0]) ** 2 + (input[1] - decoded[1]) ** 2)
-    max_distance = 360 / (2 ** (input[2] + 8)) * 0.5 * sqrt(5)
+    lon, lat, zoom = input
+    encoded = encode(lon, lat, zoom=zoom)
+    decoded = decode(encoded)
+    assert isinstance(decoded, ShortlinkLocation)
+    assert decoded.zoom == zoom  # zoom must be equal
+    assert decoded[2] == zoom
+    distance = sqrt((lon - decoded.lon) ** 2 + (lat - decoded.lat) ** 2)
+    max_distance = 360 / (2 ** (zoom + 8)) * 0.5 * sqrt(5)
     assert max_distance > distance
 
 
+def test_default_zoom_and_signature():
+    assert encode(0.055, 51.511) == encode(0.055, 51.511, zoom=16)
+    loc = decode('0EEQjE--')
+    assert loc == ShortlinkLocation(0.054931640625, 51.510772705078125, 9)
+    lon, lat, zoom = loc
+    assert (lon, lat, zoom) == (loc.lon, loc.lat, loc.zoom)
+    with pytest.raises(TypeError):
+        encode(0.055, 51.511, 9)  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError):
+        decode(code='0EEQjE--')  # pyright: ignore[reportCallIssue]
+
+
 def test_encode_wrapping():
-    assert shortlink_encode(720, 0, 5) == shortlink_encode(0, 0, 5)
+    assert encode(720, 0, zoom=5) == encode(0, 0, zoom=5)
 
 
 def test_encode_supports_max_zoom_without_panicking():
-    encoded = shortlink_encode(0, 0, 22)
+    encoded = encode(0, 0, zoom=22)
     assert encoded == 'wAAAAAAAAA'
-    assert shortlink_decode(encoded) == (0.0, 0.0, 22)
+    assert decode(encoded) == (0.0, 0.0, 22)
 
 
 def test_encode_rejects_unsupported_zoom():
@@ -40,13 +55,13 @@ def test_encode_rejects_unsupported_zoom():
         ValueError,
         match='zoom must be between 0 and 22, got 23',
     ):
-        shortlink_encode(0, 0, 23)
+        encode(0, 0, zoom=23)
 
 
 @pytest.mark.parametrize('zoom', [-1, 256])
 def test_encode_rejects_zoom_outside_unsigned_byte(zoom):
     with pytest.raises(OverflowError):
-        shortlink_encode(0.0, 0.0, zoom)
+        encode(0.0, 0.0, zoom=zoom)
 
 
 @pytest.mark.parametrize(
@@ -59,9 +74,7 @@ def test_encode_rejects_zoom_outside_unsigned_byte(zoom):
     ],
 )
 def test_encode_lat_wrapping(lon, lat, expected_lon, expected_lat):
-    assert shortlink_encode(lon, lat, 5) == shortlink_encode(
-        expected_lon, expected_lat, 5
-    )
+    assert encode(lon, lat, zoom=5) == encode(expected_lon, expected_lat, zoom=5)
 
 
 def _exact_normalized_shortlink(lon: float, lat: float, zoom: int) -> str:
@@ -84,7 +97,7 @@ def _exact_normalized_shortlink(lon: float, lat: float, zoom: int) -> str:
 
 @pytest.mark.parametrize('zoom', range(23))
 def test_encode_all_zoom_lengths(zoom):
-    assert shortlink_encode(12.25, -45.5, zoom) == _exact_normalized_shortlink(
+    assert encode(12.25, -45.5, zoom=zoom) == _exact_normalized_shortlink(
         12.25, -45.5, zoom
     )
 
@@ -150,9 +163,7 @@ def test_encode_all_zoom_lengths(zoom):
     ],
 )
 def test_encode_normalizes_actual_float_coordinates(lon, lat, zoom):
-    assert shortlink_encode(lon, lat, zoom) == _exact_normalized_shortlink(
-        lon, lat, zoom
-    )
+    assert encode(lon, lat, zoom=zoom) == _exact_normalized_shortlink(lon, lat, zoom)
 
 
 @pytest.mark.parametrize(
@@ -164,7 +175,7 @@ def test_encode_normalizes_actual_float_coordinates(lon, lat, zoom):
     ],
 )
 def test_decode(input, expected):
-    decoded = shortlink_decode(input)
+    decoded = decode(input)
     for a, b in zip(expected, decoded, strict=True):
         assert isclose(a, b, abs_tol=0.01)
 
@@ -178,7 +189,7 @@ def test_decode(input, expected):
     ],
 )
 def test_decode_returns_independently_specified_cell_coordinates(code, expected):
-    assert shortlink_decode(code) == expected
+    assert decode(code) == expected
 
 
 # Literal tokens pin boundary cells instead of relying on an encoder/decoder
@@ -193,11 +204,11 @@ def test_decode_returns_independently_specified_cell_coordinates(code, expected)
     ],
 )
 def test_encode_latitude_boundaries_to_known_cells(latitude, expected_code):
-    assert shortlink_encode(0.0, latitude, 5) == expected_code
+    assert encode(0.0, latitude, zoom=5) == expected_code
 
 
 def test_encode_known_openstreetmap_shortlink_vector():
-    assert shortlink_encode(0.055, 51.511, 9) == '0EEQjE--'
+    assert encode(0.055, 51.511, zoom=9) == '0EEQjE--'
 
 
 @pytest.mark.parametrize(
@@ -211,12 +222,12 @@ def test_encode_known_openstreetmap_shortlink_vector():
 )
 def test_encode_rejects_nonfinite_coordinates(lon, lat, coordinate):
     with pytest.raises(ValueError, match=f'{coordinate} must be finite'):
-        shortlink_encode(lon, lat, 5)
+        encode(lon, lat, zoom=5)
 
 
 def test_zoom_error_precedes_nonfinite_coordinate_error():
     with pytest.raises(ValueError, match='zoom must be'):
-        shortlink_encode(float('nan'), 0.0, 23)
+        encode(float('nan'), 0.0, zoom=23)
 
 
 @pytest.mark.parametrize(
@@ -229,7 +240,7 @@ def test_zoom_error_precedes_nonfinite_coordinate_error():
 )
 def test_decode_rejects_malformed_input(input):
     with pytest.raises(ValueError, match='shortlink is too'):
-        shortlink_decode(input)
+        decode(input)
 
 
 @pytest.mark.parametrize(
@@ -242,7 +253,7 @@ def test_decode_rejects_malformed_input(input):
     ],
 )
 def test_decode_deprecated(new, old):
-    decoded1 = shortlink_decode(new)
-    decoded2 = shortlink_decode(old)
+    decoded1 = decode(new)
+    decoded2 = decode(old)
     for a, b in zip(decoded1, decoded2, strict=True):
         assert isclose(a, b)

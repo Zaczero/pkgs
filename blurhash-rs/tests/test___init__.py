@@ -1,9 +1,9 @@
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from blurhash_rs import BlurhashDecodeError, blurhash_decode, blurhash_encode
-from blurhash_rs._lib import encode_rgb
+from blurhash_rs import BlurhashDecodeError, decode, decode_rgb, encode, encode_rgb
 from PIL import Image
 
 
@@ -62,9 +62,27 @@ def _load_rgbhex(filename: str, *, width: int, height: int):
 _SMALL_PATTERN_RGB = _load_rgbhex('small_pattern_4x3.rgbhex', width=4, height=3)
 
 
+def test_import_and_rgb_api_do_not_import_pillow() -> None:
+    script = (
+        'import sys; '
+        'import blurhash_rs; '
+        "assert 'PIL' not in sys.modules; "
+        "h = blurhash_rs.encode_rgb(b'\\xff\\x00\\x00', 1, 1, 1, 1); "
+        "assert h == '00TI:j'; "
+        "assert blurhash_rs.decode_rgb(h, 1, 1) == b'\\xff\\x00\\x00'; "
+        "assert 'PIL' not in sys.modules"
+    )
+    subprocess.run([sys.executable, '-c', script], check=True, timeout=30)
+
+
 def test_encode_1x1_red_matches_reference() -> None:
     img = Image.new('RGB', (1, 1), (255, 0, 0))
-    assert blurhash_encode(img, 1, 1) == '00TI:j'
+    assert encode(img, 1, 1) == '00TI:j'
+    assert encode(img, x_components=1, y_components=1) == '00TI:j'
+    assert encode_rgb(bytes((255, 0, 0)), 1, 1, 1, 1) == '00TI:j'
+    assert (
+        encode_rgb(bytes((255, 0, 0)), 1, 1, x_components=1, y_components=1) == '00TI:j'
+    )
 
 
 @pytest.mark.parametrize('size', [(0, 0), (0, 1), (1, 0)])
@@ -73,27 +91,29 @@ def test_encode_rejects_zero_dimensions(size: tuple[int, int]) -> None:
         ValueError,
         match='width and height must be positive',
     ):
-        blurhash_encode(Image.new('RGB', size))
+        encode(Image.new('RGB', size))
 
 
 def test_decode_1x1_round_trip() -> None:
     img = Image.new('RGB', (1, 1), (255, 0, 0))
-    decoded = blurhash_decode(blurhash_encode(img), 1, 1)
+    decoded = decode(encode(img), 1, 1)
     assert decoded.mode == 'RGB'
     assert decoded.size == (1, 1)
     assert decoded.tobytes() == bytes((255, 0, 0))
+    assert decode_rgb(encode_rgb(bytes((255, 0, 0)), 1, 1), 1, 1) == bytes((255, 0, 0))
 
 
 @pytest.mark.parametrize('size', [(1, 1), (1, 2), (2, 1)])
 def test_decode_accepts_positive_dimension_boundaries(size: tuple[int, int]) -> None:
-    img = blurhash_decode('00TI:j', *size)
+    img = decode('00TI:j', *size)
     assert img.mode == 'RGB'
     assert img.size == size
 
 
 def test_encode_small_pattern_matches_reference() -> None:
     img = Image.frombytes('RGB', (4, 3), _SMALL_PATTERN_RGB)
-    assert blurhash_encode(img, 4, 3) == 'LzJkWT?SSs?F~q$um-krE0vfmJ5t'
+    assert encode(img, 4, 3) == 'LzJkWT?SSs?F~q$um-krE0vfmJ5t'
+    assert encode_rgb(_SMALL_PATTERN_RGB, 4, 3) == 'LzJkWT?SSs?F~q$um-krE0vfmJ5t'
 
 
 def test_encode_accepts_rgba_input_ignores_alpha_matches_rgb() -> None:
@@ -108,26 +128,38 @@ def test_encode_accepts_rgba_input_ignores_alpha_matches_rgb() -> None:
         ))
 
     img = Image.frombytes('RGBA', (4, 3), rgba)
-    assert blurhash_encode(img, 4, 3) == 'LzJkWT?SSs?F~q$um-krE0vfmJ5t'
+    assert encode(img, 4, 3) == 'LzJkWT?SSs?F~q$um-krE0vfmJ5t'
 
 
-def test_encode_rejects_invalid_component_count() -> None:
+@pytest.mark.parametrize('bad', [-1, 0, 10, 300, -(1 << 100), 1 << 100])
+def test_encode_rejects_invalid_component_count(bad: int) -> None:
     img = Image.new('RGB', (1, 1), (255, 0, 0))
+    rgb = bytes((255, 0, 0))
     with pytest.raises(
         ValueError,
-        match='x component count must be between 1 and 9, got 0',
+        match=f'x component count must be between 1 and 9, got {bad}',
     ):
-        blurhash_encode(img, 0, 1)
+        encode(img, bad, 1)
     with pytest.raises(
         ValueError,
-        match='y component count must be between 1 and 9, got 10',
+        match=f'y component count must be between 1 and 9, got {bad}',
     ):
-        blurhash_encode(img, 1, 10)
+        encode(img, 1, bad)
+    with pytest.raises(
+        ValueError,
+        match=f'x component count must be between 1 and 9, got {bad}',
+    ):
+        encode_rgb(rgb, 1, 1, bad, 1)
+    with pytest.raises(
+        ValueError,
+        match=f'y component count must be between 1 and 9, got {bad}',
+    ):
+        encode_rgb(rgb, 1, 1, 1, bad)
 
 
 def test_decode_known_hash_matches_reference_bytes() -> None:
     hash_ = 'LEHV6nWB2yk8pyo0adR*.7kCMdnj'
-    img = blurhash_decode(hash_, 8, 8)
+    img = decode(hash_, 8, 8)
     assert img.mode == 'RGB'
     assert img.size == (8, 8)
 
@@ -147,13 +179,13 @@ def test_decode_known_hash_matches_reference_bytes() -> None:
 )
 def test_decode_punch_scales_ac_contrast(punch: float, red: int) -> None:
     # Two horizontal components: black DC and red AC = 1/166 in linear RGB.
-    image = blurhash_decode('100000|c', 1, 1, punch=punch)
+    image = decode('100000|c', 1, 1, punch=punch)
     assert image.getpixel((0, 0)) == (red, 0, 0)
 
 
 @pytest.mark.parametrize('punch', [0.0, 0.5, 1.0, 2.0, 1e308])
 def test_decode_punch_preserves_dc_with_zero_ac(punch: float) -> None:
-    image = blurhash_decode('10TI:jfQ', 2, 2, punch=punch)
+    image = decode('10TI:jfQ', 2, 2, punch=punch)
     assert image.tobytes() == bytes((255, 0, 0)) * 4
 
 
@@ -162,25 +194,25 @@ def test_decode_punch_preserves_dc_with_zero_ac(punch: float) -> None:
 def test_decode_single_component_is_uniform(
     punch: float, size: tuple[int, int]
 ) -> None:
-    image = blurhash_decode('00TI:j', *size, punch=punch)
+    image = decode('00TI:j', *size, punch=punch)
     assert image.tobytes() == bytes((255, 0, 0)) * (size[0] * size[1])
 
 
 @pytest.mark.parametrize('punch', [0.0, -0.0])
 def test_decode_zero_punch_removes_nonzero_ac(punch: float) -> None:
-    image = blurhash_decode('10TI:j|c', 33, 17, punch=punch)
+    image = decode('10TI:j|c', 33, 17, punch=punch)
     assert image.tobytes() == bytes((255, 0, 0)) * (33 * 17)
 
 
 @pytest.mark.parametrize('punch', [-1.0, float('nan'), float('inf'), float('-inf')])
 def test_decode_rejects_invalid_punch(punch: float) -> None:
     with pytest.raises(BlurhashDecodeError):
-        blurhash_decode('00TI:j', 1, 1, punch=punch)
+        decode('00TI:j', 1, 1, punch=punch)
 
 
 def test_decode_invalid_blurhash_raises() -> None:
     with pytest.raises(BlurhashDecodeError) as excinfo:
-        blurhash_decode('not a blurhash', 8, 8)
+        decode('not a blurhash', 8, 8)
     assert excinfo.value.blurhash == 'not a blurhash'
 
 
@@ -190,23 +222,23 @@ def test_decode_rejects_zero_dimensions(size: tuple[int, int]) -> None:
         BlurhashDecodeError,
         match='width and height must be positive',
     ):
-        blurhash_decode('00TI:j', *size)
+        decode('00TI:j', *size)
 
 
 def test_decode_rejects_width_height_overflow() -> None:
     with pytest.raises(BlurhashDecodeError, match='image dimensions'):
-        blurhash_decode('00TI:j', sys.maxsize, 3)
+        decode('00TI:j', sys.maxsize, 3)
 
 
 def test_decode_rejects_rgb_channel_overflow() -> None:
     max_usize = sys.maxsize * 2 + 1
     with pytest.raises(BlurhashDecodeError, match='image dimensions'):
-        blurhash_decode('00TI:j', max_usize // 3 + 1, 1)
+        decode('00TI:j', max_usize // 3 + 1, 1)
 
 
 def test_decode_rejects_unrepresentable_cosine_storage() -> None:
     with pytest.raises(BlurhashDecodeError, match='supported storage size'):
-        blurhash_decode('=000000000000000000000', 1, sys.maxsize // 3)
+        decode('=000000000000000000000', 1, sys.maxsize // 3)
 
 
 def test_native_encode_accepts_largest_representable_rgb_length() -> None:
@@ -232,13 +264,13 @@ def test_decode_rejects_negative_and_huge_python_dimensions(
     size: tuple[int, int],
 ) -> None:
     with pytest.raises(BlurhashDecodeError):
-        blurhash_decode('00TI:j', *size)
+        decode('00TI:j', *size)
 
 
 @pytest.mark.parametrize('punch', [0.0, -0.0, 1.0])
 def test_decode_rejects_out_of_range_ac_component(punch: float) -> None:
     with pytest.raises(BlurhashDecodeError) as excinfo:
-        blurhash_decode('100000~~', 8, 8, punch=punch)
+        decode('100000~~', 8, 8, punch=punch)
     assert isinstance(excinfo.value, ValueError)
     assert excinfo.value.blurhash == '100000~~'
     assert str(excinfo.value) == 'blurhash contains an invalid value at index 6'
@@ -246,6 +278,6 @@ def test_decode_rejects_out_of_range_ac_component(punch: float) -> None:
 
 def test_decode_whitespace_suffix_is_ignored() -> None:
     hash_ = 'LEHV6nWB2yk8pyo0adR*.7kCMdnj'
-    clean = blurhash_decode(hash_, 8, 8)
-    trimmed = blurhash_decode(f' {hash_}\n', 8, 8)
+    clean = decode(hash_, 8, 8)
+    trimmed = decode(f' {hash_}\n', 8, 8)
     assert trimmed.tobytes() == clean.tobytes()

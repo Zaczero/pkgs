@@ -32,7 +32,9 @@ def test(output: Path) -> None:
     pgo_process.run_tests(output, PACKAGE)
 
 
-def _synth_rgb(width: int, height: int, pattern: str, rng: random.Random, seed_bias: int) -> bytes:
+def _synth_rgb(
+    width: int, height: int, pattern: str, rng: random.Random, seed_bias: int
+) -> bytes:
     if pattern == 'gradient':
         return bytes(
             channel
@@ -55,13 +57,7 @@ def _synth_rgb(width: int, height: int, pattern: str, rng: random.Random, seed_b
 
 
 def train() -> None:
-    from blurhash_rs import (
-        _lib,
-        blurhash_decode,
-        blurhash_encode,
-        decode_rgb,
-        encode_rgb,
-    )
+    from blurhash_rs import _lib, decode, decode_rgb, encode, encode_rgb
     from PIL import Image
 
     rng = random.Random(327851)
@@ -99,14 +95,14 @@ def train() -> None:
             punch = 1.0 if step % 10 != 9 else (1.2 if step % 20 == 9 else 0.85)
             if (
                 encode_rgb(rgb, width, height, nx, ny) != expected
-                or blurhash_encode(image, nx, ny) != expected
+                or encode(image, nx, ny) != expected
             ):
                 raise RuntimeError('BlurHash training encoding changed')
-            if (
-                len(decode_rgb(expected, width, height, punch)) != width * height * 3
-                or blurhash_decode(expected, width, height, punch=punch).size
-                != (width, height)
-            ):
+            if len(
+                decode_rgb(expected, width, height, punch=punch)
+            ) != width * height * 3 or decode(
+                expected, width, height, punch=punch
+            ).size != (width, height):
                 raise RuntimeError('BlurHash training rendering failed')
             units += 4
     # Varying thumbnail dimensions exercise cosine-table construction and cache
@@ -115,7 +111,7 @@ def train() -> None:
         height = 16 + (width % 13)
         rgb = rng.randbytes(width * height * 3)
         value = encode_rgb(rgb, width, height, 4, 3)
-        if len(decode_rgb(value, width, height, 1.0)) != width * height * 3:
+        if len(decode_rgb(value, width, height, punch=1.0)) != width * height * 3:
             raise RuntimeError('BlurHash training size variation failed')
         units += 2
     pgo_process.completed(units, Path(_lib.__file__))

@@ -7,6 +7,8 @@ from enum import Enum, auto
 from typing import assert_never
 
 from starlette_compress._utils import (
+    DEFAULT_CONTENT_TYPES,
+    DEFAULT_STREAMING_CONTENT_TYPES,
     StartVerdict,
     classify_start_message,
     mutable_response_headers,
@@ -64,10 +66,12 @@ class CompressionResponder:
 
     __slots__ = (
         'app',
+        'content_types',
         'create_encoder',
         'encoding',
         'minimum_size',
         'oneshot',
+        'streaming_content_types',
     )
 
     def __init__(
@@ -77,12 +81,16 @@ class CompressionResponder:
         encoding: str,
         oneshot: OneshotCompress,
         create_encoder: EncoderFactory,
+        content_types: frozenset[str] = DEFAULT_CONTENT_TYPES,
+        streaming_content_types: frozenset[str] = DEFAULT_STREAMING_CONTENT_TYPES,
     ) -> None:
         self.app = app
         self.minimum_size = minimum_size
         self.encoding = encoding
         self.oneshot = oneshot
         self.create_encoder = create_encoder
+        self.content_types = content_types
+        self.streaming_content_types = streaming_content_types
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         state: ResponsePhase | PendingStart | _Encoding = ResponsePhase.AWAITING_START
@@ -106,7 +114,9 @@ class CompressionResponder:
                 if state is not ResponsePhase.AWAITING_START:
                     raise RuntimeError('http.response.start has already been received')
 
-                verdict = classify_start_message(message)
+                verdict = classify_start_message(
+                    message, self.content_types, self.streaming_content_types
+                )
                 if verdict is StartVerdict.SKIP:
                     state = ResponsePhase.FORWARDING
                     await send(message)

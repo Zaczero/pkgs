@@ -142,8 +142,10 @@ def test_cycles_are_collectible(owner):
                 except KeyError as error:
                     cache['error'] = error
             elif {owner!r} == 'type-arguments':
-                assert LRUCache[(value,)] is LRUCache
-                cache['value'] = value
+                alias = LRUCache[(value,)]
+                assert alias.__origin__ is LRUCache
+                assert alias.__args__ == (value,)
+                cache['alias'] = alias
             elif {owner!r} == 'self':
                 cache['self'] = cache
                 cache['value'] = value

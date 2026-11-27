@@ -13,39 +13,41 @@ pip install totp-rs
 ## Usage
 
 ```py
-from totp_rs import totp_generate, totp_verify
+from totp_rs import generate, verify
 
 # Example secret; provision a unique random secret for each account.
 secret = b'12345678901234567890'
-code = totp_generate(secret)
+code = generate(secret)
 print(code)  # Changes with the current time.
-valid = totp_verify(secret, code, window=1)
+valid = verify(secret, code, window=1)
 ```
 
-Secrets may be raw bytes or Base32 text. `window=1` accepts the previous,
-current, or next time step to allow for clock drift. Choose the algorithm,
-number of digits, and step length to match the authenticator.
+Secrets may be raw bytes-like buffers (`bytes`, `bytearray`, `memoryview`, etc.)
+or Base32 text. `window=1` accepts the previous, current, or next time step to
+allow for clock drift. Choose the algorithm, number of digits, and step length
+to match the authenticator.
 
 <a id="inputs-and-errors"></a>
 <a id="mutually-exclusive-time-inputs"></a>
 
 ## Explicit timestamps
 
-Pass `time` for a fixed Unix timestamp, or `time_window` for a counter directly;
+Pass `time` for a fixed Unix timestamp, or `counter` for a counter directly;
 the two are mutually exclusive. This example reproduces the RFC's SHA-1 test
 vector:
 
 ```py
-from totp_rs import totp_generate
+from totp_rs import generate
 
-code = totp_generate(b'12345678901234567890', digits=8, time=59)
+code = generate(b'12345678901234567890', digits=8, time=59)
 print(code)  # 94287082
 ```
 
 Timestamps must be finite and fit signed 64-bit whole seconds after flooring;
 negative timestamps are supported. Deriving a counter requires a positive
-step length. An explicit `time_window` uses the supplied counter directly and
-ignores the step length and origin.
+step length. An explicit `counter` uses the supplied counter directly and
+ignores the step length and origin. Use `counter(time, ...)` to compute the
+counter value directly.
 
 Verification compares code bytes in constant time, but validation and the drift
 search can return early. The library does not store replay state or rate-limit
@@ -53,8 +55,9 @@ attempts; enforce those in your application.
 
 ## Benchmarks
 
-**About 5.2–68× faster than PyOTP** at generating and verifying six-digit codes
-with SHA-1, SHA-256, and SHA-512, by median time on this workstation.
+**About 5.2–68× faster than [PyOTP](https://github.com/pyauth/pyotp)** at
+generating and verifying six-digit codes with SHA-1, SHA-256, and SHA-512, by
+median time on this workstation.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/results-dark.svg">
@@ -74,13 +77,13 @@ Median time per call on CPython 3.15.1 and a shared Ryzen 9 5950X workstation
 running Linux 7.3.5. Both use the same Base32 secret, timestamp, 30-second
 period, and ±1 window.
 
-[Full results](benchmarks/results.md) · Raw PyPerf results:
+[Full results](benchmarks/results.md) · Raw [PyPerf](https://pyperf.readthedocs.io/) results:
 [totp-rs](benchmarks/totp-rs.json), [PyOTP](benchmarks/pyotp.json) ·
 [Benchmark source](benchmark.py)
 
 ## API reference and support
 
-See the [`totp_time_window`, `totp_generate`, and `totp_verify` reference](https://github.com/Zaczero/pkgs/blob/main/totp-rs/python/totp_rs/_lib.pyi)
+See the [`counter`, `generate`, and `verify` reference](https://github.com/Zaczero/pkgs/blob/main/totp-rs/python/totp_rs/_lib.pyi)
 for parameters, defaults, and errors.
 
 [Issues and questions](https://github.com/Zaczero/pkgs/issues) ·

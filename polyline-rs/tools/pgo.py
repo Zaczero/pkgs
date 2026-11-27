@@ -45,13 +45,7 @@ def _route(
 
 
 def train() -> None:
-    from polyline_rs import (
-        _lib,
-        decode_latlon,
-        decode_lonlat,
-        encode_latlon,
-        encode_lonlat,
-    )
+    from polyline_rs import _lib, decode, encode
 
     rng = random.Random(5482)
     units = 0
@@ -71,24 +65,29 @@ def train() -> None:
     )
     for size, step, precision, reps in regimes:
         pool = []
-        for start_lat, start_lon in ((43.0, -72.0), (-33.8, 151.2), (0.1, -0.1), (52.5, 13.4)):
+        for start_lat, start_lon in (
+            (43.0, -72.0),
+            (-33.8, 151.2),
+            (0.1, -0.1),
+            (52.5, 13.4),
+        ):
             latlon = _route(rng, size, step, start_lat, start_lon)
             lonlat = [(lon, lat) for lat, lon in latlon]
-            enc_latlon = encode_latlon(latlon, precision=precision)
-            enc_lonlat = encode_lonlat(lonlat, precision=precision)
+            enc_latlon = encode(latlon, precision=precision, order='latlon')
+            enc_lonlat = encode(lonlat, precision=precision, order='lonlat')
             if (
-                len(decode_latlon(enc_latlon, precision=precision)) != size
-                or len(decode_lonlat(enc_lonlat, precision=precision)) != size
+                len(decode(enc_latlon, precision=precision, order='latlon')) != size
+                or len(decode(enc_lonlat, precision=precision, order='lonlat')) != size
             ):
                 raise RuntimeError('polyline training setup failed')
             pool.append((latlon, lonlat, enc_latlon, enc_lonlat))
         for idx in range(reps):
             latlon, lonlat, enc_latlon, enc_lonlat = pool[idx & 3]
             if not (
-                encode_latlon(latlon, precision=precision)
-                and encode_lonlat(lonlat, precision=precision)
-                and decode_latlon(enc_latlon, precision=precision)
-                and decode_lonlat(enc_lonlat, precision=precision)
+                encode(latlon, precision=precision, order='latlon')
+                and encode(lonlat, precision=precision, order='lonlat')
+                and decode(enc_latlon, precision=precision, order='latlon')
+                and decode(enc_lonlat, precision=precision, order='lonlat')
             ):
                 raise RuntimeError('polyline training returned an empty result')
             units += 4

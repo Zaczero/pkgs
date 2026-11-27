@@ -1,7 +1,7 @@
-from zid._lib import parse_zid_timestamp, zid, zids
+from zid._lib import generate, generate_many, timestamp_ms
 
 __all__ = [
-    'parse_zid_timestamp',
-    'zid',
-    'zids',
+    'generate',
+    'generate_many',
+    'timestamp_ms',
 ]

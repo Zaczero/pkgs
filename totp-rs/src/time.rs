@@ -27,7 +27,7 @@ fn time_seconds_or_default(time: Option<f64>) -> Result<i64, TotpError> {
     }
 }
 
-pub(crate) fn time_window_from_time(
+pub(crate) fn counter_from_time(
     time: Option<f64>,
     step_seconds: i64,
     t0: i64,
@@ -40,18 +40,18 @@ pub(crate) fn time_window_from_time(
         .checked_sub(i128::from(t0))
         .expect("the difference of two i64 timestamps fits i128");
     let counter = diff.div_euclid(i128::from(step_seconds));
-    i64::try_from(counter).map_err(|_| TotpError::TimeWindowOutOfRange)
+    i64::try_from(counter).map_err(|_| TotpError::CounterOutOfRange)
 }
 
 pub(crate) fn resolve_counter(
     time: Option<f64>,
-    time_window: Option<i64>,
+    counter: Option<i64>,
     step_seconds: i64,
     t0: i64,
 ) -> Result<i64, TotpError> {
-    match (time, time_window) {
-        (Some(_), Some(_)) => Err(TotpError::TimeAndTimeWindowBothSet),
-        (None, Some(window)) => Ok(window),
-        (time, None) => time_window_from_time(time, step_seconds, t0),
+    match (time, counter) {
+        (Some(_), Some(_)) => Err(TotpError::TimeAndCounterBothSet),
+        (None, Some(counter)) => Ok(counter),
+        (time, None) => counter_from_time(time, step_seconds, t0),
     }
 }

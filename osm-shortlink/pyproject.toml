@@ -30,7 +30,21 @@ Repository = "https://github.com/Zaczero/pkgs/tree/main/osm-shortlink"
 
 [dependency-groups]
 pgo = []
-dev = ["pyperf>=2.9", "pytest>=9.1", "pytest-timeout>=2.4", "pytest-xdist[psutil]>=3.8"]
+dev = [
+  { include-group = "freethreaded" },
+  "pyperf>=2.9",
+  "pyo3stubs",
+]
+
+# Native parser dependencies in dev do not have free-threaded builds.
+freethreaded = [
+  "pytest-timeout>=2.4",
+  "pytest-xdist[psutil]>=3.8",
+  "pytest>=9.1",
+]
+
+[tool.uv]
+sources = { pyo3stubs = { path = "../pyo3stubs", editable = true } }
 
 [build-system]
 requires = ["maturin~=1.14"]
@@ -49,6 +63,7 @@ exclude = ["**/__pycache__/**", "**/*.py[co]"]
 [tool.ci.pgo]
 builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
 adapter = "tools.pgo"
+test-groups = ["freethreaded"]
 
 [tool.pyright]
 extraPaths = ["python"]

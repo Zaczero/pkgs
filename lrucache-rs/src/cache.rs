@@ -237,6 +237,13 @@ impl LRUCache {
     /// -------
     /// Cache
     ///     Initialized native storage for the public Python mapping.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``maxsize`` is nonpositive or exceeds the native capacity limit.
+    /// TypeError
+    ///     If ``maxsize`` is not an integer.
     fn new(py: Python<'_>, maxsize: &Bound<'_, PyInt>) -> PyResult<Self> {
         if maxsize.le(0)? {
             return Err(CacheError::MaxsizeMustBePositive.into());
