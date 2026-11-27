@@ -32,11 +32,11 @@ pub(crate) fn precompute_cos_axis(len: usize, components: usize) -> Vec<f32> {
     let elements = len
         .checked_mul(components)
         .expect("cosine axis storage was admitted");
-    let mut out = vec![0.0_f32; elements];
-    for (p, row) in out.chunks_exact_mut(components).enumerate() {
+    let mut out = Vec::with_capacity(elements);
+    for p in 0..len {
         let p_f = p as f32;
-        for (c, slot) in row.iter_mut().enumerate() {
-            *slot = (PI * p_f * (c as f32) / len_f).cos();
+        for c in 0..components {
+            out.push((PI * p_f * (c as f32) / len_f).cos());
         }
     }
     out
@@ -56,10 +56,11 @@ fn cached<T>(
     build: impl FnOnce() -> Rc<[T]>,
 ) -> Rc<[T]> {
     let mut cache = cache.borrow_mut();
-    for (k, v) in cache.iter() {
-        if *k == key {
-            return Rc::clone(v);
-        }
+    if let Some(hit) = cache
+        .iter()
+        .find_map(|(k, v)| (*k == key).then(|| Rc::clone(v)))
+    {
+        return hit;
     }
 
     // Simple eviction to avoid unbounded growth in pathological cases.

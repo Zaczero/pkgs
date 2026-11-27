@@ -1,4 +1,4 @@
-use std::hint::unlikely;
+use std::hint::cold_path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::errors::TotpError;
@@ -32,7 +32,8 @@ pub(crate) fn counter_from_time(
     step_seconds: i64,
     t0: i64,
 ) -> Result<i64, TotpError> {
-    if unlikely(step_seconds <= 0) {
+    if step_seconds <= 0 {
+        cold_path();
         return Err(TotpError::StepSecondsMustBePositive);
     }
 

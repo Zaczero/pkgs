@@ -2,6 +2,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/srgb_tables.rs"));
 
+#[inline]
 pub(crate) const fn srgb_u8_to_linear(v: u8) -> f32 {
     SRGB_U8_TO_LINEAR
         .get(v as usize)
@@ -9,13 +10,18 @@ pub(crate) const fn srgb_u8_to_linear(v: u8) -> f32 {
         .expect("every byte has an sRGB lookup entry")
 }
 
+#[inline]
 pub(crate) fn linear_to_srgb_u8(v: f32) -> u8 {
     const LAST_INDEX: usize = LINEAR_TO_SRGB_U8
         .len()
         .checked_sub(1)
         .expect("nonempty sRGB table");
 
-    if v <= 0.0 {
+    #[expect(
+        clippy::neg_cmp_op_on_partial_ord,
+        reason = "negated comparison maps nonpositive and NaN inputs to zero in one branch"
+    )]
+    if !(v > 0.0) {
         return 0;
     }
     if v >= 1.0 {

@@ -149,6 +149,39 @@ impl Store {
         idx
     }
 
+    pub(crate) fn replace_lru(&mut self, hash: Py_hash_t) -> Slot {
+        debug_assert!(self.is_full(), "replace_lru requires a full store");
+        let (head, idx) = self.recency.expect("full store has a tail");
+        let old_hash = self.node(idx).hash;
+        if old_hash != hash {
+            self.table
+                .find_entry(old_hash as u64, |&stored| stored == idx)
+                .expect("occupied slot in hash index")
+                .remove();
+            self.node_mut(idx).hash = hash;
+            let nodes = &self.nodes;
+            self.table.insert_unique(hash as u64, idx, |&stored| {
+                nodes
+                    .get(stored.as_inner() as usize)
+                    .expect("occupied table index")
+                    .hash as u64
+            });
+        }
+        if head != idx {
+            let new_tail = self
+                .node(idx)
+                .prev
+                .expect("multi-entry tail has a predecessor");
+            self.node_mut(new_tail).next = None;
+            self.node_mut(idx).prev = None;
+            self.node_mut(idx).next = Some(head);
+            self.node_mut(head).prev = Some(idx);
+            self.recency = Some((idx, new_tail));
+        }
+        self.revision = self.revision.wrapping_add(1);
+        idx
+    }
+
     pub(crate) fn remove(&mut self, idx: Slot) {
         let Node { hash, prev, next } = *self.node(idx);
         self.table
@@ -198,5 +231,60 @@ impl Store {
             (Some(_), Some(_), current) => current,
             (_, _, None) => unreachable!("unlinked node belongs to a nonempty recency chain"),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_lru_single_capacity_reuses_slot_in_place() {
+        let mut store = Store::new(NonZeroU32::new(1).expect("nonzero"));
+        let first = store.insert(11);
+        let rev_before = store.revision();
+        assert!(store.is_full());
+
+        let replaced = store.replace_lru(29);
+        assert_eq!(replaced, first);
+        assert_eq!(store.len(), 1);
+        assert!(store.free.is_none());
+        assert_eq!(store.revision(), rev_before.wrapping_add(1));
+        assert_eq!(store.candidates(11).collect::<Vec<_>>(), Vec::new());
+        assert_eq!(store.candidates(29).collect::<Vec<_>>(), vec![first]);
+        assert_eq!(store.indices().collect::<Vec<_>>(), vec![first]);
+
+        let same_hash = store.replace_lru(29);
+        assert_eq!(same_hash, first);
+        assert_eq!(store.revision(), rev_before.wrapping_add(2));
+        assert_eq!(store.candidates(29).collect::<Vec<_>>(), vec![first]);
+    }
+
+    #[test]
+    fn replace_lru_multi_capacity_moves_tail_to_head() {
+        let mut store = Store::new(NonZeroU32::new(3).expect("nonzero"));
+        let s0 = store.insert(10);
+        let s1 = store.insert(20);
+        let s2 = store.insert(30);
+        assert_eq!(store.indices().collect::<Vec<_>>(), vec![s0, s1, s2]);
+
+        let rev_before = store.revision();
+        let replaced = store.replace_lru(40);
+        assert_eq!(replaced, s0);
+        assert_eq!(store.len(), 3);
+        assert!(store.free.is_none());
+        assert_eq!(store.revision(), rev_before.wrapping_add(1));
+        assert_eq!(store.indices().collect::<Vec<_>>(), vec![s1, s2, s0]);
+        assert_eq!(store.candidates(10).collect::<Vec<_>>(), Vec::new());
+        assert_eq!(store.candidates(40).collect::<Vec<_>>(), vec![s0]);
+
+        // Capacity 2 exercises the `new_tail == head` transition.
+        let mut pair = Store::new(NonZeroU32::new(2).expect("nonzero"));
+        let p0 = pair.insert(1);
+        let p1 = pair.insert(2);
+        let next = pair.replace_lru(3);
+        assert_eq!(next, p0);
+        assert_eq!(pair.indices().collect::<Vec<_>>(), vec![p1, p0]);
+        assert_eq!(pair.lru(), Some(p1));
     }
 }

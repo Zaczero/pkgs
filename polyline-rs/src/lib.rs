@@ -1,6 +1,5 @@
 #![deny(unsafe_code)]
 #![feature(ascii_char)]
-#![feature(next_index)]
 
 mod constants;
 mod decode;
@@ -35,6 +34,15 @@ fn extract_coord_pair(coord: &Bound<'_, PyAny>, index: usize) -> PyResult<(f64, 
     if let Ok(tuple) = coord.cast_exact::<PyTuple>() {
         let mut items = tuple.iter_borrowed();
         let (Some(first), Some(second)) = (items.next(), items.next()) else {
+            return Err(PolylineError::CoordinateMustContain2Values { index }.into());
+        };
+        return Ok((first.extract()?, second.extract()?));
+    }
+    if let Ok(list) = coord.cast_exact::<PyList>() {
+        if list.len() < 2 {
+            return Err(PolylineError::CoordinateMustContain2Values { index }.into());
+        }
+        let (Ok(first), Ok(second)) = (list.get_item(0), list.get_item(1)) else {
             return Err(PolylineError::CoordinateMustContain2Values { index }.into());
         };
         return Ok((first.extract()?, second.extract()?));

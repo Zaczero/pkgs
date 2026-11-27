@@ -1,6 +1,5 @@
 #![deny(unsafe_code)]
 #![feature(ascii_char)]
-#![feature(likely_unlikely)]
 #![feature(const_index)]
 #![feature(const_trait_impl)]
 
@@ -52,10 +51,7 @@ const MODULUS_BY_DIGITS: [NonZeroU32; 9] = {
     let mut value = 10;
     let mut index = 0;
     while let Some(slot) = table.get_mut(index) {
-        *slot = match NonZeroU32::new(value) {
-            Some(value) => value,
-            None => panic!("decimal modulus must be non-zero"),
-        };
+        *slot = NonZeroU32::new(value).expect("decimal modulus must be non-zero");
         index += 1;
         if index < table.len() {
             value *= 10;

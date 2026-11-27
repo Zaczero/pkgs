@@ -322,23 +322,15 @@ fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
         .take(height)
     {
         let mut row = row_vectors();
-        for (j, &cos_y_value) in cos_y_row.iter().enumerate() {
-            let cos_y_vector = V4::splat(cos_y_value);
-            let base = j
-                .checked_mul(BLOCKS)
-                .expect("component row offset fits grid");
-            let end = base
-                .checked_add(BLOCKS)
-                .expect("component row end fits grid");
-            #[expect(
-                clippy::arithmetic_side_effects,
-                reason = "this accumulates the separable BlurHash cosine basis"
-            )]
-            for (target, source) in row.iter_mut().zip(colors) {
-                let source = source
-                    .get(base..end)
-                    .expect("component row fits admitted grid");
-                for (target, &source) in target.iter_mut().zip(source) {
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "this accumulates the separable BlurHash cosine basis"
+        )]
+        for (target, source) in row.iter_mut().zip(colors) {
+            for (source_chunk, &cos_y_value) in source.as_chunks::<BLOCKS>().0.iter().zip(cos_y_row)
+            {
+                let cos_y_vector = V4::splat(cos_y_value);
+                for (target, &source) in target.iter_mut().zip(source_chunk) {
                     *target += source * cos_y_vector;
                 }
             }

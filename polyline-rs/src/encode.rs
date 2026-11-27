@@ -6,22 +6,38 @@ use crate::constants::{ASCII_OFFSET, CHUNK_BITS, CHUNK_MASK, CONTINUATION_BIT, P
 use crate::errors::{Coordinate, PolylineError};
 use crate::zigzag::zigzag_encode;
 
+const ZERO_CHAR: Char = Char::from_u8(ASCII_OFFSET).expect("polyline ASCII offset is valid ASCII");
+
 /// Admits the protocol's ASCII offset without a dependent alphabet-table load.
-fn encode_chunk(chunk: u8) -> Char {
-    chunk
-        .checked_add(ASCII_OFFSET)
-        .and_then(Char::from_u8)
-        .expect("six-bit Polyline chunks encode as ASCII")
+#[inline]
+const fn encode_chunk(chunk: u8) -> Char {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "masked six-bit chunk (0..=63) plus ASCII_OFFSET (63) is at most 126"
+    )]
+    let byte = (chunk & 0x3F) + ASCII_OFFSET;
+    Char::from_u8(byte).expect("six-bit Polyline chunks encode as ASCII")
 }
 
 fn encode_value(out: &mut Vec<Char>, delta: i32) {
     let mut value = zigzag_encode(delta);
+    let mut buf = [ZERO_CHAR; 7];
+    let mut len = 0_usize;
     while value >= u32::from(CONTINUATION_BIT) {
         let chunk = ((value as u8) & CHUNK_MASK) | CONTINUATION_BIT;
-        out.push(encode_chunk(chunk));
+        *buf.get_mut(len)
+            .expect("32-bit zigzag value fits in 7 five-bit chunks") = encode_chunk(chunk);
+        len = len
+            .checked_add(1)
+            .expect("encoded chunk count fits within 7");
         value >>= CHUNK_BITS;
     }
-    out.push(encode_chunk(value as u8));
+    *buf.get_mut(len)
+        .expect("32-bit zigzag value fits in 7 five-bit chunks") = encode_chunk(value as u8);
+    len = len
+        .checked_add(1)
+        .expect("encoded chunk count fits within 7");
+    out.extend_from_slice(buf.get(..len).expect("encoded chunk count is at most 7"));
 }
 
 fn encode_coordinate(

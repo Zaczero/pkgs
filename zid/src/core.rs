@@ -1,6 +1,5 @@
 use std::cell::RefCell;
-use std::hint;
-use std::hint::{likely, unlikely};
+use std::hint::{self, cold_path, unlikely};
 use std::num::NonZeroU32;
 use std::random::{Rng as _, SystemRng};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -118,8 +117,8 @@ impl Generator {
         let max_start = u16::MAX
             .checked_sub(additional)
             .expect("additional is a u16 count");
+        let mut last = self.last.load(Ordering::Relaxed);
         loop {
-            let last = self.last.load(Ordering::Relaxed);
             let last_time = last >> 16;
             let last_seq = last as u16;
             let mut zid_time = now;
@@ -147,14 +146,19 @@ impl Generator {
                 .expect("the reservation fits the sequence space");
             let next_last = make_zid(zid_time, end_seq);
 
-            if likely(
-                self.last
-                    .compare_exchange_weak(last, next_last, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok(),
+            match self.last.compare_exchange_weak(
+                last,
+                next_last,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
             ) {
-                return Ok((zid_time, start_seq));
+                Ok(_) => return Ok((zid_time, start_seq)),
+                Err(actual) => {
+                    cold_path();
+                    last = actual;
+                    hint::spin_loop();
+                },
             }
-            hint::spin_loop();
         }
     }
 }

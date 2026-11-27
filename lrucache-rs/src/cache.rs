@@ -1,5 +1,6 @@
 //! Atomic metadata publication with one immutable, GC-visible reference edge.
 
+use std::mem;
 use std::num::NonZeroU32;
 
 use parking_lot::Mutex;
@@ -36,6 +37,54 @@ pub(crate) struct LRUCache {
 struct Entry<'py> {
     slot: Slot,
     pair: Bound<'py, PyTuple>,
+}
+
+enum Candidates<'py> {
+    Empty,
+    One(Entry<'py>),
+    Many(Vec<Entry<'py>>),
+}
+
+impl<'py> Candidates<'py> {
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn push(&mut self, entry: Entry<'py>) {
+        match self {
+            Self::Empty => *self = Self::One(entry),
+            Self::Many(entries) => entries.push(entry),
+            Self::One(_) => {
+                let Self::One(first) = mem::replace(self, Self::Empty) else {
+                    unreachable!("matched Self::One")
+                };
+                *self = Self::Many(vec![first, entry]);
+            },
+        }
+    }
+
+    fn find_matching(self, key: &Bound<'py, PyAny>) -> PyResult<Option<Entry<'py>>> {
+        match self {
+            Self::Empty => Ok(None),
+            Self::One(entry) => {
+                let stored = entry.pair.get_borrowed_item(0)?;
+                if stored.is(key) || stored.eq(key)? {
+                    Ok(Some(entry))
+                } else {
+                    Ok(None)
+                }
+            },
+            Self::Many(entries) => {
+                for entry in entries {
+                    let stored = entry.pair.get_borrowed_item(0)?;
+                    if stored.is(key) || stored.eq(key)? {
+                        return Ok(Some(entry));
+                    }
+                }
+                Ok(None)
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -113,22 +162,39 @@ impl LRUCache {
         let py = key.py();
         let hash = key.hash()?;
         loop {
-            let (revision, entries) = {
-                let guard = self.inner.lock_py_attached(py);
-                let entries = guard
-                    .candidates(hash)
-                    .map(|slot| self.entry(py, slot))
-                    .collect::<Vec<_>>();
-                (guard.revision(), entries)
-            };
-            let mut found = None;
-            for entry in entries {
-                let stored = entry.pair.get_borrowed_item(0)?;
-                if stored.is(key) || stored.eq(key)? {
-                    found = Some(entry);
-                    break;
+            let (revision, candidates) = {
+                let mut guard = self.inner.lock_py_attached(py);
+                let mut hit = None;
+                let mut candidates = Candidates::Empty;
+                for slot in guard.candidates(hash) {
+                    let entry = self.entry(py, slot);
+                    if matches!(action, Action::Read { .. } | Action::SetDefault(_))
+                        && entry
+                            .pair
+                            .get_borrowed_item(0)
+                            .expect("entry pairs contain a key and value")
+                            .is(key)
+                    {
+                        hit = Some(entry);
+                        break;
+                    }
+                    candidates.push(entry);
                 }
-            }
+                if let Some(entry) = hit {
+                    if matches!(action, Action::Read { touch: true } | Action::SetDefault(_)) {
+                        guard.touch(entry.slot);
+                    }
+                    let pair = entry.pair.unbind();
+                    drop(guard);
+                    drop(candidates);
+                    return Ok(Some(pair));
+                }
+                if candidates.is_empty() && matches!(action, Action::Read { .. } | Action::Remove) {
+                    return Ok(None);
+                }
+                (guard.revision(), candidates)
+            };
+            let found = candidates.find_matching(key)?;
             let plan = match (found, action) {
                 (Some(entry), Action::Read { touch }) => CommitPlan::Read {
                     slot: entry.slot,
@@ -204,12 +270,13 @@ impl LRUCache {
                 CommitPlan::Insert { pair, return_pair } => {
                     #[cfg(debug_assertions)]
                     let insertion = guard.insertion_slot();
-                    if guard.is_full() {
-                        let slot = guard.lru().expect("full store has tail");
-                        retired = Some(self.entry(py, slot));
-                        guard.remove(slot);
-                    }
-                    let slot = guard.insert(hash);
+                    let slot = if guard.is_full() {
+                        let lru = guard.lru().expect("full store has tail");
+                        retired = Some(self.entry(py, lru));
+                        guard.replace_lru(hash)
+                    } else {
+                        guard.insert(hash)
+                    };
                     #[cfg(debug_assertions)]
                     debug_assert_eq!(slot, insertion);
                     self.write(py, slot, pair.as_any());
