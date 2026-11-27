@@ -16,7 +16,7 @@ hide:
 
 Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, and gRPC.
 
-Up to **30× the throughput** of the compared Uvicorn, Hypercorn, and Gunicorn
+Up to **35× the throughput** of the compared Uvicorn, Hypercorn, and Gunicorn
 configurations in a one-worker GET test. [Explore the benchmarks](benchmarks.md).
 
 [Get started :material-arrow-right:](quickstart.md){ .md-button .md-button--primary }
@@ -65,7 +65,7 @@ configurations in a one-worker GET test. [Explore the benchmarks](benchmarks.md)
 
 ## Benchmarks
 
-In a one-worker HTTP/1.1 GET benchmark, h2corn delivered **9.7–30× the
+In a one-worker HTTP/1.1 GET benchmark, h2corn delivered **9.9–35× the
 throughput** of the compared Uvicorn, Hypercorn, and Gunicorn configurations.
 All four served the same Starlette application using standard asyncio.
 

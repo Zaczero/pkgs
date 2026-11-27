@@ -7,6 +7,7 @@ import hashlib
 import importlib.metadata
 import json
 import math
+import operator
 import ssl
 import subprocess
 import sys
@@ -108,9 +109,15 @@ def process_snapshot(pids: set[int]) -> dict[str, Any]:
     return snapshots
 
 
-def verify_wheel(wheel: Path, distribution: str) -> dict[str, Any]:
+def verify_wheel(
+    wheel: Path,
+    distribution: str,
+    *,
+    allow_metapackage: bool = False,
+) -> dict[str, Any]:
     installed = importlib.metadata.distribution(distribution)
     members = {}
+    metadata_members = {}
     with zipfile.ZipFile(wheel) as archive:
         for name in archive.namelist():
             if name.endswith(('.py', '.so', '.pyd')) and '.dist-info/' not in name:
@@ -121,9 +128,17 @@ def verify_wheel(wheel: Path, distribution: str) -> dict[str, Any]:
                         f'{distribution} installed bytes differ from {wheel}: {name}'
                     )
                 members[name] = digest
-    if not members:
+            elif allow_metapackage and name.endswith('.dist-info/METADATA'):
+                digest = hashlib.sha256(archive.read(name)).hexdigest()
+                path = Path(str(installed.locate_file(name)))
+                if not path.is_file() or file_identity(path)['sha256'] != digest:
+                    raise BenchmarkError(
+                        f'{distribution} installed metadata differs from {wheel}: {name}'
+                    )
+                metadata_members[name] = digest
+    if not members and not (allow_metapackage and metadata_members):
         raise BenchmarkError(f'{wheel} contains no runtime files')
-    return {**file_identity(wheel), 'members': members}
+    return {**file_identity(wheel), 'members': members or metadata_members}
 
 
 def release_artifacts(
@@ -138,17 +153,25 @@ def release_artifacts(
     from packaging.utils import parse_wheel_filename
     from packaging.version import Version
 
-    tags = set(sys_tags())
+    tag_rank = {tag: index for index, tag in enumerate(sys_tags())}
     directory.mkdir()
     artifacts = {}
-    for name in (
+    names = [
         'connectrpc',
         'hypercorn',
         'grpcio',
         'grpclib',
         'protobuf-py',
         'protobuf-py-ext',
-    ):
+    ]
+    try:
+        importlib.metadata.version('protobuf-py-pure')
+    except importlib.metadata.PackageNotFoundError:
+        has_protobuf_pure = False
+    else:
+        has_protobuf_pure = True
+        names.append('protobuf-py-pure')
+    for name in names:
         version = importlib.metadata.version(name)
         metadata_path = directory / f'{name}.json'
         _run(
@@ -204,15 +227,20 @@ def release_artifacts(
                 35,
             )
             metadata = json.loads(metadata_path.read_text())
-        candidates = [
-            f
-            for f in metadata['urls']
-            if f['filename'].endswith('.whl')
-            and tags.intersection(parse_wheel_filename(f['filename'])[3])
-        ]
+        candidates = []
+        for f in metadata['urls']:
+            if not f['filename'].endswith('.whl'):
+                continue
+            ranks = [
+                tag_rank[tag]
+                for tag in parse_wheel_filename(f['filename'])[3]
+                if tag in tag_rank
+            ]
+            if ranks:
+                candidates.append((min(ranks), f))
         if not candidates:
             raise BenchmarkError(f'no published {name} wheel matches this runtime')
-        candidate = candidates[0]
+        candidate = min(candidates, key=operator.itemgetter(0))[1]
         wheel = (
             connect_wheel
             if name == 'connectrpc' and connect_wheel
@@ -231,7 +259,11 @@ def release_artifacts(
                 ],
                 65,
             )
-        artifact = verify_wheel(wheel, name)
+        artifact = verify_wheel(
+            wheel,
+            name,
+            allow_metapackage=name == 'protobuf-py' and has_protobuf_pure,
+        )
         if development:
             assert development_revision is not None
             if connect_source is None:

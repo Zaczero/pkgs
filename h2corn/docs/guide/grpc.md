@@ -18,10 +18,8 @@ Install h2corn and the
 [published Connect Python package](https://pypi.org/project/connectrpc/):
 
 ```console
-pip install h2corn connectrpc "protobuf-py<0.7"
+pip install h2corn connectrpc
 ```
-
-ConnectRPC currently requires the pre-0.7 `protobuf-py` module layout.
 
 Generate a Connect ASGI application with the
 [Connect Python guide](https://connectrpc.com/docs/python/getting-started/).

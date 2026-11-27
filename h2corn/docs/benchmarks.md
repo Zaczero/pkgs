@@ -6,12 +6,12 @@ hide:
 
 # Benchmarks
 
-**h2corn delivered 9.7–30× the throughput of the compared servers** in the
+**h2corn delivered 9.9–35× the throughput of the compared servers** in the
 one-worker HTTP/1.1 GET comparison. All serve the same Starlette application
 over loopback; h2corn uses its profile-guided release wheel.
 
-**Connect on h2corn delivered 1.5–3.0× the throughput of grpc.aio** in six
-of eight gRPC workloads. Upload and download remained inconclusive. These
+**Connect on h2corn delivered 1.1–2.1× the throughput of grpc.aio** in seven
+of eight gRPC workloads. Upload remained inconclusive. These
 compare complete stacks using common Python handlers and protobuf codecs,
 not the host server in isolation.
 
@@ -21,7 +21,7 @@ not the host server in isolation.
 
 Rates are medians; dots show individual trials and whiskers their observed
 range. Headline ratios use paired trials. Each scenario uses six fresh-start
-blocks, extended to twelve for gRPC upload and download, with server order
+blocks, extended up to twelve for unresolved comparisons, with server order
 rotated on an unpinned, shared host. Paired comparisons report 95% intervals;
 host drift still limits their interpretation. “Inconclusive” does not mean equal.
 
@@ -72,8 +72,8 @@ The grpclib comparison covers U32, U64K, and Duplex.
 
 Valid-request checks passed for all measured workloads. Cancellation passed
 for h2corn and grpc.aio but timed out on Hypercorn.
-Released Connect failed the reserved-flag, truncated-suffix, and expired-deadline
-checks. Throughput results do not imply that these error paths conform.
+Released Connect failed the reserved-flag and truncated-suffix checks.
+Throughput results do not imply that these error paths conform.
 
 The [gRPC records and evidence](assets/benchmarks/grpc-evidence.zip)
 retain exact configurations, verified counts, and failure details.

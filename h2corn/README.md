@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  Up to 30× the throughput of the compared Uvicorn, Hypercorn, and Gunicorn
+  Up to 35× the throughput of the compared Uvicorn, Hypercorn, and Gunicorn
   configurations in a one-worker GET test. <a href="https://h2corn.monicz.dev/benchmarks/">Explore the benchmarks</a>.
 </p>
 
@@ -95,7 +95,7 @@ Moving an existing deployment? See the
 
 ## Benchmarks
 
-**9.7–30× the throughput** of the compared Uvicorn, Hypercorn, and Gunicorn
+**9.9–35× the throughput** of the compared Uvicorn, Hypercorn, and Gunicorn
 configurations in the one-worker HTTP/1.1 GET benchmark. All serve the same
 Starlette application using standard asyncio.
 
