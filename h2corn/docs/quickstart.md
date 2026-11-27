@@ -74,8 +74,12 @@ cannot be combined with multiple workers.
 
 ## Application factories
 
-Pass [`--factory`](configuration.md#command-factory) when the target is a
-zero-argument factory; h2corn calls it once on each running request loop:
+Pass [`--factory`](configuration.md#command-factory) (or `factory=True` with
+[`serve`](api/server.md) / [`Server`](api/server.md)) when the target is a
+synchronous zero-argument factory. h2corn calls it once per request loop on
+startup and reload; acquire asynchronous resources in the returned app's
+lifespan. See [Free-threaded Python](guide/operations.md#free-threaded-python)
+for multi-loop factory behavior.
 
 ```python title="factory.py"
 --8<-- "factory.py"
@@ -84,25 +88,6 @@ zero-argument factory; h2corn calls it once on each running request loop:
 ```bash
 h2corn factory:create_app --factory
 ```
-
-Programmatic deployments pass the constructor to
-[`serve`](api/server.md) or [`Server`](api/server.md) with `factory=True`.
-Each worker reload and each new `Server.serve()` generation creates fresh
-instances. On regular GIL-enabled Python there is one request loop per
-worker; free-threaded deployments can configure multiple
-[`loop_threads`](configuration.md#option-loop_threads).
-
-Factories are synchronous and take no arguments. Acquire asynchronous resources
-in the returned application's lifespan, which runs on the same loop as its
-requests. Use [`lifespan="on"`](configuration.md#option-lifespan) when startup
-must succeed before traffic is admitted. Factory exceptions fail startup even
-with `lifespan="auto"`; `lifespan="off"` skips lifespan but still constructs
-each application.
-
-Without the factory flag, h2corn shares the supplied application across its
-request loops. Use one loop for singleton resources, or a factory for
-loop-bound application instances. A factory closure can be called concurrently
-on free-threaded Python and should share only inputs safe for that use.
 
 <span id="deploy"></span>
 <span id="migrate-from-another-asgi-server"></span>

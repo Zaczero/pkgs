@@ -6,12 +6,19 @@ hide:
 
 # Benchmarks
 
-These benchmarks compare gometry with [Shapely](https://shapely.readthedocs.io/),
+**gometry is faster than every compared library across all 63 measured paired
+workloads** on the recorded single-host run, comparing against
+[Shapely](https://shapely.readthedocs.io/),
+[GeoPandas](https://geopandas.org/),
 [pyproj](https://pyproj4.github.io/pyproj/),
 [h3-py](https://uber.github.io/h3-py/),
-[Mercantile](https://mercantile.readthedocs.io/), and other Python libraries
-across geometry, coordinate transforms, grids, and
-[`SpatialIndex`][gometry.SpatialIndex] queries.
+[pygeohash](https://github.com/wdm0006/pygeohash),
+[Mercantile](https://mercantile.readthedocs.io/), and
+[mapbox-vector-tile](https://github.com/tilezen/mapbox-vector-tile) across
+geometry, coordinate transforms, grids, and
+[`SpatialIndex`][gometry.SpatialIndex] queries. Spherical great-circle engines
+such as [Spherely](https://spherely.readthedocs.io/) solve a different geometry
+model and are not paired against planar-chart or ellipsoidal workloads here.
 
 ## API comparisons {#all-measured-comparisons}
 

@@ -626,36 +626,12 @@ and an `XY` point) the witnesses drop to the ordinates both carry.
     [`simplify`][gometry.Geometry.simplify] instead uses CRS-natural tolerance
     units, with `unit=` overrides; see [Simplify and offset](constructive.md#simplify-and-offset).
 
-!!! note "`segmentize` inserts vertices without moving originals"
-    [`segmentize`][gometry.Geometry.segmentize] only *inserts* vertices along
-    existing segments, so every original survives untouched. By default,
-    geographic edges stay straight in longitude/latitude, and `max_length` is
-    the ellipsoidal arclength of the retained chart-straight source edge,
-    measured like
-    [`length`][gometry.length] — meters along the ellipsoid on a geographic CRS,
-    native linear units on a projected one, raw coordinate units when CRS-free — with the
-    same `unit='planar'` / `unit='meters'` escapes as every other metric.
-
-    Use `path='geodesic'` to space vertices along the shortest ellipsoidal route;
-    on projected or CRS-free input it is planar. `path='rhumb'` follows a
-    constant-bearing route and requires a geographic CRS. Both still return
-    straight longitude/latitude edges, so a routed result's `length` approaches
-    the route length as `max_length` shrinks. `fraction=` spaces vertices by
-    equal fractions of the selected path's arclength. A non-`None` `path` cannot
-    be combined with `unit=`.
-
-    ```python exec="on" source="block" result="text"
-    import gometry as gm
-
-    line = gm.LineString([(0, 60), (90, 60)], crs=4326)
-    print(f"length: {gm.length(line):,.0f} m")
-    print(f"stored edge: {len(list(line.segmentize(500_000).coords))} vertices")
-    print(
-        "geodesic route:",
-        len(list(line.segmentize(500_000, path='geodesic').coords)),
-        "vertices",
-    )
-    ```
+!!! note "`segmentize` metric and routing"
+    [`segmentize`][gometry.Geometry.segmentize] inserts vertices without moving
+    originals, measuring `max_length` like [`length`][gometry.length] (ellipsoidal
+    meters on geographic CRS, native units on projected CRS, raw units when
+    CRS-free). Pass `path='geodesic'` or `path='rhumb'` to sample routed edges;
+    see [Constructive operations](constructive.md#snap-and-segmentize).
 
 ## Picking a projected CRS automatically
 
@@ -676,46 +652,21 @@ their planar kernels run. That input-refinement budget is separate from the
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-warsaw = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
-local = warsaw.estimate_local_crs()
-print("local:", local)
-print("ellipsoidal chart-edge area m²:", round(warsaw.area))
-print("projected area m²:", round(warsaw.to_crs(local).area))
+area = gm.box(2.30, 48.84, 2.39, 48.89, crs=4326)
+local = area.estimate_local_crs()
+projected = area.to_crs(local)
+ring = projected.buffer(500)
+
+print("local CRS:", local.to_authority())
+print("ellipsoidal area m²:", round(area.area))
+print("projected planar area m²:", round(projected.area))
+print("500 m buffer area m²:", round(ring.area))
 
 ```
 
 The projected planar area is an answer in the selected local frame. The estimator
 normalizes projected inputs to lon/lat for extent planning while preserving
 datum-specific authority choices where available.
-
-### Reproject to a local UTM zone
-
-A local projected metric workflow uses `estimate_local_crs()` followed by
-`to_crs`; metrics then use planar meters in the selected frame.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-area = gm.box(2.30, 48.84, 2.39, 48.89, crs=4326)
-
-local = area.estimate_local_crs()
-projected = area.to_crs(local)
-
-print('local CRS:', local.to_authority())
-print('planar area m²:', round(projected.area))
-
-```
-
-```python exec="on" source="block" result="text" interactive="off"
-import gometry as gm
-
-area = gm.box(2.30, 48.84, 2.39, 48.89, crs=4326)
-projected = area.to_crs(area.estimate_local_crs())
-
-ring = projected.buffer(500)
-print('500 m buffer area m²:', round(ring.area))
-
-```
 
 ```python exec="on" html="true"
 from _figures import before_after
@@ -892,10 +843,6 @@ crossing = gm.Polygon(
     crs=4326,
 )
 print(crossing.boundary().to_wkt())
-```
-
-```text
-LINESTRING (170 50, 170 40, -180 40, -170 40, -170 50, -180 50, 170 50)
 ```
 
 ## Z and M under transformation

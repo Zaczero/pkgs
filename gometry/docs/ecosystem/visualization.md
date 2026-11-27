@@ -1,0 +1,88 @@
+---
+description: Built-in Jupyter HTML/SVG previews across gometry types and interactive lonboard maps with gm.explore().
+---
+
+# Notebooks & visualization
+
+Every core gometry type renders a rich, theme-adaptive HTML or SVG preview in
+Jupyter with no optional dependencies. Install `gometry[viz]` to add interactive
+[lonboard](https://developmentseed.org/lonboard/) maps.
+
+## Built-in notebook previews
+
+In Jupyter and other IPython frontends, gometry objects render automatically via
+`_repr_html_` and `_repr_svg_`. Styling adapts to light and dark notebook themes,
+and large inputs are bounded so previews stay responsive:
+
+| Type | Notebook preview |
+| --- | --- |
+| [`Geometry`][gometry.Geometry] | Inline SVG preview with geometry type, CRS, and bounds summary (complex shapes are downsampled for display) |
+| [`GeometryArray`][gometry.GeometryArray] | Interactive lonboard map when `gometry[viz]` is installed and the CRS can be displayed in WGS 84; otherwise a capped SVG thumbnail grid |
+| [`CRS`][gometry.CRS] | Structured authority, axis, and unit summary card |
+| [`Feature`][gometry.Feature], [`Features`][gometry.Features] | Geometry SVG preview alongside feature ID and properties table |
+| [`H3Cell`][gometry.H3Cell], [`S2Cell`][gometry.S2Cell], [`GeohashCell`][gometry.GeohashCell], [`Tile`][gometry.Tile], [`CellArray`][gometry.CellArray] | Cell metadata and inline polygon SVG preview (capped grid for arrays) |
+| [`SpatialIndex`][gometry.SpatialIndex] | Index size, CRS, and spatial extent card |
+| [`ListArray`][gometry.ListArray] | Row count, total elements, and sample row lengths |
+
+To force the lightweight SVG grid for a `GeometryArray` even when lonboard is
+installed, call [`_repr_html_svg()`][gometry.GeometryArray]:
+
+```python exec="on" html="true"
+import gometry as gm
+
+arr = gm.GeometryArray([
+    gm.box(0, 0, 2, 2, crs=4326),
+    gm.Point(1, 1, crs=4326).buffer(10_000),
+    gm.LineString([(0, 0), (1, 2), (2, 0)], crs=4326),
+    gm.Polygon([(0, 0), (2, 0), (1, 2)], crs=4326),
+], crs=4326)
+print(arr._repr_html_svg())
+```
+
+## Interactive maps with `gm.explore()`
+
+Install `gometry[viz]` to enable interactive maps:
+
+=== "uv"
+
+    ```bash
+    uv add "gometry[viz]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "gometry[viz]"
+    ```
+
+[`gm.explore`][gometry.explore] accepts a [`Geometry`][gometry.Geometry],
+[`GeometryArray`][gometry.GeometryArray], [`Features`][gometry.Features],
+scalar [`Cell`][gometry.Cell], or [`CellArray`][gometry.CellArray] and hands it
+to lonboard through the Arrow PyCapsule interface. Inputs need a CRS and finite
+bounds; cells and cell arrays convert to their WGS 84 polygons automatically.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+station = gm.Point(2.2945, 48.8584, crs=4326)
+cells = gm.h3_cover(station.buffer(500), resolution=10)
+print("cell preview HTML bytes:", len(cells._repr_html_()))
+print("explore available:", callable(gm.explore))
+```
+
+By default, `explore()` renders points, lines, and polygons distinctly with
+hover inspection. Pass lonboard's `scatterplot_kwargs`, `path_kwargs`,
+`polygon_kwargs`, or `map_kwargs` to customize styling.
+
+!!! note "WGS 84 display reprojection and automatic fallback"
+    lonboard expects WGS 84 longitude/latitude display coordinates.
+    `gm.explore()` and `GeometryArray._repr_html_` reproject projected and
+    non-WGS 84 geographic frames toward EPSG:4326 for display. If an array has
+    no CRS, cannot be reprojected, or exceeds the automatic preview size cap,
+    `GeometryArray._repr_html_` falls back to the SVG grid automatically.
+
+## See also
+
+- [Arrow & storage](arrow.md) — Arrow PyCapsules used to feed lonboard.
+- [Arrays & performance](../guide/arrays.md) — vectorized array workflows.
+- [Grids & geocodes](../guide/grids.md) — H3, S2, Geohash, and XYZ tile cells.

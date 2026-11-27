@@ -339,10 +339,7 @@ repair:
 import gometry as gm
 
 def ingest(payload):
-    try:
-        geom = gm.from_wkt(payload, crs=4326)
-    except gm.ParseError:
-        raise
+    geom = gm.from_wkt(payload, crs=4326)
     geom = geom.remove_repeated_points()
     if not geom.is_valid:
         geom = geom.make_valid()

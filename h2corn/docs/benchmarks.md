@@ -13,10 +13,10 @@ its profile-guided release wheel.
 
 **Connect on h2corn delivered 1.3–2.9× the throughput of
 [grpc.aio](https://grpc.io/docs/languages/python/)** across the five
-direction-resolved gRPC workloads (and 3.0× in the calibration-limited
-cleartext Duplex run), while Download and Upload remained inconclusive on the
-shared host. These compare complete stacks using common Python handlers and
-protobuf codecs, not the host server in isolation.
+direction-resolved gRPC workloads, and 3.0× in the calibration-limited
+cleartext Duplex run; Download and Upload remained inconclusive on the shared
+host. These compare complete stacks using common Python handlers and protobuf
+codecs, not the host server in isolation.
 
 --8<-- "bench/results/_generated/benchmark-results.md"
 

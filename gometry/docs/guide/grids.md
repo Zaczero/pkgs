@@ -64,19 +64,11 @@ print("missing rows:", cells.is_missing.tolist())
 
 ```
 
-Cell arrays include grouping helpers for “count by cell” analytics:
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-cells = gm.h3_cells([21.0, 21.0, 22.0], [52.0, 52.0, 52.5], resolution=7)
-unique, counts = cells.value_counts()
-print(list(zip(unique.token, counts.tolist())))
-
-codes, uniques = cells.factorize()
-print("codes:", codes.tolist(), "| uniques:", uniques.token)
-
-```
+Scalar cells and `CellArray` render adaptive inline SVG/HTML previews in Jupyter
+and can be passed directly to [`gm.explore(cells)`][gometry.explore]; see
+[Notebooks & visualization](../ecosystem/visualization.md). For cell grouping
+with `value_counts()` and `factorize()`, see
+[Aggregate by cell, then refine](#aggregate-by-cell-then-refine).
 
 Every cell class shares one uniform surface — [`.depth`][gometry.Cell.depth], [`.token`][gometry.Cell.token], [`.center`][gometry.Cell.center], [`.polygon`][gometry.Cell.polygon],
 [`.neighbors`][gometry.Cell.neighbors], [`.area`][gometry.Cell.area], [`.parent(...)`][gometry.Cell.parent], [`.children(...)`][gometry.Cell.children], and
@@ -191,8 +183,10 @@ print(figure(
 ## The spherical model
 
 S2 uses a spherical model for cells and coverings, so the antimeridian and poles
-do not create a longitude seam in cell selection. gometry exposes typed cells and
-cell sets rather than a general spherical boolean-topology engine.
+do not create a longitude seam in cell selection. gometry provides typed S2
+cells, coverings, and range-exact cell-set algebra; boolean predicates and
+overlays stay in gometry's planar-chart model rather than a spherical
+great-circle engine such as [Spherely](https://spherely.readthedocs.io/).
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -207,24 +201,9 @@ print("covered / requested area:", round(covering.to_polygon().area / seam.area,
 
 ```
 
-The covering spans both sides of the meridian and stays a single cell set.
-
-For WGS 84 planar *geometry* crossing ±180 (as opposed to cells), see
+The covering spans both sides of the meridian as a single cell set. For WGS 84
+planar geometry crossing ±180°, see
 [Across the antimeridian](crs.md#across-the-antimeridian).
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-p = gm.Point(179.9, 0.5, crs=4326)
-cell = gm.S2Cell(p, level=12)
-print("S2 cell level:", cell.level, "| token:", cell.token)
-print("parent level 8:", cell.parent(8).token)
-
-poly = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
-covering = gm.s2_cover(poly, level=10, max_cells=None)
-print("covering cells:", len(covering))
-
-```
 
 ## Covering an area
 
@@ -371,25 +350,14 @@ exact_rows = [i for i, point in enumerate(points) if gm.covers(area, point)]
 
 print("candidate rows:", candidate_rows)
 print("exact covered rows:", exact_rows)
+print("raw lon/lat intersects:", repr(gm.intersects(area, x=[21.0, 22.1, 30.0], y=[52.0, 52.0, 52.0])))
 assert candidate_rows == [0, 1]
 assert exact_rows == [0]
 
 ```
 
 The H3 key join admits row 1 because its cell overlaps the source cover; the
-source-geometry predicate removes that candidate. The cell key is a candidate,
-not an exact point-in-polygon result.
-
-```python exec="on" source="block" result="text" interactive="off"
-import gometry as gm
-area = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
-cells = gm.h3_cover(area, resolution=5)
-points = gm.points([21.0, 30.0], [52.0, 52.0], crs=4326)
-print('covers:', repr(gm.covers(area, points)))
-print('edge point:', gm.covers(area, gm.Point(20.0, 52.0, crs=4326)), '| strictly inside:', gm.contains(area, gm.Point(20.0, 52.0, crs=4326)))
-print('raw lon/lat stream:', repr(gm.intersects(area, x=[21.0, 30.0], y=[52.0, 52.0])))
-
-```
+source-geometry predicate removes that candidate.
 
 ```python exec="on" html="true"
 from _figures import figure
@@ -520,9 +488,12 @@ b = gm.h3_cover(gm.box(21.0, 52.0, 23.0, 54.0, crs=4326), resolution=5)
 print("h3 intersection:", len(a & b))
 mixed = a | gm.h3_cover(gm.box(21.0, 52.0, 23.0, 54.0, crs=4326), resolution=6)
 print("h3 mixed-res union resolutions:", sorted({c.resolution for c in mixed}))
-s2_a = gm.s2_cover(gm.box(20.0, 51.0, 21.0, 52.0, crs=4326), level=8)
-s2_b = gm.s2_cover(gm.box(21.0, 52.0, 22.0, 53.0, crs=4326), level=8)
-print("s2 union sample:", len(s2_a.union(s2_b)))
+
+cell = gm.S2Cell(13.4, 52.5, level=10)
+children = cell.children()
+parent_set = gm.CellArray([cell])
+print("s2 union merges siblings:", list(children[:2] | children[2:]) == [cell])
+print("s2 difference splits parent:", len(parent_set - children[:1]), "cells remain")
 
 ```
 
@@ -558,38 +529,7 @@ adaptive controls.
 Both S2 modes default `max_cells` to `1_000_000`; grouped calls apply it to the
 total returned cells. Discarded candidates do not consume the cap. Pass
 `max_cells=None` for an unlimited cover (bounded only by memory). The cap does
-not bound classifier or traversal CPU work. The cells are spatial keys
-materialized according to `cell_rule`; exact geometry predicates remain free
-functions such as `gm.covers` and [`gm.contains`][gometry.contains] with its
-coordinate-keyword form.
-
-### Cell-set algebra
-
-S2 cell ids nest as ranges, so whole-set operations stay exact without touching
-geometry: [`CellArray.union`][gometry.CellArray.union] (`|`) absorbs descendants
-and merges complete sibling groups,
-[`CellArray.intersection`][gometry.CellArray.intersection] (`&`) keeps the finer
-cell of an ancestor/descendant overlap, and
-[`CellArray.difference`][gometry.CellArray.difference] (`-`) splits
-partially-covered cells exactly (`gm.S2Cell` takes a [`Point`][gometry.Point] or
-a bare `lon, lat` pair):
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-cell = gm.S2Cell(13.4, 52.5, level=10)
-children = cell.children()
-parent_set = gm.CellArray([cell])
-print('union:', list(children[:2] | children[2:]) == [cell])
-print('intersection:', [c.level for c in (parent_set & children[:2])])
-print('difference:', len(parent_set - children[:1]), 'cells remain')
-
-```
-
-The same `CellArray` methods and `|` / `&` / `-` operators work across H3, S2,
-geohash, and tiles, normalizing mixed depths under the compact contract. A
-fixed-resolution Python `set` of raw IDs performs identity equality without
-parent/child absorption.
+not bound classifier or traversal CPU work.
 
 ## Geohash and XYZ tiles
 

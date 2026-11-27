@@ -234,6 +234,11 @@ joins, partitioning, and coarse pre-filtering. gometry unifies
 CellArray, and makes the cell-selection rule explicit. The returned cells are
 candidate keys; keep the source geometry for exact predicates.
 
+If you are comparing with [Spherely](https://spherely.readthedocs.io/), note the
+scope boundary: gometry replaces `s2sphere` for S2 cells, coverings, and
+range-exact cell-set algebra, while boolean predicates and overlays stay in
+gometry's planar-chart model rather than spherical great-circle topology.
+
 ### `polyfill` → `cover` with an explicit rule
 
 h3-py's `polygon_to_cells` (formerly `polyfill`) has an implicit containment rule.
@@ -358,30 +363,9 @@ gometry all expose nearest-neighbour APIs.
 units; on a geographic CRS, point-pair ordering uses geodesics and shape-pair
 ordering uses ellipsoidal separation over chart-edge support.
 The index is mutable (`insert`/`remove`) while still sharing one frame; Shapely's
-`STRtree` is bulk-built and immutable after construction.
-
-### Candidate selectivity
-
-`idx.candidates(...)` exposes the bounding-box prefilter, while
-`idx.query(..., predicate=...)` performs exact refinement. Compare their lengths
-to see how much work the envelope filter leaves for the predicate:
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-pts = gm.points([20.25, 21.0, 30.0], [51.25, 52.0, 52.0], crs=4326)
-area = gm.Polygon(
-    [(20.0, 51.0), (22.0, 51.0), (22.0, 53.0), (20.0, 53.0), (20.0, 51.0)],
-    holes=[[(20.5, 51.5), (21.5, 51.5), (21.5, 52.5), (20.5, 52.5), (20.5, 51.5)]],
-    crs=4326,
-)
-idx = gm.SpatialIndex(pts)
-candidate_count = len(idx.candidates(area))
-refined_count = len(idx.query(area, predicate="contains"))
-print("candidate count:", candidate_count)
-print("refined count:", refined_count)
-
-```
+`STRtree` is bulk-built and immutable after construction. To compare bounding-box
+candidates against exact predicate hits, see
+[measure candidate selectivity](../guide/indexing.md#measure-candidate-selectivity).
 
 ### Spatial joins (`sjoin`)
 

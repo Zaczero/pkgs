@@ -145,15 +145,8 @@ directive.
 --8<-- "Caddyfile"
 ```
 
-Run h2corn with the proxy-facing settings:
-
-```bash
-h2corn hello:app \
-  --bind 127.0.0.1:8000 \
-  --proxy-headers \
-  --forwarded-fields for,proto,host,port \
-  --trusted-peers 127.0.0.1,::1,unix
-```
+Run h2corn with the same proxy-facing flags as nginx above (adding `unix` to
+`--trusted-peers` when proxying over a Unix socket).
 
 ## HAProxy
 

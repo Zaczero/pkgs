@@ -50,7 +50,7 @@ needed.
 | `pandas` | concrete extension storage via [`arr.to_pandas()`][gometry.GeometryArray.to_pandas], [`features.to_pandas()`][gometry.Features.to_pandas], and [`gm.from_pandas()`][gometry.from_pandas] for [pandas](https://pandas.pydata.org/) |
 | `polars` | WKB/EWKB Binary Series and DataFrames via [`arr.to_polars()`][gometry.GeometryArray.to_polars], [`features.to_polars()`][gometry.Features.to_polars], and [`gm.from_polars()`][gometry.from_polars] for [Polars](https://pola.rs/) |
 | `geopandas` | vectorized `GeoSeries` / `GeoDataFrame` conversion for [GeoPandas](https://geopandas.org/) via [`to_geopandas`][gometry.to_geopandas] and [`Features.to_geopandas`][gometry.Features.to_geopandas] |
-| `viz` | [`gm.explore`][gometry.explore] + [lonboard](https://developmentseed.org/lonboard/) notebook previews |
+| `viz` | interactive [lonboard](https://developmentseed.org/lonboard/) maps via [`gm.explore`][gometry.explore] (geometries, features, cells) and `GeometryArray._repr_html_`; built-in SVG/HTML notebook previews need no extras |
 
 <span id="the-arrow-extra"></span>
 

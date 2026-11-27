@@ -69,7 +69,7 @@ payload = '''
 ]}
 '''
 features = gm.from_geojson(payload, crs=4326)
-blocks, properties, ids = features.geometries, features.properties, features.ids
+blocks, properties = features.geometries, features.properties
 names = [row['name'] for row in properties]
 print(len(blocks), 'tutorial blocks loaded:', names)
 
@@ -141,12 +141,9 @@ print(figure(
 
 | If you want to... | Read |
 | --- | --- |
-| understand the planar / geodesic / grid models | [The gometry mental model](mental-model.md) |
-| get a specific job done | [The user guide](guide/index.md) |
+| understand the planar / geodesic / grid models | [The mental model](mental-model.md) |
+| explore task-oriented guides | [User guide](guide/index.md) |
 | see why metrics follow the CRS | [CRS, units & measurement](guide/crs.md) |
-| migrate existing [Shapely](https://shapely.readthedocs.io/) code | [Coming from Shapely](migrating/index.md#coming-from-shapely) |
-| replace [pyproj](https://pyproj4.github.io/pyproj/) `Transformer` / `Geod` workflows | [Coming from pyproj](migrating/index.md#coming-from-pyproj) |
 | tune joins and candidate/refine pipelines | [Spatial indexing & joins](guide/indexing.md) |
-| keep geometries, properties, and IDs together | [Features & attributes](guide/features.md) |
-| prepare or read vector tiles | [Mapbox Vector Tiles](ecosystem/vector-tiles.md) |
+| migrate from Shapely, pyproj, h3-py, or s2sphere | [Migrating to gometry](migrating/index.md) |
 | look up any callable | [API reference](api/index.md) |

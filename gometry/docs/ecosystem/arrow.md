@@ -358,38 +358,9 @@ Series so it remains independent of PyArrow; that boundary is covered in
 an Arrow-compatible table when attributes are supplied, through the direct
 capsule route.
 
-## lonboard — maps in notebooks
-
-Install `gometry[viz]` for interactive maps.
-[`GeometryArray._repr_html_`][gometry.GeometryArray] embeds a lonboard preview in
-Jupyter when lonboard is available; it uses lonboard's standalone HTML export so the
-same preview works wherever notebook HTML is rendered. Without lonboard, it falls
-back to an SVG grid preview.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-arr = gm.points([21.0, 22.0], [52.0, 52.5], crs=4326)
-html = arr._repr_html_()
-print("notebook HTML bytes:", len(html) if html else 0)
-print("explore available:", callable(gm.explore))
-```
-
-[`gm.explore`][gometry.explore] hands lonboard the geometry through its
-Arrow-compatible capsule route. Inputs need a CRS and finite bounds. By default it presents
-a map where points, lines, and polygons remain distinct and features are inspectable
-on hover. Pass lonboard's `scatterplot_kwargs`, `path_kwargs`,
-`polygon_kwargs`, or `map_kwargs` to tailor individual settings.
-
-!!! note "Reprojection for display"
-    lonboard expects WGS 84 longitude/latitude display coordinates. Arrays whose
-    CRS is not equivalent to EPSG:4326 / OGC:CRS84 (including non-WGS84
-    geographic frames such as NAD83, and all projected frames) should be
-    reprojected with [`to_crs(4326)`][gometry.Geometry.to_crs] before display. The viz helper normalizes
-    non-WGS84 geographic CRS the same way as projected ones.
-
 ## See also
 
+- [Notebooks & visualization](visualization.md) — built-in Jupyter previews and `gm.explore()` lonboard maps.
 - [DataFrames](dataframes.md) — pandas / polars / GeoPandas storage boundaries.
 - [Text & binary formats](text-formats.md) — WKB/EWKB for database boundaries.
 - [NumPy arrays & coordinates](numpy.md) — extracting raw coordinate buffers.

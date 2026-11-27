@@ -54,8 +54,10 @@ gometry does not use one Earth model for every operation:
   and [constructive operations](guide/constructive.md).
 - **Partition with spatial keys** — [H3](https://h3geo.org/),
   [S2](https://s2geometry.io/), geohash, and tiles select cells for
-  grouping, joining, and candidate filtering. S2 cell selection and hierarchy are
-  seam-free, but S2 does not provide spherical boolean topology here. Exact source
+  grouping, joining, and candidate filtering. S2 cell selection and hierarchy
+  are seam-free, while boolean predicates and overlays stay in gometry's
+  planar-chart model rather than spherical great-circle topology (as in
+  [Spherely](https://spherely.readthedocs.io/)/s2geometry). Exact source
   membership remains predicate-owned. See [grids & geocodes](guide/grids.md#the-spherical-model).
 
 ```python exec="on" html="true"

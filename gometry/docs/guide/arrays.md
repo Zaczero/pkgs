@@ -164,9 +164,11 @@ print("round-trip len:", len(back), "| x column:", repr(np.asarray(back.coords.x
 
 ```
 
-Like scalar geometries, a geographic array previews itself with [lonboard](https://developmentseed.org/lonboard/) when the
-optional visualization extra is installed. `_repr_html_svg` renders the capped SVG grid
-used without it, bounded so a large array never renders thousands of elements:
+In Jupyter, a `GeometryArray` previews itself with an interactive
+[lonboard](https://developmentseed.org/lonboard/) map when `gometry[viz]` is
+installed and falls back to an adaptive, capped SVG thumbnail grid otherwise
+(scalar geometries always render inline SVG). Call `_repr_html_svg()` to render
+the SVG grid directly; see [Notebooks & visualization](../ecosystem/visualization.md):
 
 ```python exec="on" html="true"
 import gometry as gm
@@ -226,22 +228,6 @@ shapes are allowed:
 | array (n) | array (n) | array (n) | **pairwise** — element *i* vs element *i* |
 | array (n) | array (m), n≠m | **[`GeometryError`][gometry.GeometryError]** | refused — use [`index`](indexing.md)/[`join`](indexing.md) |
 
-### Scalar × array
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-poly = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
-points = gm.points([21.0, 30.0], [52.0, 52.0], crs=4326)
-print(gm.contains(poly, points).tolist())
-
-```
-
-### Equal-length pairwise
-
-When both sides are arrays of the same length, the operation is **pairwise**, not a
-cross product: result *i* compares left *i* with right *i*.
-
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
@@ -251,28 +237,13 @@ polys = gm.GeometryArray([
 ])
 points = gm.points([21.0, 30.0], [52.0, 52.0], crs=4326)
 
-print("pairwise contains:", gm.contains(polys, points).tolist())
-
-```
-
-### Mismatched lengths are refused
-
-Two non-scalar arrays of different lengths raise instead of broadcasting into an
-n×m grid. The exception identifies the mismatch:
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-polys = gm.GeometryArray([
-    gm.box(20.0, 51.0, 22.0, 53.0, crs=4326),
-    gm.box(29.0, 51.0, 31.0, 53.0, crs=4326),
-])
-points = gm.points([21.0, 30.0, 40.0], [52.0, 52.0, 52.0], crs=4326)
+print("scalar × array:", gm.contains(polys[0], points).tolist())
+print("pairwise:", gm.contains(polys, points).tolist())
 
 try:
-    gm.contains(polys, points)
+    gm.contains(polys, gm.points([21.0, 30.0, 40.0], [52.0, 52.0, 52.0], crs=4326))
 except gm.GeometryError as e:
-    print("GeometryError:", e)
+    print("mismatched:", e)
 
 ```
 
@@ -504,28 +475,10 @@ arrays, prefer the vectorized predicates or a [join](indexing.md).
 
 ### Index or join for many-to-many work
 
-A nested loop over two collections makes O(N·M) predicate calls. The
-[`SpatialIndex`][gometry.SpatialIndex] and [`gm.join`][gometry.join] replace it with a
-bbox prefilter plus exact refine in Rust. Cost depends on index construction, query count,
-bounding-box selectivity, candidate count, and predicate complexity; adversarial
-overlapping boxes can still approach a Cartesian product.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-points = gm.points([21.0, 30.0, 21.5], [52.0, 52.0, 52.1], crs=4326)
-areas = gm.GeometryArray([
-    gm.box(20.0, 51.0, 22.0, 53.0, crs=4326),
-    gm.box(29.0, 51.0, 31.0, 53.0, crs=4326),
-])
-
-pairs = gm.join(points, areas, predicate="within")
-print("matched pairs:", pairs)
-
-```
-
-For repeated queries against a fixed set, build the index once and reuse it; see
-[Indexing & joins](indexing.md).
+A nested loop over two collections makes O(N·M) predicate calls.
+[`SpatialIndex`][gometry.SpatialIndex] and [`gm.join`][gometry.join] replace it
+with a bbox prefilter plus exact refine in Rust. For repeated queries against a
+fixed set, build the index once and reuse it; see [Indexing & joins](indexing.md).
 
 ### Prefer `equals_identical` for array value identity
 
@@ -535,28 +488,13 @@ empties remain axes-sensitive.
 
 ### Ingest in bulk, and use the direct parser form
 
-Batch readers accept a whole iterable in one call. Direct string or bytes input is scanned
-in Rust instead of being expanded into a Python object tree first.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-wkb = [gm.Point(i * 0.01, i * 0.02, crs=4326).to_wkb() for i in range(5)]
-
-loop_result = [gm.from_wkb(b) for b in wkb]
-
-batch_result = gm.from_wkb(wkb)
-
-print("same rows:", [g.to_wkt() for g in loop_result] == batch_result.to_wkt())
-print("batch result:", batch_result)
-
-```
-
-The same holds for every reader. [`from_wkb`][gometry.from_wkb]/[`from_wkt`][gometry.from_wkt]/[`from_geojson`][gometry.from_geojson] all take an
-**iterable** and return a packed [`GeometryArray`][gometry.GeometryArray] in one pass; the
-geodesic/CRS batches ([`destination`][gometry.GeometryArray.destination], [`point_between`][gometry.point_between], `CRS.geodesic*`,
-[`gm.crs_transform_bounds`][gometry.crs_transform_bounds]) are vectorized the same way, so a whole column of ingest
-and downstream transform stays in Rust:
+[`from_wkb`][gometry.from_wkb], [`from_wkt`][gometry.from_wkt], and
+[`from_geojson`][gometry.from_geojson] accept an iterable in one call and scan
+bytes/strings directly in Rust without expanding a Python object tree first.
+Geodesic and CRS batches ([`destination`][gometry.GeometryArray.destination],
+[`point_between`][gometry.point_between], `CRS.geodesic*`,
+[`gm.crs_transform_bounds`][gometry.crs_transform_bounds]) are vectorized the
+same way:
 
 ```python exec="on" source="block" result="text"
 import numpy as np

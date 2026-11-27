@@ -34,44 +34,16 @@ need one supervisor to own their ordering. On Unix, use
 [`serve()`][h2corn.serve] or the CLI for that topology; their
 supervisor owns the pidfile and manages worker privilege changes.
 
-## Knowing when the server is up
+## Readiness, ephemeral ports, and shutdown
 
-`serve()` runs until the server stops, so run it as a task when readiness is
-needed. [`Server.wait_started()`][h2corn.Server.wait_started] resolves once the
-server is accepting requests:
+`serve()` runs until the server stops, so run it as a task when you need
+readiness or programmatic control. Bind port `0` to let the kernel choose a free
+port, await [`Server.wait_started()`][h2corn.Server.wait_started] to read
+[`Server.addresses`][h2corn.Server.addresses], and call
+[`Server.shutdown()`][h2corn.Server.shutdown] from any thread or coroutine to
+stop gracefully:
 
-```python title="readiness.py (requires hello.py)"
-import asyncio
-from h2corn import Config, Server
-from hello import app
-
-
-async def main() -> None:
-    server = Server(app, Config(bind=('127.0.0.1:8000',)))
-    serving = asyncio.create_task(server.serve())
-    await server.wait_started()
-    # Requests sent after readiness are accepted.
-    server.shutdown()
-    await serving
-
-
-asyncio.run(main())
-```
-
-It waits for both listener binding and lifespan startup. A failed bind, a
-failed lifespan startup, or a shutdown before readiness raises instead, to
-everyone waiting at the time. Only success is remembered; a wait begun after a
-failed attempt applies to the next `serve()` attempt.
-
-Readiness is a fact about the process rather than about one event loop, so a
-`Server` driven from another thread's loop can still be awaited from yours.
-
-## Binding to any free port
-
-Bind port `0` and read the kernel-assigned address back from
-[`Server.addresses`][h2corn.Server.addresses]:
-
-```python title="ephemeral_port.py (requires hello.py)"
+```python title="embedded_lifecycle.py (requires hello.py)"
 import asyncio
 from h2corn import Config, Server
 from hello import app
@@ -81,7 +53,7 @@ async def main() -> None:
     server = Server(app, Config(bind=('127.0.0.1:0',)))
     serving = asyncio.create_task(server.serve())
     await server.wait_started()
-    print(server.addresses)  # runtime-assigned address
+    print(server.addresses)  # runtime-assigned address; ready for requests
     server.shutdown()
     await serving
 
@@ -89,47 +61,24 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-When several TCP listeners all bind port `0` (for example `0.0.0.0:0`
-plus `[::]:0`), they share one kernel-assigned port.
+`wait_started()` waits for both listener binding and lifespan startup. A failed
+bind, a failed lifespan startup, or a shutdown before readiness raises to
+everyone waiting at the time; only success is remembered. Readiness is
+process-wide, so a `Server` driven from another thread's loop can still be
+awaited from yours. When several TCP listeners bind port `0` (for example
+`0.0.0.0:0` plus `[::]:0`), they share one kernel-assigned port.
 
-## Programmatic shutdown
-
-Call [`shutdown()`][h2corn.Server.shutdown] from any thread or
-coroutine to request a graceful stop. It returns immediately; `serve()` owns
-the wait. Cooperative requests get up to
+`shutdown()` returns immediately; `serve()` owns the wait. Cooperative requests
+get up to
 [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown)
-seconds to finish, then cancellation and cleanup get the same budget again.
-
-A synchronous Python call that blocks the event-loop thread cannot be
-preempted by an in-process deadline. If a request still holds the server after
-both drain periods, `serve()` raises `RuntimeError`; supervised workers are the
-option when a process-level hard-kill bound is required.
-
-Requests that outlive the budget still own the application: lifespan shutdown
-waits for them, [`is_draining`][h2corn.Server.is_draining] stays true, and another
-`serve()` call made in that window raises
-`RuntimeError: this Server is still releasing a previous serve() call`.
-
-Using the `hello.py` application from the [Quickstart](../quickstart.md#run-your-first-server):
-
-```python title="shutdown.py (requires hello.py)"
-import asyncio
-from h2corn import Config, Server
-from hello import app
-
-
-async def main():
-    server = Server(app, Config(bind=('127.0.0.1:8000',)))
-
-    async def stop_when_ready():
-        await server.wait_started()
-        server.shutdown()
-
-    await asyncio.gather(server.serve(), stop_when_ready())
-
-
-asyncio.run(main())
-```
+seconds to finish, then cancellation and cleanup get the same budget again. A
+synchronous Python call that blocks the event-loop thread cannot be preempted by
+an in-process deadline: if a request outlives both drain periods, `serve()`
+raises `RuntimeError`, lifespan shutdown waits for it,
+[`is_draining`][h2corn.Server.is_draining] stays true, and a concurrent
+`serve()` call raises
+`RuntimeError: this Server is still releasing a previous serve() call`. Use
+supervised workers when a process-level hard-kill bound is required.
 
 ## Lifecycle
 

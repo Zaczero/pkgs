@@ -55,23 +55,11 @@ h2corn hello:app --loop auto      # default
 | `asyncio` | Always the standard-library [`asyncio`](https://docs.python.org/3/library/asyncio.html) loop.                            |
 | `uvloop`  | Always [`uvloop`](https://github.com/MagicStack/uvloop); errors at startup if it is not installed.           |
 
-`uvloop` is an optional dependency — install it with the extra:
-
-=== "uv"
-
-    ```bash
-    uv add "h2corn[uvloop]"
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install "h2corn[uvloop]"
-    ```
-
-Unlike a pure-Python server, h2corn runs its accept loop, framing, and
-socket I/O in Rust; the Python loop schedules the application's callbacks.
-Choose between asyncio and uvloop from measurements of the real application.
+`uvloop` is an optional dependency; see
+[Installation](../installation.md#optional-uvloop-extra). Unlike a pure-Python
+server, h2corn runs its accept loop, framing, and socket I/O in Rust; the Python
+loop schedules the application's callbacks. Choose between asyncio and uvloop
+from measurements of the real application.
 
 ### Free-threaded Python
 
@@ -317,17 +305,10 @@ stop budget. h2corn's signal handler stops acceptance; a fixed `sleep` in
 
 ### systemd readiness
 
-Under a `Type=notify` unit, h2corn sends `READY=1` after every worker is
-accepting connections and `STOPPING=1` before shutdown draining begins.
-These notifications do not extend systemd's startup or shutdown timeouts.
-
-```ini title="h2corn.service (configuration template)"
-[Service]
-Type=notify
-ExecStart=/srv/app/.venv/bin/h2corn hello:app --bind 127.0.0.1:8000 --workers 4
-```
-
-The supervisor sends these notifications only when `NOTIFY_SOCKET` is set.
+Under a `Type=notify` unit (when `NOTIFY_SOCKET` is set), h2corn sends `READY=1`
+after every worker is accepting connections and `STOPPING=1` before shutdown
+draining begins. These notifications do not extend systemd's startup or shutdown
+timeouts.
 
 #### Full systemd unit
 

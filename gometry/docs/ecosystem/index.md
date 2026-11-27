@@ -11,14 +11,16 @@ The adapters make copying and metadata loss explicit.
 
 - **Coordinates and bulk numeric results** → [NumPy arrays & coordinates](numpy.md).
   NumPy is a required dependency; every dense result is a typed ndarray.
-- **Columnar interchange / lakehouse / storage & maps** → [Arrow & storage](arrow.md)
-  (Arrow PyCapsules, pyarrow optional; also GeoParquet files and lonboard maps).
+- **Columnar interchange & storage** → [Arrow & storage](arrow.md)
+  (Arrow PyCapsules, pyarrow optional, and GeoParquet files).
 - **DataFrames** → [DataFrames](dataframes.md) (explicit pandas extension
   storage, Polars WKB Series, and GeoPandas round-trip).
-- **Files, wire formats, databases** → [Text & binary formats](text-formats.md)
+- **Text & binary formats** → [Text & binary formats](text-formats.md)
   (WKB/EWKB, WKT/EWKT, GeoJSON, `__geo_interface__`, pickle).
 - **Map tiles** → [Mapbox Vector Tiles](vector-tiles.md) (tile preparation,
   encoding, decoding, and reusable sources).
+- **Notebooks & maps** → [Notebooks & visualization](visualization.md)
+  (built-in adaptive SVG/HTML previews and interactive lonboard maps).
 
 ## Partner matrix
 
@@ -34,7 +36,7 @@ The adapters make copying and metadata loss explicit.
 | **[Polars](https://pola.rs/)** | `gometry[polars]` | [`gm.from_polars(series)`][gometry.from_polars] | [`arr.to_polars()`][gometry.GeometryArray.to_polars], [`features.to_polars()`][gometry.Features.to_polars] | EWKB EPSG SRID only | encode/decode copy |
 | **[GeoPandas](https://geopandas.org/)** | `gometry[geopandas]` | [`from_geopandas`][gometry.from_geopandas] | [`arr.to_geopandas()`][gometry.GeometryArray.to_geopandas], [`features.to_geopandas()`][gometry.Features.to_geopandas] | from frame | vectorized WKB |
 | **Arrow C consumers** | *(none)* | — | consume gometry `__arrow_c_*__` | metadata | capsule path |
-| **[lonboard](https://developmentseed.org/lonboard/)** | `gometry[viz]` | — | [`explore`][gometry.explore], notebook `_repr_html_` | reprojects toward WGS84 | Arrow capsule route; preprocessing and widget construction may allocate |
+| **[lonboard](https://developmentseed.org/lonboard/)** | `gometry[viz]` | — | [`explore`][gometry.explore] (geometries, features, cells), `GeometryArray._repr_html_` | reprojects toward WGS 84 | Arrow capsule route; inline SVG/HTML previews need no extra |
 | **[Shapely](https://shapely.readthedocs.io/)** | *(none)* | `__geo_interface__`, [`GeometryArray([...])`][gometry.GeometryArray] | [`geom.__geo_interface__`](text-formats.md#__geo_interface__), [`Features.__geo_interface__`](text-formats.md#features__geo_interface__) | no (GeoJSON) | — |
 | **[pyproj](https://pyproj4.github.io/pyproj/)** | *(none)* | [`CRS(pyproj_crs)`][gometry.CRS] (duck-typed) | [`crs.to_wkt()`][gometry.CRS.to_wkt] / [`to_authority()`][gometry.CRS.to_authority] | — | — |
 | **[SciPy](https://scipy.org/) / [scikit-learn](https://scikit-learn.org/)** | *(none)* | — | `np.asarray(geom.coords, dtype=np.float64)` → ndarray | project first | matrix copy |

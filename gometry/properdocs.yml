@@ -1,5 +1,5 @@
 site_name: gometry
-site_description: A geospatial engine for Python, written in Rust. Self-contained wheels with bundled PROJ for geometry, geodesy, CRS, and H3/S2 grids — no system C libraries to install.
+site_description: A geospatial engine for Python, written in Rust. Self-contained wheels for geometry, geodesy, CRS, and H3/S2 grids — no system libraries to install.
 site_url: https://gometry.monicz.dev/
 repo_url: https://github.com/Zaczero/pkgs/tree/main/gometry
 repo_name: Zaczero/pkgs
@@ -188,6 +188,7 @@ nav:
     - DataFrames: ecosystem/dataframes.md
     - Text & binary formats: ecosystem/text-formats.md
     - Mapbox Vector Tiles: ecosystem/vector-tiles.md
+    - Notebooks & visualization: ecosystem/visualization.md
   - Reference:
     - api/index.md
     - API conventions: api/conventions.md
