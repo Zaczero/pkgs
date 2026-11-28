@@ -70,7 +70,7 @@ dev = [
   "libcst",
   "lonboard>=0.16.0; python_version<'3.15'",
   "mapbox-vector-tile>=2.2.0",
-  "markdownify>=1",
+  "markdownify>=1; python_full_version >= '3.11.5'",
   "mkdocs-gen-files>=0.5",
   "polars",
   "pygeohash>=3.5.1",

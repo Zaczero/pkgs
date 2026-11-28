@@ -69,7 +69,7 @@ pgo = [
 dev = [
   { include-group = "freethreaded" },
   { include-group = "grpc-interop" },
-  "markdownify>=1",
+  "markdownify>=1; python_full_version >= '3.11.5'",
   "matplotlib>=3.10.8",
   "mkdocs-gen-files>=0.5",
   "mkdocs-material>=9.7.7",
