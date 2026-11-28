@@ -185,7 +185,8 @@ def test_uniform_cell_depth_and_tile_positional_lonlat() -> None:
 
 
 def test_features_interop_methods_and_geometry_to_geoparquet(tmp_path: Path) -> None:
-    import geopandas as gpd
+    import importlib.util
+
     import pandas as pd
     import polars as pl
     import pyarrow as pa
@@ -210,9 +211,12 @@ def test_features_interop_methods_and_geometry_to_geoparquet(tmp_path: Path) -> 
     assert pl_df.columns == ['geometry', 'name', 'id']
     assert len(pl_df) == 2
 
-    gdf = feats.to_geopandas()
-    assert isinstance(gdf, gpd.GeoDataFrame)
-    assert len(gdf) == 2
+    if importlib.util.find_spec('geopandas') is not None:
+        import geopandas as gpd
+
+        gdf = feats.to_geopandas()
+        assert isinstance(gdf, gpd.GeoDataFrame)
+        assert len(gdf) == 2
 
     # Geometry.to_geoparquet()
     pq_file = tmp_path / 'single.parquet'

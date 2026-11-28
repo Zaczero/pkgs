@@ -1,4 +1,5 @@
 import ast
+import importlib.util
 import re
 import sysconfig
 from pathlib import Path
@@ -9,12 +10,15 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
-if sysconfig.get_config_var('Py_GIL_DISABLED'):
+if (
+    sysconfig.get_config_var('Py_GIL_DISABLED')
+    or importlib.util.find_spec('pyo3stubs') is None
+):
 
     @pytest.mark.skip(
         reason=(
-            'pyo3stubs gates require the tree-sitter native parser, which has '
-            'no free-threaded CPython build'
+            'pyo3stubs gates require pyo3stubs (unavailable on free-threaded '
+            'CPython and minimal wheel-test environments)'
         )
     )
     def test_pyo3stubs_gate() -> None:
