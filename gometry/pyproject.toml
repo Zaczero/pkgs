@@ -61,7 +61,7 @@ geopandas = ["geopandas>=1.1.4"]
 viz = ["arro3-core", "lonboard>=0.16.0"]
 
 [dependency-groups]
-pgo = []
+pgo = ["pyarrow>=26.0.0"]
 dev = [
   { include-group = "freethreaded" },
   "geopandas>=1.2.0",

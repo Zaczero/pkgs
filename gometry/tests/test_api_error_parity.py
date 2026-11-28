@@ -188,7 +188,6 @@ def test_features_interop_methods_and_geometry_to_geoparquet(tmp_path: Path) -> 
     import importlib.util
 
     import pandas as pd
-    import polars as pl
     import pyarrow as pa
 
     pts = gm.GeometryArray([gm.Point(1, 2), gm.Point(3, 4)], crs=4326)
@@ -206,10 +205,13 @@ def test_features_interop_methods_and_geometry_to_geoparquet(tmp_path: Path) -> 
     assert list(df.columns) == ['geometry', 'name', 'id']
     assert len(df) == 2
 
-    pl_df = feats.to_polars()
-    assert isinstance(pl_df, pl.DataFrame)
-    assert pl_df.columns == ['geometry', 'name', 'id']
-    assert len(pl_df) == 2
+    if importlib.util.find_spec('polars') is not None:
+        import polars as pl
+
+        pl_df = feats.to_polars()
+        assert isinstance(pl_df, pl.DataFrame)
+        assert pl_df.columns == ['geometry', 'name', 'id']
+        assert len(pl_df) == 2
 
     if importlib.util.find_spec('geopandas') is not None:
         import geopandas as gpd
