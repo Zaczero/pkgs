@@ -2,11 +2,12 @@ import hashlib
 import json
 from pathlib import Path
 
-import pyperf
 import pytest
 
-from benchmark import CASE_DEFINITIONS
-from tools.benchmark_report import _admit, report
+pyperf = pytest.importorskip('pyperf')
+
+from benchmark import CASE_DEFINITIONS  # ruff: ignore[module-import-not-at-top-of-file]
+from tools.benchmark_report import _admit, report  # ruff: ignore[module-import-not-at-top-of-file]
 
 
 def _write_results(

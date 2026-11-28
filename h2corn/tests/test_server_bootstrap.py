@@ -377,8 +377,14 @@ def test_event_loop_factory_selection_is_explicit() -> None:
             created_loops.append(automatic_loop)
             assert asyncio.get_event_loop() is automatic_loop
             assert isinstance(automatic_loop, asyncio.BaseEventLoop)
-            with pytest.raises(ModuleNotFoundError, match="loop='uvloop' requires"):
-                event_loop_factory('uvloop')
+            if sys.platform == 'win32':
+                with pytest.raises(
+                    NotImplementedError, match='not supported on Windows'
+                ):
+                    event_loop_factory('uvloop')
+            else:
+                with pytest.raises(ModuleNotFoundError, match="loop='uvloop' requires"):
+                    event_loop_factory('uvloop')
         else:
             automatic_loop = event_loop_factory('auto')()
             created_loops.append(automatic_loop)

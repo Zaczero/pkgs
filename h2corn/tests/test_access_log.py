@@ -404,7 +404,7 @@ async def test_json_cli_startup_error_is_one_record(tmp_path: Path) -> None:
     assert len(records) == 1
     assert records[0]['event'] == 'cli_error'
     assert records[0]['level'] == 'error'
-    assert str(certificate) in records[0]['detail']
+    assert repr(str(certificate)) in records[0]['detail']
 
 
 async def test_json_websocket_close_has_its_own_event_and_code() -> None:
