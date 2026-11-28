@@ -1,14 +1,21 @@
 """pyo3stubs gates for gometry (one test per gate)."""
 
+import importlib.metadata
 import importlib.util
 import sysconfig
 
 import pytest
 
-if (
-    sysconfig.get_config_var('Py_GIL_DISABLED')
-    or importlib.util.find_spec('pyo3stubs') is None
-):
+
+def _pyo3stubs_installed() -> bool:
+    try:
+        importlib.metadata.distribution('pyo3stubs')
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return True
+
+
+if sysconfig.get_config_var('Py_GIL_DISABLED') or not _pyo3stubs_installed():
 
     @pytest.mark.skip(
         reason=(
