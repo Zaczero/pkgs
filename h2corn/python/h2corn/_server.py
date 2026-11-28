@@ -37,6 +37,7 @@ _ENV_KEY_PATTERN = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 
 def event_loop_factory(loop: str) -> Callable[[], asyncio.AbstractEventLoop]:
     """Return a worker-loop constructor that registers its loop as current."""
+    import importlib
     import importlib.util
 
     new_event_loop: Callable[[], asyncio.AbstractEventLoop]
@@ -49,9 +50,10 @@ def event_loop_factory(loop: str) -> Callable[[], asyncio.AbstractEventLoop]:
                 "'h2corn[uvloop]' extra",
                 name='uvloop',
             )
-        import uvloop
-
-        new_event_loop = uvloop.new_event_loop
+        new_event_loop = cast(
+            'Callable[[], asyncio.AbstractEventLoop]',
+            importlib.import_module('uvloop').new_event_loop,
+        )
     elif (
         sys.platform == 'win32'
         or loop == 'asyncio'
@@ -59,9 +61,10 @@ def event_loop_factory(loop: str) -> Callable[[], asyncio.AbstractEventLoop]:
     ):
         new_event_loop = asyncio.new_event_loop
     else:
-        import uvloop
-
-        new_event_loop = uvloop.new_event_loop
+        new_event_loop = cast(
+            'Callable[[], asyncio.AbstractEventLoop]',
+            importlib.import_module('uvloop').new_event_loop,
+        )
 
     def create_current_event_loop() -> asyncio.AbstractEventLoop:
         event_loop = new_event_loop()

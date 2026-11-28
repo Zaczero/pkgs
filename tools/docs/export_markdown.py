@@ -7,7 +7,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from html import escape, unescape
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
@@ -39,17 +39,20 @@ def _markdown_path(page: Page) -> str:
 def _code_language(element: Tag) -> str:
     for node in (element, element.parent, element.find('code')):
         if node is not None:
-            for name in node.get('class', []):
+            classes = node.get('class')
+            if isinstance(classes, str):
+                classes = classes.split()
+            for name in classes or ():
                 if name.startswith('language-'):
                     return name.removeprefix('language-')
     return ''
 
 
 class _DocumentationConverter(MarkdownConverter):
-    def convert_code(self, el, text, parent_tags):
+    def convert_code(self, el: Any, text: str, parent_tags: Any) -> str:
         if 'td' in parent_tags or 'th' in parent_tags:
             text = text.replace('|', r'\|')
-        return super().convert_code(el, text, parent_tags)
+        return str(cast('Any', super()).convert_code(el, text, parent_tags))
 
 
 def _format_entry(page: Page, site_url: str) -> str:
@@ -81,9 +84,10 @@ def on_env(
     _GENERATED_URLS.clear()
     docs_dir = Path(config.docs_dir).resolve()
     _PACKAGE_ROOT = docs_dir.parent
+    site_url = config.site_url or ''
     for file in files.documentation_pages():
         page = file.page
-        if page is None or not page.content:
+        if page is None or not page.content or page.canonical_url is None:
             continue
         source = docs_dir / file.src_path
         if source.is_file():
@@ -113,12 +117,12 @@ def on_env(
         if top_pages:
             index.extend(['', '## Overview', ''])
             for page in top_pages:
-                index.append(_format_entry(page, config.site_url))
+                index.append(_format_entry(page, site_url))
                 emitted.add(page.url)
         for heading, pages in sections:
             index.extend(['', f'## {heading}', ''])
             for page in pages:
-                index.append(_format_entry(page, config.site_url))
+                index.append(_format_entry(page, site_url))
                 emitted.add(page.url)
 
     remaining = [
@@ -128,7 +132,7 @@ def on_env(
     ]
     if remaining:
         index.extend(['', '## Documentation', ''])
-        index.extend(_format_entry(page, config.site_url) for page in remaining)
+        index.extend(_format_entry(page, site_url) for page in remaining)
 
     destination = Path(config.site_dir) / 'llms.txt'
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -278,10 +282,14 @@ def on_post_page(output: str, *, page: Page, config: ProperDocsConfig) -> str:
     article = soup.select_one('article.md-content__inner')
     if article is None:
         raise ValueError(f'Missing documentation article: {page.url}')
+    site_url = config.site_url or ''
+    canonical_url = page.canonical_url or ''
     for image in article.select('img[src$="#only-dark"]'):
         image.decompose()
     for image in article.select('img[src$="#only-light"]'):
-        image['src'] = image['src'].removesuffix('#only-light')
+        src = image.get('src')
+        if isinstance(src, str):
+            image['src'] = src.removesuffix('#only-light')
     for tabs in article.select('.tabbed-set'):
         labels = tabs.select(':scope > .tabbed-labels > label')
         blocks = tabs.select(':scope > .tabbed-content > .tabbed-block')
@@ -298,11 +306,13 @@ def on_post_page(output: str, *, page: Page, config: ProperDocsConfig) -> str:
     ):
         element.decompose()
     for element in article.select('[href], [src]'):
-        if element.has_attr('title'):
-            element['title'] = ' '.join(element['title'].split())
+        title_attr = element.get('title')
+        if isinstance(title_attr, str):
+            element['title'] = ' '.join(title_attr.split())
         for attribute in ('href', 'src'):
-            if element.has_attr(attribute):
-                element[attribute] = urljoin(page.canonical_url, element[attribute])
+            value = element.get(attribute)
+            if isinstance(value, str):
+                element[attribute] = urljoin(canonical_url, value)
     text = _DocumentationConverter(
         heading_style='ATX',
         bullets='-',
@@ -311,10 +321,10 @@ def on_post_page(output: str, *, page: Page, config: ProperDocsConfig) -> str:
     destination = Path(config.site_dir) / _markdown_path(page)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(
-        f'Source: {page.canonical_url}\n\n{text.strip()}\n', encoding='utf-8'
+        f'Source: {canonical_url}\n\n{text.strip()}\n', encoding='utf-8'
     )
-    markdown_url = escape(urljoin(config.site_url, _markdown_path(page)), quote=True)
-    index_url = escape(urljoin(config.site_url, 'llms.txt'), quote=True)
+    markdown_url = escape(urljoin(site_url, _markdown_path(page)), quote=True)
+    index_url = escape(urljoin(site_url, 'llms.txt'), quote=True)
     links = (
         f'<link rel="alternate" type="text/markdown" href="{markdown_url}">\n'
         f'<link rel="describedby" type="text/plain" href="{index_url}">\n'

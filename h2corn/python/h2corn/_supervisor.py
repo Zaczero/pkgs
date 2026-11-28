@@ -317,6 +317,8 @@ def _worker_entry(
 
 
 def _posix_worker_selector() -> selectors.BaseSelector:
+    if sys.platform == 'win32':
+        raise NotImplementedError('worker supervisor requires POSIX')
     # poll(2) needs no persistent kernel object, so nothing extra is copied
     # into a forked worker. DefaultSelector on Linux is epoll, which would.
     return selectors.PollSelector()
@@ -507,6 +509,8 @@ class _Supervisor:
         )
         process: _WorkerProcess | None = None
         try:
+            if sys.platform == 'win32':
+                raise NotImplementedError('worker supervisor requires POSIX')
             process = multiprocessing.get_context('fork').Process(
                 target=_worker_entry,
                 args=(self.app,),
