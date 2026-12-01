@@ -10,8 +10,8 @@ case "${RUNNER_OS:?}" in
     install=false
     if [[ ! -x $bindir/initdb || ! -f /usr/share/postgresql/$major/extension/postgis.control ]]; then install=true; fi
     if [[ ${1:-} != --training ]]; then
-      packages+=("postgresql-server-dev-$major" "postgresql-$major-pgvector" openssl pgbouncer)
-      if [[ ! -f /usr/include/postgresql/$major/server/libpq/oauth.h || ! -f /usr/share/postgresql/$major/extension/vector.control ]] || ! command -v pgbouncer >/dev/null; then install=true; fi
+      packages+=("postgresql-server-dev-$major" "postgresql-$major-pgvector" libkrb5-dev libssl-dev openssl pgbouncer)
+      if [[ ! -f /usr/include/postgresql/$major/server/libpq/oauth.h || ! -f /usr/share/postgresql/$major/extension/vector.control || ( ! -f /usr/include/gssapi/gssapi.h && ! -f /usr/include/mit-krb5/gssapi/gssapi.h ) ]] || ! command -v pgbouncer >/dev/null; then install=true; fi
     fi
     if "$install"; then
       sudo apt-get update -qq
@@ -26,7 +26,7 @@ case "${RUNNER_OS:?}" in
               aligned+=("$pkg=$pg_ver")
             fi
           done
-          packages=("${aligned[@]}" "postgresql-$major-postgis-3" "postgresql-$major-pgvector" openssl pgbouncer)
+          packages=("${aligned[@]}" "postgresql-$major-postgis-3" "postgresql-$major-pgvector" libkrb5-dev libssl-dev openssl pgbouncer)
         fi
       fi
       sudo apt-get install -y --allow-downgrades --no-install-recommends "${packages[@]}"
@@ -37,7 +37,8 @@ case "${RUNNER_OS:?}" in
     fi
     # Build the disposable OAuth validator against the exact server under test.
     validator="$RUNNER_TEMP/gres-test-oauth.so"
-    cc -shared -fPIC -isystem "$("$bindir/pg_config" --includedir-server)" \
+    read -r -a cppflags <<< "$("$bindir/pg_config" --cppflags)"
+    cc -shared -fPIC "${cppflags[@]}" -isystem "$("$bindir/pg_config" --includedir-server)" \
       "$(dirname "$0")/../tests/fixtures/oauth_validator.c" -o "$validator"
     echo "GRES_TEST_OAUTH_VALIDATOR=$validator" >> "$GITHUB_ENV"
     ;;
