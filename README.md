@@ -5,6 +5,7 @@ Python libraries and native tools. Each project has its own installation and usa
 | Project | What it does |
 | --- | --- |
 | [gometry](gometry/README.md) · [docs](https://gometry.monicz.dev/) | Geometry, CRS, geodesy, grids, and spatial indexing in one Python package. |
+| [gres](gres/README.md) · [docs](https://gres.monicz.dev/) | Typed PostgreSQL and PostGIS driver for Python, built in Rust. |
 | [h2corn](h2corn/README.md) · [docs](https://h2corn.monicz.dev/) | High-performance ASGI server for Python, built in Rust. |
 | [blurhash-rs](blurhash-rs/README.md) | Encode and decode BlurHash image placeholders. |
 | [fast](fast/README.md) | Compare Linux commands with timing and resource measurements. |

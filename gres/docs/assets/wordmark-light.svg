@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380.6 108" role="img" aria-label="Gres">
+  <g transform="translate(34.57 4) skewX(-17)">
+    <g fill="#ffffff" fill-rule="evenodd">
+      <path d="M30 0H84V23H38Q30 23 30 31V69Q30 77 38 77H54V64H84V100H30A30 30 0 0 1 0 70V30A30 30 0 0 1 30 0Z"/>
+      <path transform="translate(106)" d="M0 100V52A26 26 0 0 1 26 26H62V49H38Q30 49 30 57V100Z"/>
+      <path transform="translate(176)" d="M26 26H56A24 24 0 0 1 80 50V71.5H35.75A5.75 5.75 0 0 0 35.75 83H78V100H26A26 26 0 0 1 0 74V52A26 26 0 0 1 26 26ZM36 43A5.75 5.75 0 0 0 36 54.5H50A5.75 5.75 0 0 0 50 43Z"/>
+      <path transform="translate(264)" d="M22 26H78V43H35.75A5.75 5.75 0 0 0 35.75 54.5H56A22 22 0 0 1 78 76.5V78A22 22 0 0 1 56 100H0V83H42.25A5.75 5.75 0 0 0 42.25 71.5H22A22 22 0 0 1 0 49.5V48A22 22 0 0 1 22 26Z"/>
+    </g>
+    <path fill="#fbbf24" d="M40 46H83A3.5 3.5 0 0 0 83 39A2.55 2.55 0 0 1 84 34A15 15 0 0 1 84 64H40Z"/>
+  </g>
+</svg>
