@@ -95,13 +95,15 @@ print(type(mask).__name__, mask.tolist())  # ndarray [True, False]
 
 ## Benchmarks
 
-For 1,000 bounding-box candidate queries, gometry is 1.56× faster than
-[Shapely](https://shapely.readthedocs.io/) with 1,000 indexed polygons, 1.55×
-faster with 5,000, and 1.79× faster with 10,000.
+Faster than [Shapely](https://shapely.readthedocs.io/), [GeoPandas](https://geopandas.org/),
+[pyproj](https://pyproj4.github.io/pyproj/), and [h3-py](https://uber.github.io/h3-py/) across
+all 63 measured workloads. For 1,000 bounding-box candidate queries, gometry is
+1.40× faster than Shapely with 1,000 indexed polygons, 1.56× faster with 5,000,
+and 1.78× faster with 10,000.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-spatial-index-cardinality-dark.svg">
-  <img src="docs/assets/benchmark-spatial-index-cardinality-light.svg" alt="Spatial-index query times for 1,000 bounding-box candidate queries: gometry is faster than Shapely across 1,000, 5,000, and 10,000 indexed polygons (1.55× to 1.79× faster).">
+  <img src="docs/assets/benchmark-spatial-index-cardinality-light.svg" alt="Spatial-index query times for 1,000 bounding-box candidate queries: gometry is faster than Shapely across 1,000, 5,000, and 10,000 indexed polygons (1.40× to 1.78× faster).">
 </picture>
 
 These are candidate queries, before exact predicate refinement.

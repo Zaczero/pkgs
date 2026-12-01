@@ -6,8 +6,8 @@ hide:
 
 # Benchmarks
 
-**gometry is faster than every compared library across all 63 measured paired
-workloads** on the recorded single-host run, comparing against
+**gometry is faster than every compared library across all 63 measured
+workloads**, comparing against
 [Shapely](https://shapely.readthedocs.io/),
 [GeoPandas](https://geopandas.org/),
 [pyproj](https://pyproj4.github.io/pyproj/),
