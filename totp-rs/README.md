@@ -55,7 +55,7 @@ attempts; enforce those in your application.
 
 ## Benchmarks
 
-**About 5.2–75× faster than [PyOTP](https://github.com/pyauth/pyotp)** at
+**9–69× faster than [PyOTP](https://github.com/pyauth/pyotp)** at
 generating and verifying six-digit codes with SHA-1, SHA-256, and SHA-512, by
 median time.
 
@@ -64,17 +64,22 @@ median time.
   <img src="benchmarks/results.svg" alt="Median time for four TOTP generation and verification operations with SHA-1, SHA-256, and SHA-512. Error bars show 95% bootstrap intervals across worker-process means.">
 </picture>
 
+<details>
+<summary>Median timings table</summary>
+
 | Algorithm / implementation | Generate current code | Verify current | Verify previous step | Reject incorrect |
 | --- | ---: | ---: | ---: | ---: |
-| SHA-1 · totp-rs 2.0.1 | 356 ns | 334 ns | 424 ns | 503 ns |
-| SHA-1 · PyOTP 2.10.0 | 11.1 µs | 25.1 µs | 12.1 µs | 36.2 µs |
-| SHA-256 · totp-rs 2.0.1 | 440 ns | 383 ns | 484 ns | 557 ns |
-| SHA-256 · PyOTP 2.10.0 | 13 µs | 27.8 µs | 12.3 µs | 33.8 µs |
-| SHA-512 · totp-rs 2.0.1 | 1.75 µs | 1.71 µs | 2.45 µs | 3.16 µs |
-| SHA-512 · PyOTP 2.10.0 | 11.9 µs | 25.5 µs | 12.8 µs | 36.2 µs |
+| SHA-1 · totp-rs 3.0.0 | 317 ns | 313 ns | 428 ns | 517 ns |
+| SHA-1 · PyOTP 2.10.0 | 10.5 µs | 21.6 µs | 10.8 µs | 32.3 µs |
+| SHA-256 · totp-rs 3.0.0 | 357 ns | 360 ns | 435 ns | 526 ns |
+| SHA-256 · PyOTP 2.10.0 | 10.3 µs | 21.3 µs | 11.2 µs | 32.6 µs |
+| SHA-512 · totp-rs 3.0.0 | 999 ns | 953 ns | 1.32 µs | 1.67 µs |
+| SHA-512 · PyOTP 2.10.0 | 11.3 µs | 24 µs | 11.9 µs | 34.4 µs |
+
+</details>
 
 Median time per call on CPython 3.15.1 and a shared Ryzen 9 5950X workstation
-running Linux 7.3.5. Both use the same Base32 secret, timestamp, 30-second
+running Linux 7.3.6. Both use the same Base32 secret, timestamp, 30-second
 period, and ±1 window.
 
 [Full results](benchmarks/results.md) · Raw [PyPerf](https://pyperf.readthedocs.io/) results:

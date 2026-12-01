@@ -7,29 +7,29 @@ Median time per call; lower is faster.
 
 ## Code generation and verification
 
-| Workload | totp-rs 2.0.1 | pyotp 2.10.0 |
+| Workload | totp-rs 3.0.0 | pyotp 2.10.0 |
 | --- | ---: | ---: |
-| Generate current code · SHA-1 | 356 ns | 11.1 µs |
-| Verify current code · SHA-1 | 334 ns | 25.1 µs |
-| Verify previous-step code · SHA-1 | 424 ns | 12.1 µs |
-| Reject incorrect code · SHA-1 | 503 ns | 36.2 µs |
-| Generate current code · SHA-256 | 440 ns | 13 µs |
-| Verify current code · SHA-256 | 383 ns | 27.8 µs |
-| Verify previous-step code · SHA-256 | 484 ns | 12.3 µs |
-| Reject incorrect code · SHA-256 | 557 ns | 33.8 µs |
-| Generate current code · SHA-512 | 1.75 µs | 11.9 µs |
-| Verify current code · SHA-512 | 1.71 µs | 25.5 µs |
-| Verify previous-step code · SHA-512 | 2.45 µs | 12.8 µs |
-| Reject incorrect code · SHA-512 | 3.16 µs | 36.2 µs |
+| Generate current code · SHA-1 | 317 ns | 10.5 µs |
+| Verify current code · SHA-1 | 313 ns | 21.6 µs |
+| Verify previous-step code · SHA-1 | 428 ns | 10.8 µs |
+| Reject incorrect code · SHA-1 | 517 ns | 32.3 µs |
+| Generate current code · SHA-256 | 357 ns | 10.3 µs |
+| Verify current code · SHA-256 | 360 ns | 21.3 µs |
+| Verify previous-step code · SHA-256 | 435 ns | 11.2 µs |
+| Reject incorrect code · SHA-256 | 526 ns | 32.6 µs |
+| Generate current code · SHA-512 | 999 ns | 11.3 µs |
+| Verify current code · SHA-512 | 953 ns | 24 µs |
+| Verify previous-step code · SHA-512 | 1.32 µs | 11.9 µs |
+| Reject incorrect code · SHA-512 | 1.67 µs | 34.4 µs |
 
-## Raw-key and time-counter calls · totp-rs 2.0.1
+## Raw-key and time-counter calls · totp-rs 3.0.0
 
 | Workload | Median time per call |
 | --- | ---: |
-| Generate from raw key · SHA-1 | 313 ns |
-| Generate from time counter · SHA-1 | 294 ns |
-| Generate from raw key · SHA-256 | 337 ns |
-| Generate from time counter · SHA-256 | 300 ns |
-| Generate from raw key · SHA-512 | 1.62 µs |
-| Generate from time counter · SHA-512 | 1.64 µs |
-| Extract time counter | 64.5 ns |
+| Generate from raw key · SHA-1 | 288 ns |
+| Generate from time counter · SHA-1 | 239 ns |
+| Generate from raw key · SHA-256 | 293 ns |
+| Generate from time counter · SHA-256 | 259 ns |
+| Generate from raw key · SHA-512 | 876 ns |
+| Generate from time counter · SHA-512 | 840 ns |
+| Extract time counter | 61.4 ns |
