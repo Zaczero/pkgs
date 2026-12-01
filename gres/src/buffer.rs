@@ -20,7 +20,9 @@ impl Drop for Export<'_> {
     fn drop(&mut self) {
         // SAFETY: this is the unique owner of a successful export. The descriptor
         // has not moved and its Python attachment outlives this call.
-        unsafe { ffi::PyBuffer_Release(&raw mut *self.raw); }
+        unsafe {
+            ffi::PyBuffer_Release(&raw mut *self.raw);
+        }
     }
 }
 impl<'a, 'py> Buffer<'a, 'py> {
