@@ -81,3 +81,12 @@
     <script type="application/ld+json">{{ ld | tojson | replace('<', '\\u003c') | safe }}</script>
   {%- endif -%}
 {% endblock %}
+
+{% block scripts %}
+  {{ super() }}
+  <script>
+    /* Material defaults the header logo alt to "logo"; name the project. */
+    document.querySelectorAll(".md-header__button.md-logo img, .md-logo img")
+      .forEach(function (img) { img.alt = "h2corn"; });
+  </script>
+{% endblock %}

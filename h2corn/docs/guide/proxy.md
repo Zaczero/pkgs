@@ -1,15 +1,10 @@
 ---
-description: Run h2corn behind nginx, Caddy or HAProxy with an h2c upstream, and get the forwarding headers right.
+description: Run h2corn behind nginx, Caddy, or HAProxy over a private h2c upstream with trusted forwarding headers.
 ---
 
 # Behind a reverse proxy
 
-A reverse proxy handles browser-facing TLS, ALPN negotiation, and
-public-edge controls. `h2corn` runs the application side of the
-connection on `h2c` — cleartext HTTP/2 over TCP or a Unix socket inside the
-trust boundary, established by
-[prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3)
-rather than an `Upgrade` handshake.
+Terminate client TLS and ALPN at the reverse proxy, and connect to h2corn over cleartext HTTP/2 (`h2c` [prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3)) on a private TCP or Unix socket. Keeping the internal hop on HTTP/2 avoids HTTP/1.1 downgrade framing ambiguities ([request smuggling](https://portswigger.net/web-security/request-smuggling/advanced/http2-downgrading)). To terminate TLS directly instead, see [Direct TLS](tls.md).
 
 <figure markdown>
 
@@ -28,98 +23,37 @@ flowchart LR
   client -- "HTTPS" --> proxy
 ```
 
-  <figcaption>The edge terminates client TLS. The private hop uses h2c, and forwarding identity is trusted only from an allowlisted proxy peer.</figcaption>
+  <figcaption>The edge terminates client TLS; the private hop uses h2c and trusts forwarding metadata only from allowlisted proxy peers.</figcaption>
 </figure>
 
-The h2c hop avoids the HTTP/1.1 *downgrade* surface associated with
-[request smuggling](https://portswigger.net/web-security/request-smuggling)
-and [HTTP/2 downgrading](https://portswigger.net/web-security/request-smuggling/advanced/http2-downgrading).
-A proxy with h2c upstream support keeps this boundary on HTTP/2. The edge still
-requires TLS, the cleartext hop requires peer isolation, and the application
-remains responsible for request validation.
+## Proxy requirements
 
-A separate proxy is optional: `h2corn` can terminate TLS itself; see
-[Direct TLS](tls.md#direct-tls).
-
-## Compatibility boundaries
-
-| Proxy | Required capability | Local syntax check |
+| Proxy | Required capability | Syntax check |
 | --- | --- | --- |
-| nginx | 1.29.4+ HTTP/2 upstream support and `ngx_http_v2_module` | `nginx -V`, `nginx -t` |
-| Caddy | `reverse_proxy` with h2c transport | `caddy validate` |
-| HAProxy | 2.4+ for WebSockets over HTTP/2, `proto h2`, and PROXY protocol v2 | `haproxy -c` |
+| nginx | 1.29.4+ (`proxy_http_version 2`, `ngx_http_v2_module`) | `nginx -V`, `nginx -t` |
+| Caddy | `reverse_proxy` with `h2c://` upstream | `caddy validate` |
+| HAProxy | 2.4+ (`proto h2`, RFC 8441, PROXY protocol v2) | `haproxy -c` |
 
 ## Proxy headers and PROXY protocol
 
-`h2corn` accepts two kinds of proxy metadata, both opt-in and
-restricted by [`--trusted-peers`](../configuration.md#option-trusted_peers):
+Both mechanisms are opt-in and restricted to peers in [`--trusted-peers`](../configuration.md#option-trusted_peers):
 
-- **[`--proxy-headers`](../configuration.md#option-proxy_headers)** enables standard `Forwarded` and `X-Forwarded-*`
-  processing for peers in `--trusted-peers`. By default it interprets
-  `X-Forwarded-For` and `X-Forwarded-Proto`. Use
-  [`--forwarded-fields`](../configuration.md#option-forwarded_fields) `for,proto,host,port,prefix` to select additional
-  `X-Forwarded-*` facts, or `--forwarded-fields forwarded` to select the
-  [RFC 7239](https://datatracker.ietf.org/doc/html/rfc7239) dialect. The two
-  dialects cannot be combined.
-- **[`--proxy-protocol`](../configuration.md#option-proxy_protocol) `v1|v2`** parses HAProxy's
-  [PROXY protocol](https://github.com/haproxy/haproxy/blob/master/doc/proxy-protocol.txt)
-  on inbound connections. It carries transport-level peer information
-  on the connection itself for original source IP metrics or per-IP limits.
+- **[`--proxy-headers`](../configuration.md#option-proxy_headers)** interprets `X-Forwarded-For` and `X-Forwarded-Proto` by default. Select additional `X-Forwarded-*` facts with [`--forwarded-fields`](../configuration.md#option-forwarded_fields) `for,proto,host,port,prefix`, or `--forwarded-fields forwarded` for [RFC 7239](https://datatracker.ietf.org/doc/html/rfc7239) `Forwarded` (dialects cannot be combined). Starting with `--proxy-headers` and an empty `--forwarded-fields` or `--trusted-peers` fails validation.
+- **[`--proxy-protocol`](../configuration.md#option-proxy_protocol) `v1|v2`** parses HAProxy's [PROXY protocol](https://github.com/haproxy/haproxy/blob/master/doc/proxy-protocol.txt) preamble for transport-level client addresses when the proxy is configured to send it.
 
-Proxy headers carry request metadata. Add PROXY protocol when the upstream is
-explicitly configured to send it.
+With `--proxy-headers` enabled, h2corn strips every recognized forwarding header (including underscore spellings such as `X_Forwarded_For`) that is not selected or arrives from an untrusted peer before building `scope["headers"]`; selected headers from trusted peers remain visible to the application.
 
-`h2corn` reads a forwarding header from the right, skipping hops that match
-`--trusted-peers` and taking the first address outside that set. Client-
-prepended values sit to the left of the proxy values and are ignored. A proxy
-that *appends* rather than replaces — nginx's `proxy_add_x_forwarded_for`,
-HAProxy's `option forwardfor`, Caddy's default — matches the parser's expected
-append order.
-
-nginx and Caddy emit `X-Forwarded-*` natively; HAProxy can send `Forwarded`
-with `option forwarded`. The selected fields are applied only for a peer in
-`--trusted-peers`. With `--proxy-headers` enabled, h2corn removes every
-recognized forwarding header that is not selected or does not come from a
-trusted peer before building `scope["headers"]`. Selected, consumed headers
-remain visible to the application.
-
-Removal includes underscore spellings such as `X_Forwarded_For`. Applications
-that read forwarding headers directly, including
-[Django](https://www.djangoproject.com/) with `USE_X_FORWARDED_HOST`, see only
-the selected headers from trusted peers.
-
-[`--proxy-headers`](../configuration.md#option-proxy_headers) with an empty
-`--forwarded-fields`, or an empty
-[`--trusted-peers`](../configuration.md#option-trusted_peers), is
-rejected at startup.
+When evaluating `X-Forwarded-For` or `Forwarded`, h2corn walks from the right, skipping hops in `--trusted-peers` and picking the first untrusted address. The single-edge templates below overwrite `X-Forwarded-For` with the direct client address (`$remote_addr` in nginx, `%[src]` in HAProxy) so untrusted client values are discarded at the edge. Behind a multi-hop trusted proxy chain, append instead (`proxy_add_x_forwarded_for`, `option forwardfor`, or Caddy's default) and include every upstream proxy in `--trusted-peers`.
 
 ## nginx
 
-[nginx](https://nginx.org/) supports HTTP/2 upstream from **1.29.4**. Set
-[`proxy_http_version 2`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version)
-and keep the upstream URL on `http://`, which makes that hop cleartext `h2c`.
-The deployed build must include `ngx_http_v2_module`.
+[nginx](https://nginx.org/) added `h2c` upstreams in 1.29.4 (`proxy_http_version 2` with an `http://` upstream, built with `ngx_http_v2_module`). The [1.29.4 release notes](https://blog.nginx.org/blog/nginx-open-source-1-29-3-and-1-29-4) note that initial HTTP/2 upstream support sends one request per upstream connection without multiplexing; size `keepalive` accordingly.
 
-The [NGINX 1.29.4 announcement](https://blog.nginx.org/blog/nginx-open-source-1-29-3-and-1-29-4)
-notes that its initial HTTP/2 upstream implementation does not multiplex
-requests: one upstream connection handles one request at a time. Verify
-connection reuse and concurrency on the deployed build; the `h2c` hop provides
-HTTP/2 framing, while the browser-facing hop multiplexes normally.
-
-!!! warning "WebSockets need their own HTTP/1.1 location"
-    nginx performs the HTTP/1.1 `Upgrade` handshake and does not translate it
-    into the [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) extended
-    `CONNECT` that HTTP/2 requires (see [WebSockets](websockets.md#http2-only-deployment)). An
-    HTTP/2 upstream cannot carry this handshake. Route `/ws` over HTTP/1.1 and
-    all other requests over `h2c`. HTTP/1 must remain enabled when nginx serves
-    WebSockets. For WebSockets over a pure HTTP/2 upstream, use
-    [HAProxy](#haproxy).
+nginx does not translate HTTP/1.1 WebSocket `Upgrade` into [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) extended `CONNECT`, so route WebSocket locations over HTTP/1.1 and keep h2corn HTTP/1 enabled (see [WebSockets](websockets.md#http2-only-deployment)).
 
 ```nginx title="nginx.conf (configuration template)"
 --8<-- "nginx.conf"
 ```
-
-Run h2corn with the proxy-facing settings:
 
 ```bash
 h2corn hello:app \
@@ -131,42 +65,21 @@ h2corn hello:app \
 
 ## Caddy
 
-[Caddy](https://caddyserver.com/) documents native `h2c` upstream support with
-its
-[`reverse_proxy`](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
-directive.
-
-!!! warning "Caddy WebSockets"
-    This example routes HTTP/1.1 requests carrying `Upgrade` to an HTTP/1.1
-    upstream and other requests to `h2c`. Keep h2corn HTTP/1 enabled for that
-    WebSocket route.
+[Caddy](https://caddyserver.com/) speaks `h2c` upstream via `h2c://` in [`reverse_proxy`](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy). The template splits HTTP/1.1 WebSocket `Upgrade` traffic to an HTTP/1.1 upstream; keep h2corn HTTP/1 enabled.
 
 ```caddy title="Caddyfile (configuration template)"
 --8<-- "Caddyfile"
 ```
 
-Run h2corn with the same proxy-facing flags as nginx above (adding `unix` to
-`--trusted-peers` when proxying over a Unix socket).
+Run h2corn with the same proxy flags as nginx above (add `unix` to `--trusted-peers` if using a Unix socket).
 
 ## HAProxy
 
-[HAProxy](https://www.haproxy.com/) speaks HTTP/2 upstream with
-`proto h2` and can layer PROXY protocol v2 on the same connection — see
-the [HAProxy HTTP guide](https://www.haproxy.com/documentation/haproxy-configuration-tutorials/protocol-support/http/)
-for the full directive set.
-
-HAProxy 2.4 and newer supports WebSockets over HTTP/2 using RFC 8441 extended
-`CONNECT` ([release notes](https://www.haproxy.com/blog/announcing-haproxy-2-4)).
-This example requires RFC 8441 clients. For HTTP/1.1 WebSocket clients, use a
-separate HTTP/1.1 upstream route and keep h2corn HTTP/1 enabled.
-[`--no-http1`](../configuration.md#option-http1) applies when every route uses
-HTTP/2 and the WebSocket client/proxy path supports RFC 8441.
+[HAProxy](https://www.haproxy.com/) 2.4+ speaks `h2c` upstream (`proto h2`), supports PROXY protocol v2 (`send-proxy-v2`), and supports [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) WebSockets over HTTP/2 ([release notes](https://www.haproxy.com/blog/announcing-haproxy-2-4)). The template below uses pure HTTP/2 (`--no-http1`), which requires RFC 8441 WebSocket clients; for HTTP/1.1 WebSocket clients, split WebSocket routes onto an HTTP/1.1 backend and omit `--no-http1`.
 
 ```text title="haproxy.cfg (configuration template)"
 --8<-- "haproxy.cfg"
 ```
-
-Run h2corn with the proxy-facing settings:
 
 ```bash
 h2corn hello:app \
@@ -177,9 +90,3 @@ h2corn hello:app \
   --trusted-peers 127.0.0.1,::1,unix \
   --no-http1
 ```
-
-## Other proxies
-
-Other proxies need the same h2c, forwarding-header, and WebSocket checks. If a
-proxy cannot speak h2c, HTTP/1.1 remains the alternative private-hop protocol
-and [`--no-http1`](../configuration.md#option-http1) must be omitted.

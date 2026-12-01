@@ -10,6 +10,8 @@ hooks:
   - ../tools/docs/check_frontmatter.py
   - ../tools/docs/export_markdown.py
   - ../tools/docs/build_browser.py
+  - ../tools/docs/inline_code.py
+  - ../tools/docs/typography.py
 
 theme:
   name: material
@@ -67,9 +69,9 @@ extra_css:
 # pinned copy keeps readers off a third-party CDN and keeps the site working
 # offline.
 # The docs hook copies the shared source under vendor/ into this site path.
-extra_javascript: &javascript_assets
+extra_javascript:
   - assets/javascripts/mermaid-12.2.0.min.js
-  - assets/shared/accessibility.js
+  - assets/shared/common.js
 
 extra:
   social:
@@ -105,6 +107,7 @@ plugins:
             show_source: false
             show_root_heading: true
             show_root_full_path: false
+            show_bases: false
             show_symbol_type_heading: true
             show_symbol_type_toc: true
             show_signature_annotations: true
@@ -117,8 +120,6 @@ plugins:
             heading_level: 2
             filters:
               - '!^_'
-            extensions:
-              - griffe_inherited_docstrings
 
 markdown_extensions:
   - abbr
@@ -169,7 +170,7 @@ nav:
     - Quickstart: quickstart.md
     - Migrating: migrating.md
   - Guide:
-    - Guide overview: guide/index.md
+    - guide/index.md
     - Behind a reverse proxy: guide/proxy.md
     - Direct TLS: guide/tls.md
     - Operations: guide/operations.md
@@ -192,9 +193,8 @@ nav:
         - Lifespan scope and messages: api/lifespan.md
   - Benchmarks: benchmarks.md
   - About:
-    - Python compatibility and wheels: about/compatibility.md
+    - Compatibility: about/compatibility.md
     - Support: about/support.md
-    - FAQ: about/faq.md
     - License & notices: about/license.md
 
 watch:

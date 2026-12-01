@@ -13,7 +13,7 @@ per-scope place for an application's namespaced key.
     options:
       show_signature: false
 
-::: h2corn.types.HTTPASGIVersions
+::: h2corn.types.ConnectionASGIVersions
     options:
       show_signature: false
 

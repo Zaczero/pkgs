@@ -105,3 +105,9 @@ so an application can catch one and accept a subprotocol the client *did* offer 
 Catch `ValueError` around `send()` when an application means to replace a malformed outbound message
 with a valid one. Uvicorn raises `RuntimeError` for several of these, so a handler ported from it may
 be catching the wrong type.
+
+## HTTP protocol rules
+
+- **HTTP/1.0**: unsupported; an `HTTP/1.0` request line receives `400 Bad Request`. Translate HTTP/1.0 clients at a reverse proxy.
+- **HTTP/1.1 `Host` and `CONNECT`**: every HTTP/1.1 request must carry exactly one `Host` header, including absolute-form requests and `CONNECT`. An absolute-form authority that disagrees with `Host` receives `400 Bad Request`. Valid `CONNECT` requests receive `501 Not Implemented` (HTTP/1.1 tunneling is not supported).
+- **HTTP/3**: out of scope. Terminate HTTP/3 at an edge proxy and speak `h2c` over the internal upstream hop.

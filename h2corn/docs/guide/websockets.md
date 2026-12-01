@@ -1,74 +1,22 @@
 ---
-description: WebSockets over HTTP/1.1 and over HTTP/2 (RFC 8441), the limits that apply, and what a proxy has to do.
+description: WebSockets over HTTP/1.1 (RFC 6455) and HTTP/2 (RFC 8441), limits, keep-alives, and proxy requirements.
 ---
 
 # WebSockets
 
-h2corn supports WebSockets over HTTP/1.1 and HTTP/2:
+h2corn serves WebSockets over both [RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455) (HTTP/1.1 `Upgrade`) and [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) (HTTP/2 extended `CONNECT`). Applications receive the same ASGI `websocket` scope, `receive`, and `send` interface regardless of transport; see [WebSocket scope and messages](../api/websockets.md).
 
-- Classic [RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455)
-  WebSockets over HTTP/1.1 with the `Upgrade` handshake.
-- [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441)
-  "Bootstrapping WebSockets with HTTP/2", using the extended `CONNECT`
-  method on a single HTTP/2 stream.
+## Disconnects and `send()`
 
-To the application, both look identical: a `websocket` ASGI scope, a
-`receive` callable, and a `send` callable. The transport is negotiated
-between client and server with no application code changes.
-
-## Echo application
-
-```python title="ws.py"
-from fastapi import FastAPI, WebSocket
-from starlette.websockets import WebSocketDisconnect
-
-app = FastAPI()
-
-
-@app.websocket('/ws')
-async def echo(ws: WebSocket):
-    await ws.accept()
-    try:
-        while True:
-            message = await ws.receive_text()
-            await ws.send_text(f'echo: {message}')
-    except WebSocketDisconnect:
-        pass
-```
-
-Once the peer is gone, `send()` raises
-[`SendAfterCloseError`][h2corn.SendAfterCloseError] (a subclass of `OSError`) —
-see [What `send()` raises](../asgi.md#what-send-raises).
-[Starlette](https://www.starlette.io/) and
-[FastAPI](https://fastapi.tiangolo.com/) surface that as `WebSocketDisconnect`.
-For typed message contracts, see
-[WebSocket scope and messages](../api/websockets.md).
-
-## Why the HTTP/2 transport matters
-
-On HTTP/2, each WebSocket is a stream on the shared connection rather
-than a hijacked socket. Two practical consequences:
-
-- A client can multiplex many WebSockets and ordinary HTTP requests on
-  one TCP connection, instead of opening a fresh socket per stream.
-- The proxy → app hop stays on HTTP/2 the whole time — no
-  `Upgrade`/`Connection: keep-alive` interaction with HTTP/1.1.
+Once the peer closes or the session ends, `send()` raises [`SendAfterCloseError`][h2corn.SendAfterCloseError] (subclass of `OSError`; see [What `send()` raises](../asgi.md#what-send-raises)). Frameworks such as [Starlette](https://www.starlette.io/) and [FastAPI](https://fastapi.tiangolo.com/) translate this into `WebSocketDisconnect`.
 
 ## Limits and keep-alives
 
-See [WebSocket options](../configuration.md#websocket) and
-[`Config`][h2corn.Config] for defaults and CLI flags:
+Defaults and flags live in [WebSocket configuration](../configuration.md#websocket):
 
-- [`websocket_max_message_size`](../configuration.md#option-websocket_max_message_size) caps a reassembled message, not one
-  frame: fragments are accounted as they arrive, and a compressed
-  message is measured after decompression. Set it to `none` on the CLI (or
-  `None` in Python) to remove the cap entirely.
-- [`websocket_per_message_deflate`](../configuration.md#option-websocket_per_message_deflate) controls whether the server accepts
-  the [permessage-deflate](https://datatracker.ietf.org/doc/html/rfc7692)
-  compression extension when a client offers it.
-- [`websocket_ping_interval`](../configuration.md#option-websocket_ping_interval) and [`timeout_websocket_ping`](../configuration.md#option-timeout_websocket_ping) keep idle
-  connections alive and detect dead peers. Setting `websocket_ping_interval`
-  to `none` on the CLI (or `None` in Python) disables both pings and their timeout.
+- [`websocket_max_message_size`](../configuration.md#option-websocket_max_message_size) caps the reassembled message after decompression (not individual frames); set `None` / `none` to disable.
+- [`websocket_per_message_deflate`](../configuration.md#option-websocket_per_message_deflate) negotiates [RFC 7692](https://datatracker.ietf.org/doc/html/rfc7692) `permessage-deflate` when offered by the client.
+- [`websocket_ping_interval`](../configuration.md#option-websocket_ping_interval) and [`timeout_websocket_ping`](../configuration.md#option-timeout_websocket_ping) detect dead peers; setting `websocket_ping_interval` to `None` / `none` disables both pings and the pong timeout.
 
 ## HTTP/2-only deployment
 
@@ -76,10 +24,4 @@ See [WebSocket options](../configuration.md#websocket) and
 h2corn ws:app --no-http1
 ```
 
-With [`--no-http1`](../configuration.md#option-http1), the server only accepts the HTTP/2 WebSocket
-bootstrap — the [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441)
-extended `CONNECT`. The WebSocket client and proxy path must support RFC 8441;
-HTTP/1.1 clients instead need a proxy that translates their `Upgrade` request.
-If that path is unavailable, route WebSocket upgrades over HTTP/1.1 and
-ordinary requests over `h2c`, and keep HTTP/1 enabled there. See [Behind a reverse
-proxy](proxy.md#behind-a-reverse-proxy) before dropping HTTP/1.
+With [`--no-http1`](../configuration.md#option-http1), WebSockets require [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) extended `CONNECT` end to end (or a proxy that translates HTTP/1.1 `Upgrade` to RFC 8441). Proxies that forward `Upgrade` over HTTP/1.1 (such as nginx and the split Caddy recipe) require HTTP/1 to remain enabled on h2corn; see [Behind a reverse proxy](proxy.md#behind-a-reverse-proxy).

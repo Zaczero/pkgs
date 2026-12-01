@@ -79,12 +79,10 @@ def _option_section(option: ConfigOption) -> str:
         '| --- | --- |',
         f'| **Default** | {_format_default(option.default)} |',
         f'| **Python input** | {_format_type_cell(python_input_type(option))} |',
-        '| **Python form** | Keyword-only `Config` argument |',
         f'| **Normalized value** | {_format_type_cell(stored_type(option.name))} |',
         f'| **CLI** | {_format_cli(option)} |',
         f'| **Env** | `{option.env_var}` |',
         f'| **TOML key** | `{option.name}` |',
-        '| **Precedence** | CLI > environment > TOML > default |',
     ]
     if meta.normalize.__doc__:
         rows.append(
@@ -108,19 +106,17 @@ def _intro_section() -> str:
         'description: Every h2corn server option with its CLI flag, environment variable, TOML key, default, precedence, and operational conditions.\n'
         '---\n\n'
         '# Configuration\n\n'
-        'Every server option has CLI, environment, and TOML inputs:\n\n'
-        '- a CLI flag on the `h2corn` command\n'
-        '- an `H2CORN_*` environment variable\n'
-        '- a key in a TOML config file (passed via `--config` or `H2CORN_CONFIG`)\n\n'
-        'When the same option is provided in more than one place, the order of '
-        'precedence is **CLI > environment > TOML > defaults**.\n\n'
+        'Every server option accepts CLI (`h2corn`), environment (`H2CORN_*`), '
+        'and TOML (`--config` or `H2CORN_CONFIG`) inputs with precedence '
+        '**CLI > environment > TOML > defaults**.\n\n'
         '`--host` / `--port` and `H2CORN_HOST` / `H2CORN_PORT` are shortcuts for '
-        'one TCP listener and cannot be combined with `bind`. `--config` and '
-        '`H2CORN_CONFIG` select the TOML file; command-only controls are listed '
-        'below.\n\n'
+        'one TCP listener and cannot be combined with `bind`. Command-only CLI '
+        'controls are listed [below](#command-only-cli-controls).\n\n'
         + python_constructor_description()
-        + ' The direct constructor validates and normalizes its keyword arguments; '
-        'it does not apply the CLI/environment/TOML precedence pipeline.\n\n'
+        + ' Integer and boolean fields require exact built-in `int`/`bool` values '
+        'without coercion; non-trivial conversions are noted per option. Direct '
+        'construction does not read CLI flags, environment variables, or TOML '
+        'files.\n\n'
         '## Option index\n\n'
         '<div class="option-index" markdown>\n\n'
     )
@@ -180,7 +176,7 @@ def _command_only_section() -> str:
         meaning = meanings.get(action.dest, 'Parser control; see `h2corn --help`.')
         flags = ', '.join(f'`{flag}`' for flag in action.option_strings)
         entries.extend((
-            f'### Command-only flags: {flags} {{ #command-{action.dest} }}',
+            f'### {flags} {{ #command-{action.dest} }}',
             '',
             meaning,
             '',

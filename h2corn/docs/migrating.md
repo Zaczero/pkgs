@@ -64,9 +64,9 @@ For production, configure the [proxy trust and WebSocket route](guide/proxy.md)
 or [direct TLS](guide/tls.md), and account for the complete
 [shutdown budget](guide/operations.md#shutdown-budget).
 
-## Framework compatibility {#framework-boundary}
+## Framework compatibility
 
 Any ASGI 3 callable works (including [Django](https://www.djangoproject.com/)
 `asgi:application`, [Litestar](https://litestar.dev/), and
-[Quart](https://quart.palletsprojects.com/)); see [ASGI support](asgi.md) for
+[Quart](https://quart.palletsprojects.com/)); see [ASGI surface](asgi.md) for
 extensions and server-specific behavior.

@@ -28,7 +28,7 @@ description: Deploy an ASGI application, manage workers and shutdown, use WebSoc
   and control shutdown.
 - [WebSockets](websockets.md) — application code and HTTP/1.1 or HTTP/2
   transport requirements.
-- [ASGI support](../asgi.md) — file sending, lifespan state, extensions, and
+- [ASGI surface](../asgi.md) — file sending, lifespan state, extensions, HTTP rules, and
   errors from `send()`.
 - [gRPC and Connect](grpc.md) — host generated RPC applications and configure
   native gRPC admission.

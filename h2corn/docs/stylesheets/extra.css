@@ -38,7 +38,9 @@
   transform: translate(-50%, -50%);
   width: 1400px;
   height: 800px;
-  max-width: 100vw;
+  /* 100vw includes the classic scrollbar, which would push the page 7px wide
+     and add a horizontal scrollbar; 100% tracks the content box instead. */
+  max-width: 100%;
   background: radial-gradient(
     ellipse closest-side,
     rgba(108, 31, 252, 0.08) 0%,

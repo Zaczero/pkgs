@@ -1,97 +1,37 @@
 ---
-description: Host Connect-generated ASGI applications with native gRPC and gRPC-Web on h2corn.
+description: Host Connect, native gRPC, and gRPC-Web ASGI applications on h2corn with path-scoped request policies.
 ---
 
 # gRPC and Connect
 
-h2corn hosts Connect-generated ASGI applications for the Connect protocol,
-native gRPC, and gRPC-Web. h2corn handles HTTP transport, including HTTP/2 for
-native gRPC; the ASGI application owns RPC routing, codecs, handlers, and
-status behavior.
+h2corn serves the HTTP/2 and HTTP/1.1 transport for ASGI RPC frameworks such as [Connect Python](https://pypi.org/project/connectrpc/) (Connect, native gRPC, and gRPC-Web); the ASGI application owns service routing, codecs, and RPC status handling.
 
-## Host a generated Connect application
+## Setup
 
-Requires CPython 3.11 or newer; see
-[Python compatibility and wheels](../about/compatibility.md) for platform support.
+Install `connectrpc` alongside h2corn (`uv add h2corn connectrpc` or `pip install h2corn connectrpc`), generate a Connect ASGI app per the [Connect Python guide](https://connectrpc.com/docs/python/getting-started/), and serve it directly or mount it inside Starlette or FastAPI.
 
-Install h2corn and the
-[published Connect Python package](https://pypi.org/project/connectrpc/):
+## Native gRPC admission
 
-=== "uv"
-
-    ```bash
-    uv add h2corn connectrpc
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install h2corn connectrpc
-    ```
-
-Generate a Connect ASGI application with the
-[Connect Python guide](https://connectrpc.com/docs/python/getting-started/).
-Serve that application directly or mount it in an ASGI framework such as
-[Starlette](https://www.starlette.io/) or
-[FastAPI](https://fastapi.tiangolo.com/).
-
-## Enable native gRPC
-
-Native gRPC admission is opt-in. For the CLI, pass
-[`--grpc`](../configuration.md#option-grpc):
+Native gRPC (`application/grpc` and `application/grpc+<subtype>`) is opt-in via [`--grpc`](../configuration.md#option-grpc) (or `Config(grpc=True)`):
 
 ```console title="template"
 h2corn myservice.asgi:app --grpc
 ```
 
-For embedded servers, set [`Config(grpc=True)`][h2corn.Config] on
-[`Server`][h2corn.Server] or [`serve()`][h2corn.serve]. The
-[`grpc` configuration reference](../configuration.md#option-grpc)
-lists its accepted media types and the other supported input forms.
+When disabled, native gRPC requests receive `415 Unsupported Media Type` before ASGI dispatch even if a `RequestPolicy` matches. Connect and gRPC-Web use ordinary HTTP media types and work without `--grpc`.
 
-The setting controls whether native gRPC requests reach the ASGI application;
-it does not authenticate clients or restrict network access. Use a dedicated
-listener and network policy when native gRPC should be isolated. Connect and
-gRPC-Web requests use the ordinary HTTP path and do not need this admission
-setting.
+`--grpc` controls protocol admission, not authentication; isolate internal RPC endpoints with a dedicated listener and network policy.
 
-## Example service {#try-a-native-grpc-round-trip}
+## Example service
 
-The repository's
-[Notebook service](https://github.com/Zaczero/pkgs/blob/main/h2corn/examples/grpc/app.py)
-shows a Connect service alongside an HTTP health endpoint.
-Its companion
-[roundtrip.py](https://github.com/Zaczero/pkgs/blob/main/h2corn/examples/grpc/roundtrip.py)
-demonstrates a native gRPC client call and graceful server shutdown.
+The repository's [Notebook service](https://github.com/Zaczero/pkgs/blob/main/h2corn/examples/grpc/app.py) mounts a Connect service alongside `/healthz`, and [roundtrip.py](https://github.com/Zaczero/pkgs/blob/main/h2corn/examples/grpc/roundtrip.py) runs a native gRPC client call against an embedded server.
 
 ## HTTP/2, TLS, and proxies
 
-Native gRPC uses HTTP/2. Use HTTP/2 prior knowledge (`h2c`) for cleartext
-native gRPC connections.
-For direct TLS, ALPN negotiates `h2`; any HTTP/1.1 fallback is separate and
-does not carry native gRPC. For production, terminate TLS in h2corn or at a
-reverse proxy. With a proxy, keep HTTP/2 on the proxy-to-h2corn hop over a
-private `h2c` connection. The
-[proxy guide](proxy.md) covers that trust boundary and forwarding
-headers; [Direct TLS](tls.md) covers TLS and ALPN in h2corn.
+Native gRPC requires HTTP/2 (`h2` over ALPN for [Direct TLS](tls.md), or cleartext `h2c` prior knowledge on a private upstream hop behind a [reverse proxy](proxy.md)).
 
 ## Request policies and deadlines
 
-With native gRPC enabled, unmatched gRPC requests bypass the ordinary global
-request-body size and body-idle limits. The global HTTP/2 response-stall and
-transport write limits remain active. A matching
-[`RequestPolicy`][h2corn.RequestPolicy]
-([`request_policies`](../configuration.md#option-request_policies)) overrides
-whichever of `max_request_body_size`, `timeout_request_body_idle`, and
-`h2_timeout_response_stall` it specifies; omitted (`None`) fields inherit the
-global [`Config`][h2corn.Config] value, and `0` disables that limit for
-matching paths.
+With `grpc=True`, unmatched native gRPC requests are exempt from global request-body size and body-idle limits, while [`timeout_h2_response_stall`](../configuration.md#option-timeout_h2_response_stall) and [`timeout_h2_write`](../configuration.md#option-timeout_h2_write) stay active.
 
-Connect and gRPC-Web requests remain ordinary HTTP and use the global body-size
-and body-idle limits unless a request policy matches. A body-idle timeout
-bounds gaps between request-body frames, not the overall RPC deadline. See the
-canonical entries for
-[`max-request-body-size`](../configuration.md#option-max_request_body_size),
-[`timeout-request-body-idle`](../configuration.md#option-timeout_request_body_idle),
-[`h2-timeout-response-stall`](../configuration.md#option-h2_timeout_response_stall),
-and [`h2-timeout-write`](../configuration.md#option-h2_timeout_write).
+Add [`RequestPolicy`](../api/config.md#h2corn.RequestPolicy) rules via [`request_policies`](../configuration.md#option-request_policies) to override `max_request_body_size`, `timeout_request_body_idle`, or `timeout_h2_response_stall` per exact path or `/*` subtree (`None` inherits the global `Config` value; `0` disables the limit or timer). Connect and gRPC-Web use global limits unless a rule matches. Note that [`timeout_request_body_idle`](../configuration.md#option-timeout_request_body_idle) bounds gaps between body frames, not total RPC duration; see [`max_request_body_size`](../configuration.md#option-max_request_body_size) for the global cap.

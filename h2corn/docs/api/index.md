@@ -13,7 +13,7 @@ existing event loop. Static type annotations and ASGI message contracts live in
 | Page | Use it for |
 | --- | --- |
 | [Server entrypoints](server.md) | Start a standalone server, embed one in an event loop, or catch `SendAfterCloseError`. |
-| [Configuration types](config.md) | Construct `Config`, `RequestPolicy`, and option literal types in `h2corn.types`. |
+| [Config](config.md) | Construct `Config`, `RequestPolicy`, and option literal types in `h2corn.types`. |
 | [ASGI applications and aliases](applications.md) | Annotate applications, factories, and send/receive callables from `h2corn.types`. |
 | [Scopes and extensions](scopes.md) | Work with headers, state, protocol versions, and extension metadata. |
 | [HTTP scope and messages](http.md) | Handle requests, responses, trailers, and file sending. |

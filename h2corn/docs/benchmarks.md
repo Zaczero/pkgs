@@ -6,10 +6,13 @@ hide:
 
 # Benchmarks
 
-**h2corn delivered 9.1–28× the throughput of the compared servers** in the
-one-worker HTTP/1.1 GET comparison. All serve the same
-[Starlette](https://www.starlette.io/) application over loopback; h2corn uses
-its profile-guided release wheel.
+**h2corn delivered 8.6–30× the throughput of Gunicorn, Uvicorn, and Hypercorn**
+in the direction-resolved one-worker HTTP/1.1 GET over Unix socket comparison
+(98,347 req/s median; 5.6–20× at 4 workers). In the loopback TCP one-worker
+HTTP/1.1 GET run, paired medians were 9.1–28× higher (52,978 req/s) but the
+collection was **calibration-limited** on the shared host. All stacks serve the
+same [Starlette](https://www.starlette.io/) application on standard asyncio;
+h2corn uses its profile-guided release wheel.
 
 **Connect on h2corn delivered 1.3–2.9× the throughput of
 [grpc.aio](https://grpc.io/docs/languages/python/)** across the five

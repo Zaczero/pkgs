@@ -1,133 +1,71 @@
 ---
-description: Diagnose protocol mismatches, proxy identity, startup, TLS, reload, and worker failures.
+description: Diagnose protocol mismatches, WebSocket 502s, proxy identity, bind errors, TLS, reload, and systemd failures.
 ---
 
 # Troubleshooting
 
-## Protocol mismatch
+## Protocol mismatch (`400`, `502`, reset, invalid HTTP/2 preface)
 
-A connection reset, `400`, `502`, or “invalid HTTP/2 preface” often means the
-client and listener disagree on the protocol. Compare:
+Test HTTP/1.1 vs cleartext HTTP/2 directly against the listener:
 
 ```bash
 curl --http1.1 -v http://127.0.0.1:8000/
 curl --http2-prior-knowledge -v http://127.0.0.1:8000/
 ```
 
-The first requires HTTP/1.1 to be enabled; the second sends cleartext HTTP/2.
-For TLS, use `https://` with `curl --http2`. Enable
-[`--no-http1`](../configuration.md#option-http1) only after the proxy uses h2c
-upstream. Browsers need HTTP/1.1 on a cleartext development listener.
+For direct TLS, use `curl --http2 https://...`. Omit [`--no-http1`](../configuration.md#option-http1) unless every client and proxy route uses HTTP/2.
 
-## WebSocket 502
+## WebSocket `502` behind a proxy
 
-If ordinary requests work but WebSocket upgrades fail, check the proxy's
-upstream protocol. HTTP/1.1 `Upgrade` cannot be forwarded unchanged over
-HTTP/2; that transport needs RFC 8441 extended CONNECT.
+Ordinary HTTP requests succeed but WebSocket upgrades fail: the proxy is forwarding an HTTP/1.1 `Upgrade` over an `h2c` upstream without RFC 8441 translation. Route WebSocket paths over HTTP/1.1 and keep HTTP/1 enabled on h2corn, or use an end-to-end RFC 8441 path; see [Proxy recipes](proxy.md#nginx) and [WebSockets](websockets.md#http2-only-deployment).
 
-The [nginx and Caddy recipes](proxy.md#nginx) route upgrades over
-HTTP/1.1 and ordinary requests over h2c. Keep h2corn's HTTP/1.1 support enabled
-for that split route. An HTTP/2-only WebSocket route needs RFC 8441 support in
-both the client and proxy.
+## Forwarded client identity is wrong
 
-## Forwarded identity is wrong
+The app sees the proxy IP or `http` scheme instead of the client's: verify all three flags match the upstream proxy's peer address and header dialect:
 
-If the app sees the proxy address, check all three settings:
+- [`--proxy-headers`](../configuration.md#option-proxy_headers) is enabled.
+- [`--trusted-peers`](../configuration.md#option-trusted_peers) includes the proxy's source IP/CIDR or `unix`.
+- [`--forwarded-fields`](../configuration.md#option-forwarded_fields) lists the headers sent (`for,proto,...` for `X-Forwarded-*`, or `forwarded` for RFC 7239).
 
-- [`--proxy-headers`](../configuration.md#option-proxy_headers) enables processing.
-- [`--trusted-peers`](../configuration.md#option-trusted_peers) must
-  contain the proxy's source IP or Unix-socket peer.
-- [`--forwarded-fields`](../configuration.md#option-forwarded_fields) selects
-  the fields; select `forwarded` separately for the
-  [RFC 7239](https://datatracker.ietf.org/doc/html/rfc7239) dialect.
-
-Compare the actual upstream headers and peer address with those settings.
-Do not use `*` unless every route to the listener is trusted. See
-[proxy headers](proxy.md#proxy-headers-and-proxy-protocol).
+See [Proxy headers and PROXY protocol](proxy.md#proxy-headers-and-proxy-protocol).
 
 ## Bind, UDS, or pidfile failure
 
-Check for an occupied port and incorrect directory permissions:
-
-```bash
-ss -ltnp 'sport = :8000'
-```
-
-For a Unix socket or pidfile, inspect its path and parent directory. Remove a
-stale socket only after confirming no live listener owns it.
-[`--unix-permissions`](../configuration.md#option-unix_permissions) controls the
-socket's mode, not its parent directory.
-
-An embedded [`Server`][h2corn.Server] cannot combine
-[`pidfile`](../configuration.md#option-pidfile) with `user` or `group`; use
-the CLI or [`serve()`][h2corn.serve] for pidfiles with privilege changes.
+Check for an occupied port (`ss -ltnp 'sport = :8000'`) or directory permissions. Remove a stale Unix socket only after confirming no live listener owns it; [`--unix-permissions`](../configuration.md#option-unix_permissions) sets the socket mode, not its parent directory. Embedded [`Server`][h2corn.Server] rejects combining [`pidfile`](../configuration.md#option-pidfile) with `user`/`group`; use the CLI or [`serve()`][h2corn.serve].
 
 ## Lifespan startup or shutdown failure
 
-Inspect the application's lifespan traceback. It may have rejected startup,
-failed to finish dependency initialization, or exceeded a
-[lifespan timeout](../configuration.md#option-timeout_lifespan_startup).
-`lifespan=on` requires support; `auto` allows an app to decline it.
+Run `h2corn --check-config` to separate config/TLS errors from app import or lifespan failures. Check the lifespan traceback and [`--timeout-lifespan-startup`](../configuration.md#option-timeout_lifespan_startup) / [`--timeout-lifespan-shutdown`](../configuration.md#option-timeout_lifespan_shutdown). Under `lifespan=on`, apps without lifespan support fail startup (`auto` skips it). If you raise shutdown timeouts, raise the service manager's [shutdown budget](operations.md#shutdown-budget) to match.
 
-Use `--check-config` to distinguish configuration and TLS errors from app
-import or lifespan failures. If you increase shutdown timeouts, also update
-the service manager's [stop budget](operations.md#shutdown-budget).
+## Worker crash loop or healthcheck replacement
 
-## Crash loop
-
-Start with the **first worker traceback**, not the final backoff message.
-Run your target in the foreground with `--workers 1 --log-format json
---no-access-log` under the service user.
-
-If a worker stops responding after serving successfully, inspect its
-healthcheck log and look for blocking application code.
+Inspect the **first worker traceback** (reproduce in foreground with `--workers 1 --log-format json --no-access-log` under the service user). If a running worker is repeatedly replaced on healthcheck timeout, profile for synchronous code blocking the event loop.
 
 ## TLS or ALPN failure
 
-Check the certificate and negotiated protocol on the direct TLS listener:
+Inspect the negotiated certificate and ALPN protocol:
 
 ```bash
 openssl s_client -connect 127.0.0.1:8443 -alpn h2 -servername example.com </dev/null
 ```
 
-Direct TLS requires an unencrypted PEM certificate/key pair and a TCP listener.
-Behind a TLS-terminating proxy, check the HTTPS edge and h2c upstream separately.
-`--no-http1` advertises only `h2`, so HTTP/1.1-only clients cannot connect.
+Direct TLS requires unencrypted PEM files and a TCP listener; `--no-http1` advertises `h2` only. Rotating PEM files requires a supervisor restart (see [Direct TLS](tls.md#rotation-and-restart)).
 
-Replacing PEM files requires a restart; SIGHUP does not reload them.
-See [Direct TLS](tls.md).
+## `SIGHUP` did not pick up config or TLS changes
 
-## Reload changed the wrong thing
+`SIGHUP` reloads application code only; validate changes with `--check-config` and restart the supervisor (see [What `SIGHUP` reloads](operations.md#what-sighup-reloads)).
 
-SIGHUP reloads **application code only**. TOML, environment variables, env-files,
-listeners, limits, and TLS material stay as they were at startup.
+## `uvloop` missing
 
-Validate changed configuration with `--check-config`, then restart the
-supervisor. The development `--reload` file watcher is separate from
-[rolling SIGHUP reloads](operations.md#what-sighup-reloads).
+Install `h2corn[uvloop]` in the active environment ([Installation](../installation.md#optional-uvloop-extra)) or pass [`--loop asyncio`](../configuration.md#option-loop). `--loop auto` falls back to `asyncio` automatically.
 
-## `uvloop` is missing
+## systemd unit stays in `activating`
 
-Install `h2corn[uvloop]` in the same environment as h2corn (see
-[Installation](../installation.md#optional-uvloop-extra)), or choose
-[`--loop asyncio`](../configuration.md#option-loop). `--loop auto` uses
-[uvloop](https://github.com/MagicStack/uvloop) when installed and otherwise
-uses the standard-library loop.
-Windows and some free-threaded combinations lack a usable uvloop package.
-
-## systemd notify does not become ready
-
-h2corn sends `READY=1` only after every worker is serving. Check the worker logs
-for startup failures, then inspect the unit:
+`READY=1` is sent only after every worker is serving. Inspect unit properties and logs:
 
 ```bash
 systemctl show myapp.service -p Type -p NotifyAccess -p MainPID -p SubState
 journalctl -u myapp.service -b
 ```
 
-Use `Type=notify`, `NotifyAccess=main`, and an `ExecStart` that makes h2corn the
-main process. A shell wrapper must use `exec`. The development `--reload`
-watcher is incompatible with notify mode.
-
-See the [systemd unit example](operations.md#full-systemd-unit).
-Readiness notifications do not extend `TimeoutStartSec` or `TimeoutStopSec`.
+Verify `Type=notify`, `NotifyAccess=main`, that `ExecStart` execs h2corn directly as `MainPID`, and that `--reload` is not set. See the [full systemd unit](operations.md#full-systemd-unit).

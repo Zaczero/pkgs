@@ -5,15 +5,15 @@
 <h1 align="center">h2corn</h1>
 
 <p align="center">
-  <strong>The fastest ASGI server for Python.</strong>
+  <strong>Rust speed. Python ASGI. HTTP/2 end to end.</strong>
 </p>
 
 <p align="center">
-  Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, and gRPC.
+  An ASGI server for Python built in Rust — HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
 </p>
 
 <p align="center">
-  Up to 28× the throughput of Uvicorn, Hypercorn, and Gunicorn.
+  8.6–30× the throughput of Gunicorn, Uvicorn, and Hypercorn over Unix sockets (1 worker, Starlette).
   <a href="https://h2corn.monicz.dev/benchmarks/">Explore the benchmarks</a>.
 </p>
 
@@ -34,35 +34,27 @@
 
 ---
 
-- **HTTP/2 end to end** — use `h2c` between your proxy and application.
-  HTTP/1.1 is available on the same listener when you need it.
-- **WebSockets** — HTTP/1.1 upgrades and HTTP/2 extended CONNECT (RFC 8441).
-- **Direct TLS** — TLS 1.2 and 1.3, including mutual TLS with client-certificate details exposed to the application.
-- **Operator controls** — worker management, reload, recycling, health checks, and bounded graceful shutdown.
+- **HTTP/2 end to end** — cleartext `h2c` (prior knowledge) and HTTP/1.1 on the same listener, avoiding proxy-to-app protocol downgrades.
+- **WebSockets** — RFC 6455 over HTTP/1.1 and RFC 8441 extended `CONNECT` over HTTP/2.
+- **Direct TLS** — Rustls TLS 1.2/1.3 with ALPN and mutual TLS exposed through the ASGI TLS extension.
+- **gRPC and Connect** — hosts Connect, native gRPC (`--grpc`), and gRPC-Web ASGI applications with path-scoped request policies.
+- **Supervisor** — multi-worker pool on Linux and macOS (single worker on Windows), rolling `SIGHUP` reload, live scaling, recycling, health checks, and bounded graceful shutdown.
 
 ## Install
 
-h2corn supports CPython 3.11 and newer. See
-[Installation](https://h2corn.monicz.dev/installation/) and
-[Python compatibility and wheels](https://h2corn.monicz.dev/about/compatibility/)
-for supported standard and free-threaded builds and optional extras such as
-`h2corn[uvloop]`.
+Requires CPython 3.11+ (or 3.14t+ free-threaded). See [Installation](https://h2corn.monicz.dev/installation/) and [Compatibility](https://h2corn.monicz.dev/about/compatibility/) for extras (`h2corn[uvloop]`) and wheel coverage.
 
 ```bash
-# uv
 uv add h2corn
+```
 
-# pip
+```bash
 pip install h2corn
 ```
 
-<a id="a-60-second-start"></a>
-
 ## Quickstart
 
-Run an existing ASGI application with `h2corn module:app`, or try this
-[FastAPI](https://fastapi.tiangolo.com/) application (`uv add fastapi` or
-`pip install fastapi`):
+Run any ASGI 3 callable with `h2corn module:app`, or save this [FastAPI](https://fastapi.tiangolo.com/) app (`pip install fastapi`):
 
 ```python
 # hello.py
@@ -80,54 +72,27 @@ async def index():
 h2corn hello:app
 ```
 
-Open <http://127.0.0.1:8000/>. Add `--reload` for development.
+Listens on `127.0.0.1:8000` by default; add `--reload` for local development.
 
-For production, use a TLS-terminating reverse proxy with a private `h2c`
-upstream, or [terminate TLS in h2corn](https://h2corn.monicz.dev/guide/tls/).
-HTTP/1.1 is enabled by default for compatibility. You can disable it with
-`--no-http1` when every route supports HTTP/2, including WebSocket routes,
-which require RFC 8441 support. See the
-[proxy recipes](https://h2corn.monicz.dev/guide/proxy/) for routing and
-forwarded-header configuration.
-
-## Is h2corn right for you?
-
-h2corn serves ASGI applications on Python 3.11+, including free-threaded
-CPython. Linux and macOS support the multi-worker supervisor; Windows runs a
-single worker. It can host Connect, native gRPC, and gRPC-Web through ASGI
-applications; your RPC framework owns service routing and RPC semantics. See
-the [gRPC and Connect guide](https://h2corn.monicz.dev/guide/grpc/).
-
-Moving an existing deployment? See the
-[migration guide](https://h2corn.monicz.dev/migrating/) for commands and changed defaults.
+For production, place h2corn behind a TLS-terminating reverse proxy over a private `h2c` upstream ([proxy recipes](https://h2corn.monicz.dev/guide/proxy/)) or [terminate TLS directly](https://h2corn.monicz.dev/guide/tls/). Moving from Uvicorn, Hypercorn, or Gunicorn? See [Migrating](https://h2corn.monicz.dev/migrating/).
 
 ## Benchmarks
 
-**9.1–28× the throughput** of the compared [Uvicorn](https://www.uvicorn.org/),
-[Hypercorn](https://hypercorn.readthedocs.io/), and
-[Gunicorn](https://gunicorn.org/) configurations in the one-worker HTTP/1.1 GET
-benchmark. All serve the same [Starlette](https://www.starlette.io/) application
-using standard asyncio.
+In the direction-resolved one-worker HTTP/1.1 GET over Unix socket benchmark, h2corn delivered **8.6–30× the throughput** of [Gunicorn](https://gunicorn.org/), [Uvicorn](https://www.uvicorn.org/), and [Hypercorn](https://hypercorn.readthedocs.io/) (98,347 req/s median) serving the same [Starlette](https://www.starlette.io/) application on standard asyncio.
 
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_1_worker-loopback-narrow-dark.svg">
-  <source media="(max-width: 600px)" srcset="bench/results/plots/benchmark_http_1_get_1_worker-loopback-narrow.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_1_worker-loopback-dark.svg">
-  <img src="bench/results/plots/benchmark_http_1_get_1_worker-loopback.svg" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for h2corn, Uvicorn, Hypercorn, and Gunicorn.">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_over_uds_1_worker-loopback-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="bench/results/plots/benchmark_http_1_get_over_uds_1_worker-loopback-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_over_uds_1_worker-loopback-dark.svg">
+  <img src="bench/results/plots/benchmark_http_1_get_over_uds_1_worker-loopback.svg" alt="One-worker HTTP/1.1 over Unix socket text-response comparison: request rate, latency percentiles, and sampled deployment memory for h2corn, Gunicorn, Uvicorn, and Hypercorn.">
 </picture>
 
-See [the measured environment, exact data, server configuration, and workloads](https://h2corn.monicz.dev/benchmarks/),
-including HTTP/2, streaming, WebSockets, and gRPC.
+See [Benchmarks](https://h2corn.monicz.dev/benchmarks/) for the full environment, methodology, HTTP/2, streaming, WebSockets, and gRPC comparisons.
 
 ## Support
 
-Bug reports, feature requests, and questions go in the
-[GitHub issue tracker](https://github.com/Zaczero/pkgs/issues).
+Report bugs and feature requests in the [GitHub issue tracker](https://github.com/Zaczero/pkgs/issues); report security issues through [GitHub private vulnerability reporting](https://github.com/Zaczero/pkgs/security/advisories/new). See [Support](https://h2corn.monicz.dev/about/support/) for what to include and commercial support options.
 
-For deployment review, migration help, performance audits, or prioritized
-work, commercial support is available through
-[monicz.dev](https://monicz.dev). See the
-[Support page](https://h2corn.monicz.dev/about/support/) for details.
+## License
 
-Security disclosures use GitHub's
-[private vulnerability reporting](https://github.com/Zaczero/pkgs/security/advisories/new).
+Apache-2.0 OR MIT.

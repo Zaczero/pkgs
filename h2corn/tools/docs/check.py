@@ -195,14 +195,11 @@ def check_configuration(
             option.name,
             option.env_var,
             'Python input',
-            'Python form',
             'Normalized value',
-            'Keyword-only',
             format_type(python_input_type(option)),
             format_type(stored_type(option.name)),
             *option.cli_flags,
             'TOML key',
-            'Precedence',
         ]
         if any(token not in entry for token in required):
             missing.append(f'Config field {option.name!r}: incomplete rendered entry')
