@@ -558,6 +558,34 @@ impl FunctionDescription {
         }
     }
 
+    /// Copies named positional arguments into `output` and collects remaining varargs.
+    ///
+    /// # Safety
+    /// `args` holds `nargs` valid object pointers, with the objects borrowed for `'py`
+    /// and the array valid for this call. It may be NULL if `nargs` is zero.
+    #[inline]
+    #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
+    unsafe fn handle_fastcall_positional<'py, V: VarargsHandler<'py>>(
+        &self,
+        py: Python<'py>,
+        args: *const *mut ffi::PyObject,
+        nargs: usize,
+        output: &mut [Option<PyArg<'py>>],
+    ) -> PyResult<V::Varargs> {
+        if nargs == 0 {
+            return V::handle_varargs_fastcall(py, &[], self);
+        }
+        let consumed = self.positional_parameter_names.len().min(nargs);
+        // SAFETY: the caller guarantees that both ranges contain valid borrowed
+        // references. `PyArg` and `Option<PyArg>` have pointer layout, and all
+        // pointers in the first range are non-NULL (`Some`).
+        let remaining = unsafe {
+            output[..consumed].copy_from_slice(core::slice::from_raw_parts(args.cast(), consumed));
+            core::slice::from_raw_parts(args.add(consumed).cast(), nargs - consumed)
+        };
+        V::handle_varargs_fastcall(py, remaining, self)
+    }
+
     /// Equivalent of `extract_arguments_tuple_dict` which uses the Python C-API "fastcall" convention.
     ///
     /// # Safety
@@ -587,28 +615,11 @@ impl FunctionDescription {
             num_positional_parameters + self.keyword_only_parameters.len()
         );
 
-        // Handle positional arguments
-        // Safety:
-        //  - Option<PyArg> has the same memory layout as `*mut ffi::PyObject`
-        //  - we both have the GIL and can borrow these input references for the `'py` lifetime.
-        let args: *const Option<PyArg<'py>> = args.cast();
         let positional_args_provided = nargs as usize;
-        let remaining_positional_args = if positional_args_provided == 0 {
-            &[]
-        } else {
-            debug_assert!(!args.is_null());
-            // Can consume at most the number of positional parameters in the function definition,
-            // the rest are varargs.
-            let positional_args_to_consume =
-                num_positional_parameters.min(positional_args_provided);
-            let (positional_parameters, remaining) = unsafe {
-                core::slice::from_raw_parts(args, positional_args_provided)
-                    .split_at(positional_args_to_consume)
-            };
-            output[..positional_args_to_consume].copy_from_slice(positional_parameters);
-            remaining
-        };
-        let varargs = V::handle_varargs_fastcall(py, remaining_positional_args, self)?;
+        // SAFETY: the caller guarantees `nargs` live argument pointers borrowed for 'py.
+        let varargs = unsafe {
+            self.handle_fastcall_positional::<V>(py, args, positional_args_provided, output)
+        }?;
 
         // Handle keyword arguments
         let mut varkeywords = K::Varkeywords::default();
@@ -674,22 +685,11 @@ impl FunctionDescription {
         debug_assert!(self.keyword_only_parameters.is_empty());
         debug_assert_eq!(output.len(), num_positional_parameters);
 
-        let args: *const Option<PyArg<'py>> = args.cast();
         let positional_args_provided = nargs as usize;
-        let remaining_positional_args = if positional_args_provided == 0 {
-            &[]
-        } else {
-            debug_assert!(!args.is_null());
-            let positional_args_to_consume =
-                num_positional_parameters.min(positional_args_provided);
-            let (positional_parameters, remaining) = unsafe {
-                core::slice::from_raw_parts(args, positional_args_provided)
-                    .split_at(positional_args_to_consume)
-            };
-            output[..positional_args_to_consume].copy_from_slice(positional_parameters);
-            remaining
-        };
-        let varargs = V::handle_varargs_fastcall(py, remaining_positional_args, self)?;
+        // SAFETY: the caller guarantees `nargs` live argument pointers borrowed for 'py.
+        let varargs = unsafe {
+            self.handle_fastcall_positional::<V>(py, args, positional_args_provided, output)
+        }?;
 
         if positional_args_provided < self.required_positional_parameters {
             return Err(self.missing_required_positional_arguments(output));
@@ -1016,7 +1016,7 @@ pub trait VarargsHandler<'py>: varargs_handler::Sealed {
     /// Called by `FunctionDescription::extract_arguments_fastcall` with any additional arguments.
     fn handle_varargs_fastcall(
         py: Python<'py>,
-        varargs: &[Option<PyArg<'py>>],
+        varargs: &[PyArg<'py>],
         function_description: &FunctionDescription,
     ) -> PyResult<Self::Varargs>;
     /// Called by `FunctionDescription::extract_arguments_tuple_dict` with the original tuple.
@@ -1037,7 +1037,7 @@ impl<'py> VarargsHandler<'py> for NoVarargs {
     #[inline]
     fn handle_varargs_fastcall(
         _py: Python<'py>,
-        varargs: &[Option<PyArg<'py>>],
+        varargs: &[PyArg<'py>],
         function_description: &FunctionDescription,
     ) -> PyResult<Self::Varargs> {
         let extra_arguments = varargs.len();
@@ -1072,10 +1072,10 @@ impl<'py> VarargsHandler<'py> for TupleVarargs {
     #[inline]
     fn handle_varargs_fastcall(
         py: Python<'py>,
-        varargs: &[Option<PyArg<'py>>],
+        varargs: &[PyArg<'py>],
         _function_description: &FunctionDescription,
     ) -> PyResult<Self::Varargs> {
-        PyTuple::new(py, varargs)
+        PyTuple::from_borrowed_slice(py, varargs)
     }
 
     #[inline]

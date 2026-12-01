@@ -10,6 +10,7 @@ use crate::{
     sync::PyOnceLock,
     types::{PyType, PyTypeMethods},
 };
+use core::mem::MaybeUninit;
 use core::ops::Index;
 use core::slice::SliceIndex;
 use core::str;
@@ -97,52 +98,33 @@ impl PyBytes {
             .clone()
             .try_fold(0_usize, |total, slice| total.checked_add(slice.len()))
             .ok_or_else(|| crate::exceptions::PyOverflowError::new_err("byte length overflow"))?;
-        // SAFETY: the checked length is representable by Python. The new bytes
-        // remain private until all their storage has been initialized below.
-        let bytes: Bound<'py, PyBytes> = unsafe {
-            ffi::PyBytes_FromStringAndSize(core::ptr::null(), length.try_into()?)
-                .assume_owned_or_err(py)?
-                .cast_into_unchecked()
-        };
-        // SAFETY: the constructor returned an exact bytes object. Its private
-        // payload is writable even though it has not been initialized yet.
-        let data = unsafe {
-            cfg_select! {
-                not(any(Py_LIMITED_API, PyPy, GraalPy, RustPython)) => {
-                    ffi::PyBytes_AS_STRING(bytes.as_ptr()).cast_mut()
+        // SAFETY: each checked copy writes its entire target and the callback
+        // succeeds only once the buffer is full. The allocation is private and
+        // cannot overlap the source slices, and no buffer pointer escapes.
+        unsafe {
+            Self::new_with_uninit(py, length, |mut remaining| {
+                for slice in slices {
+                    let (target, rest) =
+                        remaining.split_at_mut_checked(slice.len()).ok_or_else(|| {
+                            crate::exceptions::PyValueError::new_err(
+                                "byte slices exceeded their measured length",
+                            )
+                        })?;
+                    core::ptr::copy_nonoverlapping(
+                        slice.as_ptr(),
+                        target.as_mut_ptr().cast(),
+                        slice.len(),
+                    );
+                    remaining = rest;
                 }
-                _ => ffi::PyBytes_AsString(bytes.as_ptr()),
-            }
-        };
-        // SAFETY: the exact, private allocation contains `length` writable bytes.
-        // MaybeUninit permits its current uninitialized contents. No reference
-        // to the Python object or its storage escapes through the iterator.
-        let mut remaining = unsafe {
-            core::slice::from_raw_parts_mut(data.cast::<core::mem::MaybeUninit<u8>>(), length)
-        };
-        for slice in slices {
-            let (target, rest) = remaining.split_at_mut_checked(slice.len()).ok_or_else(|| {
-                crate::exceptions::PyValueError::new_err(
-                    "byte slices exceeded their measured length",
-                )
-            })?;
-            // SAFETY: the checked split gives exactly slice.len() writable
-            // bytes. This private allocation cannot overlap a source slice.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    slice.as_ptr(),
-                    target.as_mut_ptr().cast(),
-                    slice.len(),
-                );
-            }
-            remaining = rest;
+                if !remaining.is_empty() {
+                    return Err(crate::exceptions::PyValueError::new_err(
+                        "byte slices did not fill their measured length",
+                    ));
+                }
+                Ok(())
+            })
         }
-        if !remaining.is_empty() {
-            return Err(crate::exceptions::PyValueError::new_err(
-                "byte slices did not fill their measured length",
-            ));
-        }
-        Ok(bytes)
     }
 
     /// Creates a new Python bytestring object.
@@ -188,18 +170,65 @@ impl PyBytes {
     where
         F: FnOnce(&mut [u8]) -> PyResult<()>,
     {
+        // SAFETY: the entire buffer is initialized before we invoke the safe closure.
         unsafe {
-            let pyptr = ffi::PyBytes_FromStringAndSize(core::ptr::null(), len as ffi::Py_ssize_t);
-            // Check for an allocation error and return it
-            let pybytes = pyptr.assume_owned_or_err(py)?.cast_into_unchecked();
-            let buffer: *mut u8 = ffi::PyBytes_AsString(pyptr).cast();
-            debug_assert!(!buffer.is_null());
-            // Zero-initialise the uninitialised bytestring
-            core::ptr::write_bytes(buffer, 0u8, len);
-            // (Further) Initialise the bytestring in init
-            // If init returns an Err, pypybytearray will automatically deallocate the buffer
-            init(core::slice::from_raw_parts_mut(buffer, len)).map(|_| pybytes)
+            Self::new_with_uninit(py, len, |buffer| {
+                let ptr = buffer.as_mut_ptr().cast::<u8>();
+                core::ptr::write_bytes(ptr, 0, buffer.len());
+                init(core::slice::from_raw_parts_mut(ptr, buffer.len()))
+            })
         }
+    }
+
+    /// Creates a Python `bytes` object by initializing its final allocation in place.
+    ///
+    /// Unlike [`Self::new_with`], this does not zero-initialize the buffer before calling
+    /// `init`. A length larger than `Py_ssize_t` or a Python allocation failure is returned
+    /// as an error without calling `init`. If `init` returns an error or unwinds, the
+    /// unfinished object is discarded. `init` receives an empty slice when `len` is zero.
+    ///
+    /// # Safety
+    ///
+    /// If `init` returns `Ok(())`, every byte in the buffer must be initialized.
+    /// No access through pointers into the buffer is allowed after `init` returns.
+    #[inline]
+    pub unsafe fn new_with_uninit<F>(
+        py: Python<'_>,
+        len: usize,
+        init: F,
+    ) -> PyResult<Bound<'_, PyBytes>>
+    where
+        F: FnOnce(&mut [MaybeUninit<u8>]) -> PyResult<()>,
+    {
+        let size = ffi::Py_ssize_t::try_from(len)?;
+        // SAFETY: a NULL source requests an exact bytes object with uninitialized
+        // contents. The returned owned reference stays private until initialization.
+        let bytes = unsafe {
+            ffi::PyBytes_FromStringAndSize(core::ptr::null(), size)
+                .assume_owned_or_err(py)?
+                .cast_into_unchecked()
+        };
+        if len == 0 {
+            // CPython may return the shared empty bytes singleton.
+            init(&mut [])?;
+        } else {
+            // SAFETY: this is an exact, private bytes object with `len` writable bytes.
+            let data = unsafe {
+                cfg_select! {
+                    not(any(Py_LIMITED_API, PyPy, GraalPy, RustPython)) => {
+                        ffi::PyBytes_AS_STRING(bytes.as_ptr()).cast_mut()
+                    }
+                    _ => ffi::PyBytes_AsString(bytes.as_ptr()),
+                }
+            };
+            if data.is_null() {
+                return Err(crate::PyErr::fetch(py));
+            }
+            // SAFETY: the private allocation is exclusively borrowed for the
+            // callback. MaybeUninit permits its current uninitialized contents.
+            init(unsafe { core::slice::from_raw_parts_mut(data.cast(), len) })?;
+        }
+        Ok(bytes)
     }
 
     /// Creates a new Python `bytes` object using a writer closure.
@@ -478,6 +507,56 @@ mod tests {
             let py_bytes = PyBytes::new_with(py, 10, |_b: &mut [u8]| Ok(()))?;
             let bytes: &[u8] = py_bytes.extract()?;
             assert_eq!(bytes, &[0; 10]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_bytes_new_with_uninit() -> super::PyResult<()> {
+        Python::attach(|py| {
+            // SAFETY: the loop writes all three slots and no pointer escapes.
+            let bytes = unsafe {
+                PyBytes::new_with_uninit(py, 3, |buffer| {
+                    for (slot, byte) in buffer.iter_mut().zip(*b"abc") {
+                        slot.write(byte);
+                    }
+                    Ok(())
+                })?
+            };
+            assert_eq!(bytes.as_bytes(), b"abc");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_bytes_new_with_uninit_error() {
+        Python::attach(|py| {
+            // SAFETY: the closure returns an error, so no bytes are published.
+            let err = unsafe {
+                PyBytes::new_with_uninit(py, 3, |buffer| {
+                    buffer[0].write(b'a');
+                    Err(crate::exceptions::PyValueError::new_err("stopped early"))
+                })
+            }
+            .unwrap_err();
+            assert!(err.is_instance_of::<crate::exceptions::PyValueError>(py));
+        });
+    }
+
+    #[test]
+    fn test_bytes_new_with_uninit_empty() -> super::PyResult<()> {
+        Python::attach(|py| {
+            let mut called = false;
+            // SAFETY: there are no bytes to initialize and no pointer escapes.
+            let bytes = unsafe {
+                PyBytes::new_with_uninit(py, 0, |buffer| {
+                    assert!(buffer.is_empty());
+                    called = true;
+                    Ok(())
+                })?
+            };
+            assert!(called);
+            assert!(bytes.as_bytes().is_empty());
             Ok(())
         })
     }

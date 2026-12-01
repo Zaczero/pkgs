@@ -43,6 +43,6 @@ extern_libpython! {
     ) -> *mut PyObject;
     #[cfg_attr(all(PyPy, not(Py_3_12)), link_name = "PyPyTuple_Pack")]
     pub fn PyTuple_Pack(arg1: Py_ssize_t, ...) -> *mut PyObject;
-    #[cfg(any(all(Py_3_15, not(Py_LIMITED_API)), RustPython))]
+    #[cfg(any(all(Py_3_15, not(any(Py_LIMITED_API, PyPy, GraalPy))), RustPython))]
     pub fn PyTuple_FromArray(array: *const *mut PyObject, size: Py_ssize_t) -> *mut PyObject;
 }

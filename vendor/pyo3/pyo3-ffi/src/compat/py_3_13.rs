@@ -189,19 +189,39 @@ compat_function!(
         name: *mut crate::PyObject,
         result: *mut *mut crate::PyObject,
     ) -> core::ffi::c_int {
-        use crate::{PyErr_Clear, PyErr_ExceptionMatches, PyExc_AttributeError, PyObject_GetAttr};
+        #[cfg(all(Py_3_11, not(any(Py_3_13, Py_LIMITED_API, PyPy, GraalPy, RustPython))))]
+        {
+            extern_libpython! {
+                fn _PyObject_LookupAttr(
+                    obj: *mut crate::PyObject,
+                    name: *mut crate::PyObject,
+                    result: *mut *mut crate::PyObject,
+                ) -> core::ffi::c_int;
+            }
+            // SAFETY: the caller supplies live inputs and a writable output slot.
+            // LookupAttr has the same 1/0/-1 and new-reference contract.
+            unsafe { _PyObject_LookupAttr(obj, name, result) }
+        }
 
-        let attr = PyObject_GetAttr(obj, name);
-        if !attr.is_null() {
-            *result = attr;
-            return 1; // found
+        #[cfg(any(not(Py_3_11), Py_3_13, Py_LIMITED_API, PyPy, GraalPy, RustPython))]
+        {
+            use crate::{PyErr_Clear, PyErr_ExceptionMatches, PyExc_AttributeError, PyObject_GetAttr};
+
+            // SAFETY: the caller supplies live inputs and a writable output slot.
+            unsafe {
+                let attr = PyObject_GetAttr(obj, name);
+                if !attr.is_null() {
+                    *result = attr;
+                    return 1; // found
+                }
+                *result = core::ptr::null_mut();
+                if PyErr_ExceptionMatches(PyExc_AttributeError) != 0 {
+                    PyErr_Clear();
+                    return 0; // not found
+                }
+                -1 // other error
+            }
         }
-        *result = core::ptr::null_mut();
-        if PyErr_ExceptionMatches(PyExc_AttributeError) != 0 {
-            PyErr_Clear();
-            return 0; // not found
-        }
-        -1 // other error
     }
 );
 
@@ -211,8 +231,12 @@ compat_function!(
     #[inline]
     pub unsafe fn PyObject_HasAttrWithError(obj: *mut crate::PyObject, attr_name: *mut crate::PyObject) -> core::ffi::c_int {
         let mut res: *mut crate::PyObject = core::ptr::null_mut();
-        let rc = crate::compat::PyObject_GetOptionalAttr(obj, attr_name, &mut res);
-        crate::Py_XDECREF(res);
-        rc
+        // SAFETY: the caller supplies live inputs. The result is either NULL
+        // or a new reference which we do not need to retain.
+        unsafe {
+            let rc = crate::compat::PyObject_GetOptionalAttr(obj, attr_name, &raw mut res);
+            crate::Py_XDECREF(res);
+            rc
+        }
     }
 );

@@ -95,13 +95,22 @@ impl Pump {
         // add_reader captures its caller's context. A loop-long registration must not
         // retain the credentials or other context variables of the first operation.
         let py = lp.py();
-        py.import("contextvars")?
-            .getattr("Context")?
-            .call0()?
-            .call_method1(
-                intern!(py, "run"),
-                (lp.getattr(intern!(py, "add_reader"))?, fd, drain),
-            )?;
+        let context = cfg_select! {
+            not(any(Py_LIMITED_API, PyPy, GraalPy, RustPython)) => {{
+                use crate::ffi_ptr_ext::FfiPtrExt as _;
+                // SAFETY: the thread is attached and PyContext_New returns a new
+                // reference to an empty context or NULL on error.
+                unsafe { crate::ffi::PyContext_New().assume_owned_or_err(py)? }
+            }}
+            _ => {{
+                static CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+                CONTEXT.import(py, "contextvars", "Context")?.call0()?
+            }}
+        };
+        context.call_method1(
+            intern!(py, "run"),
+            (lp.getattr(intern!(py, "add_reader"))?, fd, drain),
+        )?;
         Ok(pump)
     }
     pub(super) fn push(&self, target: LoopAndFuture) {

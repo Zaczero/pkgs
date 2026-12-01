@@ -2,7 +2,7 @@
 
 use crate::ffi_ptr_ext::FfiPtrExt as _;
 use crate::types::{PyAnyMethods as _, PyDict, PyString, PyTuple};
-use crate::{Borrowed, Bound, IntoPyObjectExt as _, Py, PyAny, PyResult, ffi};
+use crate::{Borrowed, Bound, Py, PyAny, PyResult, ffi};
 
 pub(crate) mod private {
     use super::*;
@@ -78,23 +78,42 @@ pub trait PyCallArgs<'py>: Sized + private::Sealed {
 }
 
 impl<'py> PyCallArgs<'py> for () {
+    #[inline]
     fn call(
         self,
         function: Borrowed<'_, 'py, PyAny>,
         kwargs: Borrowed<'_, 'py, PyDict>,
-        token: private::Token,
+        _token: private::Token,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let args = self.into_pyobject_or_pyerr(function.py())?;
-        args.call(function, kwargs, token)
+        #[cfg(not(any(Py_LIMITED_API, PyPy, GraalPy, RustPython)))]
+        // SAFETY: function and kwargs are live, and NULL is allowed for
+        // the positional argument array when there are zero positional args.
+        unsafe {
+            ffi::PyObject_VectorcallDict(function.as_ptr(), core::ptr::null(), 0, kwargs.as_ptr())
+                .assume_owned_or_err(function.py())
+        }
+
+        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, RustPython))]
+        PyTuple::empty(function.py()).call(function, kwargs, _token)
     }
 
+    #[inline]
     fn call_positional(
         self,
         function: Borrowed<'_, 'py, PyAny>,
-        token: private::Token,
+        _: private::Token,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let args = self.into_pyobject_or_pyerr(function.py())?;
-        args.call_positional(function, token)
+        function.call0()
+    }
+
+    #[inline]
+    fn call_method_positional(
+        self,
+        object: Borrowed<'_, 'py, PyAny>,
+        method_name: Borrowed<'_, 'py, PyString>,
+        _: private::Token,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        object.call_method0(method_name)
     }
 }
 
@@ -235,6 +254,48 @@ mod tests {
         kwargs: Option<Py<PyDict>>,
     ) -> (Py<PyTuple>, Option<Py<PyDict>>) {
         (args, kwargs)
+    }
+
+    #[test]
+    fn test_call_empty_arguments() {
+        use crate::{
+            Python, intern,
+            types::{IntoPyDict, PyAnyMethods},
+        };
+
+        Python::attach(|py| {
+            let f = py.eval(c"lambda *, value=0: value", None, None).unwrap();
+            assert_eq!(f.call1(()).unwrap().extract::<i32>().unwrap(), 0);
+            let kwargs = [("value", 7)].into_py_dict(py).unwrap();
+            assert_eq!(
+                f.call((), Some(&kwargs)).unwrap().extract::<i32>().unwrap(),
+                7
+            );
+
+            let receiver = py
+                .eval(
+                    c"type('Receiver', (), {'f': lambda self: 42, 'bound': [].__len__})()",
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                receiver
+                    .call_method1(intern!(py, "f"), ())
+                    .unwrap()
+                    .extract::<i32>()
+                    .unwrap(),
+                42
+            );
+            assert_eq!(
+                receiver
+                    .call_method1(intern!(py, "bound"), ())
+                    .unwrap()
+                    .extract::<i32>()
+                    .unwrap(),
+                0
+            );
+        });
     }
 
     #[test]

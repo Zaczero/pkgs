@@ -7,6 +7,8 @@ use core::ffi::c_int;
 use crate::PyObject;
 #[cfg(not(GraalPy))]
 use crate::object::*;
+#[cfg(all(Py_GIL_DISABLED, not(any(PyPy, GraalPy, RustPython))))]
+use crate::pyatomic::_Py_atomic_load_ssize_relaxed;
 #[cfg(not(any(PyPy, GraalPy)))]
 use crate::pyport::Py_ssize_t;
 #[cfg(Py_3_15)]
@@ -99,7 +101,27 @@ extern_libpython! {
     */
 }
 
-// skipped PyDict_GET_SIZE
+/// Returns the current number of entries in a Python dictionary.
+///
+/// # Safety
+/// `op` must be a live dict or dict subclass, and the calling thread must be attached.
+#[inline]
+#[cfg(not(any(PyPy, GraalPy, RustPython)))]
+pub unsafe fn PyDict_GET_SIZE(op: *mut PyObject) -> Py_ssize_t {
+    let dict = op.cast::<PyDictObject>();
+    // SAFETY: the caller guarantees a live dict. CPython stores `ma_used`
+    // immediately after the object header and accesses it atomically without the GIL.
+    unsafe {
+        #[cfg(Py_GIL_DISABLED)]
+        {
+            _Py_atomic_load_ssize_relaxed(&raw const (*dict).ma_used)
+        }
+        #[cfg(not(Py_GIL_DISABLED))]
+        {
+            (*dict).ma_used
+        }
+    }
+}
 
 extern_libpython! {
     #[cfg(Py_3_13)]

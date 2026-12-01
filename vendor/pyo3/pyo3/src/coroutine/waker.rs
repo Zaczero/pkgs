@@ -27,7 +27,7 @@ impl LoopAndFuture {
             Ok(module.getattr("get_running_loop")?.into())
         };
         let event_loop = GET_RUNNING_LOOP.get_or_try_init(py, import)?.call0(py)?;
-        let future = event_loop.call_method0(py, "create_future")?;
+        let future = event_loop.call_method0(py, intern!(py, "create_future"))?;
         Ok(Self { event_loop, future })
     }
 

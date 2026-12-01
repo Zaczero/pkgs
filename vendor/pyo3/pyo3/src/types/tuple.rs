@@ -230,6 +230,28 @@ pyobject_native_type_core!(
 );
 
 impl PyTuple {
+    /// Copies references from a slice of borrowed arguments into a new tuple.
+    #[inline]
+    pub(crate) fn from_borrowed_slice<'py>(
+        py: Python<'py>,
+        elements: &[Borrowed<'_, 'py, PyAny>],
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        cfg_select! {
+            all(Py_3_15, not(any(Py_LIMITED_API, PyPy, GraalPy, RustPython))) => {{
+                let len = Py_ssize_t::try_from(elements.len())?;
+                // SAFETY: Borrowed<PyAny> is represented by a non-NULL object
+                // pointer. PyTuple_FromArray reads `len` pointers and retains
+                // its own references to the objects, without modifying the slice.
+                unsafe {
+                    Ok(ffi::PyTuple_FromArray(elements.as_ptr().cast(), len)
+                        .assume_owned_or_err(py)?
+                        .cast_into_unchecked())
+                }
+            }}
+            _ => PyTuple::new(py, elements.iter().copied()),
+        }
+    }
+
     /// Constructs a new tuple with the given elements.
     ///
     /// If you want to create a [`PyTuple`] with elements of different or unknown types, create a Rust

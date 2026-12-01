@@ -1124,7 +1124,8 @@ impl<'py> PyAnyMethods<'py> for Bound<'py, PyAny> {
         N: IntoPyObject<'py, Target = PyString>,
     {
         let py = self.py();
-        let name = name.into_pyobject_or_pyerr(py)?.into_bound();
+        let name = name.into_pyobject_or_pyerr(py)?;
+        // SAFETY: the receiver and method name are live for the call.
         unsafe {
             ffi::compat::PyObject_CallMethodNoArgs(self.as_ptr(), name.as_ptr())
                 .assume_owned_or_err(py)
