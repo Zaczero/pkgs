@@ -59,6 +59,8 @@ def main() -> int:
                 'tool',
                 'run',
                 f'pyright=={PYRIGHT_VERSION}',
+                '--project',
+                'pyproject.toml',
                 '--pythonpath',
                 python,
             ]

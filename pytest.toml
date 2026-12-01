@@ -2,6 +2,8 @@
 minversion = "9.1"
 strict = true
 testpaths = ["tests"]
+# Retain temporary test data for failures, not for successful runs.
+tmp_path_retention_policy = "failed"
 # Keep ordinary build/cache exclusions alongside the separately executed typing fixtures.
 norecursedirs = [
   "*.egg",

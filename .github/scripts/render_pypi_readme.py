@@ -8,11 +8,13 @@ from urllib.parse import urljoin
 ABSOLUTE_TARGET = ('http://', 'https://', 'mailto:', '#', '/')
 
 MARKDOWN_TARGET = re.compile(r'(!?\[[^\]]*\]\()([^)]+)(\))')
-# PyPI keeps HTML blocks when it renders the description, so a relative `src`
-# or `href` there 404s exactly as a relative markdown target does. Both header
-# blocks are centered HTML, which GitHub-flavored Markdown cannot express, so
-# this is the only form the logo and badge markup can take.
-HTML_TARGET = re.compile(r'(<[a-zA-Z][^>]*?\s(?:src|href)\s*=\s*)(["\'])([^"\']*)\2')
+# PyPI keeps HTML blocks when it renders the description, so a relative `src`,
+# `srcset`, or `href` there 404s exactly as a relative markdown target does.
+# Both header blocks are centered HTML, which GitHub-flavored Markdown cannot
+# express, so this is the only form the logo and badge markup can take.
+HTML_TARGET = re.compile(
+    r'(<[a-zA-Z][^>]*?\s(?P<attr>src|srcset|href)\s*=\s*)(["\'])([^"\']*)\3'
+)
 # A fenced block shows markup rather than using it. Rewriting a path inside one
 # corrupts the example it exists to document.
 CODE_FENCE = re.compile(
@@ -25,13 +27,30 @@ def absolutize(target: str, base: str) -> str:
     return target if target.startswith(ABSOLUTE_TARGET) else urljoin(base, target)
 
 
+def absolutize_srcset(value: str, base: str) -> str:
+    candidates: list[str] = []
+    for raw in value.split(','):
+        entry = raw.strip()
+        if not entry:
+            continue
+        url, *rest = entry.split(None, 1)
+        rewritten = absolutize(url, base)
+        candidates.append(f'{rewritten} {rest[0]}' if rest else rewritten)
+    return ', '.join(candidates)
+
+
 def render(text: str, base: str) -> str:
     def rewrite(chunk: str) -> str:
         chunk = MARKDOWN_TARGET.sub(
             lambda m: f'{m[1]}{absolutize(m[2], base)}{m[3]}', chunk
         )
         return HTML_TARGET.sub(
-            lambda m: f'{m[1]}{m[2]}{absolutize(m[3], base)}{m[2]}', chunk
+            lambda m: (
+                f'{m[1]}{m[3]}'
+                f'{(absolutize_srcset if m["attr"] == "srcset" else absolutize)(m[4], base)}'
+                f'{m[3]}'
+            ),
+            chunk,
         )
 
     rendered = []

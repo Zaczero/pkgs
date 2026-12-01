@@ -1,0 +1,12 @@
+# Type-check repository tools from the root and package code from each package directory.
+[tool.pyright]
+include = ["tools", ".github/scripts"]
+extraPaths = [".github/scripts", "tools", "tools/docs"]
+pythonVersion = "3.11"
+pythonPlatform = "All"
+
+[[tool.pyright.executionEnvironments]]
+root = "tools/docs"
+extraPaths = ["tools/docs"]
+reportMissingImports = "none"
+reportMissingModuleSource = "none"

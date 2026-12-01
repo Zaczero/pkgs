@@ -33,10 +33,10 @@ IGNORED_PATHS = re.compile(
     r'|^tools/benchmark\.py$'
     r'|^[^/]+/tools/(?:benchmark_report\.py|wasm\.ts|check\.py)$'
     r'|^[^/]+/tests/(?:test_public_docs\.py|tooling/)'
-    r'|^(?:ruff\.toml|rustfmt\.toml|shell\.nix|package\.json|bun\.lock|tsconfig\.json|pyrightconfig\.json)$'
+    r'|^(?:ruff\.toml|rustfmt\.toml|shell\.nix|package\.json|bun\.lock|tsconfig\.json|pyproject\.toml)$'
 )
 TOOLING_PATHS = re.compile(
-    r'^(?:\.github/|tools/|package\.json$|bun\.lock$|tsconfig\.json$|pyrightconfig\.json$|ruff\.toml$|shell\.nix$)'
+    r'^(?:\.github/|tools/|package\.json$|bun\.lock$|tsconfig\.json$|pyproject\.toml$|ruff\.toml$|shell\.nix$)'
     r'|^(?:[^/]+/)?(?:docs|overrides)/'
     r'|^(?:[^/]+/)?tools/docs/'
     r'|^[^/]+/properdocs\.yml$'

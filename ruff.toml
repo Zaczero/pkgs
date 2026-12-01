@@ -141,6 +141,7 @@ ban-relative-imports = "all"
 allow-dunder-method-names = [
   "__arrow_array__",
   "__arrow_c_array__",
+  "__arrow_c_schema__",
   "__arrow_c_stream__",
   "__arrow_ext_deserialize__",
   "__arrow_ext_serialize__",
