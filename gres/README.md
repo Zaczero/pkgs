@@ -16,7 +16,7 @@
 
 <p align="center">
   <!-- --8<-- [start:pooled-summary] -->
-  Local PostgreSQL 19: 6,339 committed 2-statement write transactions/s (16 pooled tasks).
+  Up to <strong>3.1× pooled throughput</strong> and <strong>2.5× faster COPY</strong> than asyncpg and Psycopg.
   <!-- --8<-- [end:pooled-summary] -->
   <a href="https://gres.monicz.dev/benchmarks/">Explore the benchmarks</a>.
 </p>

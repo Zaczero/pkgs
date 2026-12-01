@@ -1,17 +1,17 @@
 /* Graphs share typography and driver identity; each measurement has its own geometry. */
-article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale) {
+article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix) {
   --bench-ink: #4841a6;
   --bench-peer: #596c7d;
   --bench-rule: var(--md-default-fg-color--lightest);
 }
 /* Align figures in charts and tables only: Inter's tabular forms also widen the hyphen,
    which would space out prose such as "single-read". */
-article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale)
+article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   :is(.bench-rate, .bench-cost, .bench-lat, .bench-scale, td) {
   font-variant-numeric: tabular-nums;
 }
 [data-md-color-scheme="slate"]
-  article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale) {
+  article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix) {
   --bench-ink: #b2acff;
   --bench-peer: #b2c3cf;
 }
@@ -286,12 +286,197 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale)
 .bench-lat > div > span:first-child {
   white-space: nowrap;
 }
+.md-typeset table.bench-matrix {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.9rem 0 1.35rem;
+  border-block: 1px solid var(--bench-rule);
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+.md-typeset table.bench-matrix thead th {
+  padding: 0.55rem 0.75rem;
+  font-size: 0.69rem;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--md-default-fg-color--light);
+  border-bottom: 1px solid var(--bench-rule);
+  text-align: start;
+  white-space: nowrap;
+}
+.md-typeset table.bench-matrix thead th:nth-child(2) {
+  color: var(--bench-ink);
+}
+.md-typeset table.bench-matrix tbody tr {
+  border-bottom: 1px solid var(--bench-rule);
+}
+.md-typeset table.bench-matrix tbody tr:last-child {
+  border-bottom: 0;
+}
+.md-typeset table.bench-matrix tbody th,
+.md-typeset table.bench-matrix tbody td {
+  padding: 0.72rem 0.75rem;
+  vertical-align: top;
+  min-width: 0;
+}
+.md-typeset table.bench-matrix thead th:first-child,
+.md-typeset table.bench-matrix tbody th {
+  padding-inline-start: 0;
+}
+.md-typeset table.bench-matrix thead th:last-child,
+.md-typeset table.bench-matrix tbody td:last-child {
+  padding-inline-end: 0;
+}
+.md-typeset table.bench-matrix tbody th {
+  width: 38%;
+  font-weight: 400;
+  text-align: start;
+}
+.md-typeset table.bench-matrix tbody td {
+  width: 20.66%;
+}
+.bench-matrix-label {
+  display: block;
+  font-weight: 620;
+  color: var(--md-default-fg-color);
+}
+.bench-matrix-detail {
+  display: block;
+  margin-top: 0.14rem;
+  font-size: 0.7rem;
+  color: var(--md-default-fg-color--light);
+}
+.bench-matrix-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.bench-matrix-val {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.bench-cell-gres .bench-matrix-val {
+  font-weight: 700;
+  color: var(--bench-ink);
+}
+.bench-badge {
+  display: inline-block;
+  margin-top: 0.38rem;
+  padding: 0.08rem 0.44rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.bench-badge.faster {
+  color: var(--bench-ink);
+  background: color-mix(in srgb, var(--bench-ink) 12%, transparent);
+}
+.bench-badge.mixed,
+.bench-badge.neutral {
+  color: var(--md-default-fg-color--light);
+  background: color-mix(in srgb, var(--md-default-fg-color) 8%, transparent);
+}
+.bench-badge.slower {
+  color: #b45309;
+  background: color-mix(in srgb, #b45309 12%, transparent);
+}
+[data-md-color-scheme="slate"] .bench-badge.slower {
+  color: #fbbf24;
+  background: color-mix(in srgb, #fbbf24 14%, transparent);
+}
+.bench-matrix-track {
+  display: block;
+  width: 100%;
+  height: 0.34rem;
+  margin-top: 0.38rem;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--md-default-fg-color) 8%, transparent);
+  overflow: hidden;
+}
+.bench-matrix-track i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+}
+.bench-matrix-track i.gres {
+  background: var(--bench-ink);
+}
+.bench-matrix-track i.peer {
+  background: var(--bench-peer);
+  opacity: 0.72;
+}
 @media (max-width: 42em) {
   .bench-cost-layout {
     grid-template-columns: 1fr;
   }
   .bench-cost-layout svg {
     margin: auto;
+  }
+  .md-typeset table.bench-matrix,
+  .md-typeset table.bench-matrix tbody {
+    display: block;
+    width: 100%;
+  }
+  .md-typeset table.bench-matrix thead {
+    display: none;
+  }
+  .md-typeset table.bench-matrix tbody tr {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.38rem;
+    padding: 0.7rem 0;
+  }
+  .md-typeset table.bench-matrix tbody th {
+    width: auto;
+    padding: 0 0 0.15rem;
+  }
+  .md-typeset table.bench-matrix tbody td {
+    display: grid;
+    grid-template-columns: 4.2rem minmax(0, 1fr) 4.4rem;
+    align-items: center;
+    column-gap: 0.55rem;
+    width: auto;
+    padding: 0;
+  }
+  .md-typeset table.bench-matrix tbody td::before {
+    display: block;
+    margin: 0;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--md-default-fg-color);
+  }
+  .md-typeset table.bench-matrix tbody td:nth-of-type(1)::before {
+    content: "Gres";
+    color: var(--bench-ink);
+    font-weight: 700;
+  }
+  .md-typeset table.bench-matrix tbody td:nth-of-type(2)::before {
+    content: "asyncpg";
+  }
+  .md-typeset table.bench-matrix tbody td:nth-of-type(3)::before {
+    content: "Psycopg";
+  }
+  .md-typeset table.bench-matrix tbody td .bench-matrix-track {
+    grid-column: 2;
+    grid-row: 1;
+    margin-top: 0;
+  }
+  .md-typeset table.bench-matrix tbody td .bench-matrix-head {
+    grid-column: 3;
+    grid-row: 1;
+    justify-content: flex-end;
+  }
+  .md-typeset table.bench-matrix tbody td .bench-badge {
+    grid-column: 2 / -1;
+    grid-row: 2;
+    justify-self: start;
+    margin: 0.22rem 0 0.12rem;
   }
 }
 @media (forced-colors: active) {
@@ -304,6 +489,11 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale)
   .bench-track i,
   .bench-lat-track i {
     border-top: 0.35rem solid CanvasText;
+  }
+  .bench-matrix-track i {
+    background: CanvasText;
+    opacity: 1;
+    forced-color-adjust: none;
   }
   .bench-point {
     color: CanvasText;

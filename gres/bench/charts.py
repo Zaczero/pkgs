@@ -32,6 +32,18 @@ LABELS = {
     'spatial-export': '8,192 points as EWKB',
     'geoarrow': '8,192 points as GeoArrow',
 }
+DETAILS = {
+    'reservation-direct': '128 committed writes · 16 pooled tasks',
+    'reservation-pgbouncer': '128 committed writes · transaction mode',
+    'lookup': '128 typed dataclass rows · parsed JSONB',
+    'uuid-lookup': '128 typed rows · UUID key & JSONB',
+    'prepared-lookup': '128 typed rows · explicitly prepared',
+    'uncached-lookup': '128 typed rows · automatic reuse disabled',
+    'repeated-insert': '2,048 parameterized inserts · 1 transaction',
+    'row-copy': '8,192 Python rows · binary COPY & commit',
+    'spatial-export': '8,192 nullable points · ST_AsEWKB tuples',
+    'geoarrow': '8,192 nullable points · Arrow batches',
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +114,84 @@ def _table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]:
         '| ' + ' | '.join(headers) + ' |',
         '| --- |' + ' ---: |' * (len(headers) - 1),
         *('| ' + ' | '.join(row) + ' |' for row in rows),
+        '',
+    ]
+
+
+def _format_num(value: float) -> str:
+    return f'{value:.1f}' if value >= 1.95 else f'{value:.2f}'
+
+
+def _row_badge(contrasts: Sequence[Contrast]) -> tuple[str, str]:
+    faster = [c for c in contrasts if c.interval[0] > 1]
+    slower = [c for c in contrasts if c.interval[1] < 1]
+    if len(faster) == len(contrasts) and faster:
+        lo = min(c.speedup for c in faster)
+        hi = max(c.speedup for c in faster)
+        lo_s, hi_s = _format_num(lo), _format_num(hi)
+        if lo_s == hi_s:
+            return 'faster', f'{hi_s}\u00d7 faster'
+        return 'faster', f'up to {hi_s}\u00d7 faster'
+    if faster and not slower:
+        best = max(faster, key=lambda c: c.speedup)
+        return 'faster', f'{_format_num(best.speedup)}\u00d7 vs {NAMES[best.peer]}'
+    if faster and slower:
+        best = max(faster, key=lambda c: c.speedup)
+        return 'mixed', f'{_format_num(best.speedup)}\u00d7 vs {NAMES[best.peer]}'
+    if len(slower) == len(contrasts) and slower:
+        return 'slower', 'slower'
+    return 'neutral', 'similar'
+
+
+def _matrix(label_header: str, cases: Sequence[Case]) -> list[str]:
+    """Render a scannable comparison table-chart with inline relative bars and speedup badges."""
+    places = _places([v for c in cases for v in _typical(c).values()])
+    rows = []
+    for case in cases:
+        typical = _typical(case)
+        ceiling = max(typical.values())
+        uncertain = {
+            r.peer for r in case.contrasts if r.interval[0] <= 1 <= r.interval[1]
+        }
+        tone, badge = _row_badge(case.contrasts)
+        detail = DETAILS.get(case.key, '')
+        detail_html = (
+            f'<small class="bench-matrix-detail">{detail}</small>' if detail else ''
+        )
+        cells = []
+        for driver, value in typical.items():
+            width = 100.0 * value / ceiling if ceiling else 0.0
+            dagger = ' †' if driver in uncertain else ''
+            value_html = f'<span class="bench-matrix-val">{_fixed(value, places)} ms{dagger}</span>'
+            badge_html = (
+                f'<span class="bench-badge {tone}">{badge}</span>'
+                if driver == 'gres'
+                else ''
+            )
+            bar_cls = 'gres' if driver == 'gres' else 'peer'
+            bar_html = (
+                '<span class="bench-matrix-track" aria-hidden="true">'
+                f'<i class="{bar_cls}" style="width:{width:.2f}%"></i>'
+                '</span>'
+            )
+            cells.append(
+                f'<td class="bench-cell-{bar_cls}">'
+                f'<span class="bench-matrix-head">{value_html}</span>'
+                f'{bar_html}{badge_html}</td>'
+            )
+        rows.append(
+            f'<tr class="bench-row-{tone}">'
+            f'<th scope="row"><span class="bench-matrix-label">{case.label}</span>{detail_html}</th>'
+            + ''.join(cells)
+            + '</tr>'
+        )
+    return [
+        '<table class="bench-matrix">',
+        f'<thead><tr><th scope="col">{label_header}</th><th scope="col">Gres</th><th scope="col">asyncpg</th><th scope="col">Psycopg</th></tr></thead>',
+        '<tbody>',
+        *rows,
+        '</tbody>',
+        '</table>',
         '',
     ]
 
@@ -385,23 +475,10 @@ def _fragment(
         present = [by_key[key] for key in keys if key in by_key]
         if not present:
             continue
-        places = _places([v for c in present for v in _typical(c).values()])
-        rows = []
-        for c in present:
-            uncertain = {
-                r.peer for r in c.contrasts if r.interval[0] <= 1 <= r.interval[1]
-            }
-            rows.append([
-                c.label,
-                *[
-                    _fixed(v, places) + (' †' if d in uncertain else '')
-                    for d, v in _typical(c).items()
-                ],
-            ])
         lines += [
             f'### {title} {{#{anchor}}}',
             '',
-            *_table(('Workload', 'Gres (ms)', 'asyncpg (ms)', 'Psycopg (ms)'), rows),
+            *_matrix('Workload', present),
         ]
     if 'large-fetch' in by_key and not memory:
         c = by_key['large-fetch']
@@ -484,19 +561,29 @@ def _statistics(
 
 
 def _public_summary(
-    cases: Sequence[Case], memory: Mapping[str, Sequence[float]]
+    cases: Sequence[Case],
+    memory: Mapping[str, Sequence[float]],
+    latency: ReadLatency | None = None,
 ) -> str:
     by_key = {c.key: c for c in cases}
     pool = by_key['pool']
     rate = statistics.median(256_000 / t for t in pool.times['gres'])
+    pool_top = max(c.speedup for c in pool.contrasts)
     fetch = _typical(by_key['large-fetch'])['gres']
     growth = statistics.median(memory['gres'])
-    intro = (
-        f'With four connections shared by 16 tasks, Gres completed about {round(rate / 100) * 100:,} [pooled queries per second](#results). '
-        f'Fetching [524,288 rows](#result-memory) took {fetch:.0f} ms and added {growth:.0f} MiB to peak client memory. '
-        'The [single-read comparison](#result-latency) measures a different workload: one connection waiting for one typed row at a time.'
-    )
-    return intro
+    copy_ms = _typical(by_key['row-copy'])['gres']
+    copy_top = max(c.speedup for c in by_key['row-copy'].contrasts)
+    parts = [
+        f'Gres reached **{round(rate / 100) * 100:,} [pooled queries per second](#results)** (up to {pool_top:.1f}\u00d7 peers)',
+    ]
+    if latency is not None:
+        p50 = statistics.median(latency.p50['gres'])
+        parts.append(f'**{p50:.1f} µs** median [single-read latency](#result-latency)')
+    parts.extend((
+        f'**{copy_ms:.2f} ms** for [8,192-row binary COPY](#result-bulk) (up to {copy_top:.1f}\u00d7 faster)',
+        f'**{fetch:.0f} ms / {growth:.0f} MiB** peak client memory growth for [524,288 rows](#result-memory)',
+    ))
+    return ', '.join(parts[:-1]) + ', and ' + parts[-1] + '.'
 
 
 def render(
@@ -526,7 +613,7 @@ def render(
         return
     if not service:
         raise ValueError('deployment evidence required for publication')
-    intro = _public_summary(cases, memory)
+    intro = _public_summary(cases, memory, latency)
     readme = package / 'README.md'
     text = readme.read_text(encoding='utf-8')
     before, start, rest = text.partition('  <!-- --8<-- [start:pooled-summary] -->')
@@ -556,37 +643,30 @@ def render(
     proxy = json.loads((service[1][0] / 'manifest.json').read_text())['route'][
         'version'
     ]
-    service_places = _places([
-        v for _, case in service for v in _typical(case).values()
-    ])
-    figures = []
+    service_cases = []
     for folder, case in service:
         for filename in ('manifest.json', 'samples.jsonl'):
             stem, suffix = filename.split('.')
             shutil.copyfile(folder / filename, assets / f'{stem}-{case.key}.{suffix}')
-        figures.append([
-            case.label,
-            *[_fixed(typical, service_places) for typical in _typical(case).values()],
-        ])
+        service_cases.append(case)
     service_text = (
         '\n'.join([
             '## Inventory reservations {#deployments}',
             '',
             f"Time to commit 128 inventory reservations on local {target}. Sixteen tasks share each driver's default pool. Each reservation updates stock and inserts a row in one transaction on logged tables. Lower times are better.",
             '',
-            *_table(
-                ('Deployment', 'Gres (ms)', 'asyncpg (ms)', 'Psycopg (ms)'),
-                figures,
-            ),
+            *_matrix('Deployment', service_cases),
             f'The second deployment uses {proxy} in transaction mode with named-statement tracking; Gres declares that capability with `auto_prepare=True`. See [Workload notes](#workloads).',
             '',
         ])
         + '\n'
     )
-    direct_rate = statistics.median(128_000 / t for t in service[0][1].times['gres'])
+    by_key = {c.key: c for c in cases}
+    pool_top = max(c.speedup for c in by_key['pool'].contrasts)
+    copy_top = max(c.speedup for c in by_key['row-copy'].contrasts)
     headline = (
-        f'Local {target}: {direct_rate:,.0f} committed 2-statement write'
-        ' transactions/s (16 pooled tasks).'
+        f'Up to <strong>{pool_top:.1f}\u00d7 pooled throughput</strong> and '
+        f'<strong>{copy_top:.1f}\u00d7 faster COPY</strong> than asyncpg and Psycopg.'
     )
     note = ''
     build = assets / 'build.json'
