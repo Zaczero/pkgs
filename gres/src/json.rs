@@ -54,11 +54,16 @@ fn with_explicit<T>(
     let py = value.py();
     if value.is_instance(DOCUMENT.import(py, "gres._json", "JsonDocument")?)? {
         return Ok(Some(consume(Cow::Borrowed(
-            value.getattr("text")?.cast::<PyString>()?.to_str()?,
+            value
+                .getattr(pyo3::intern!(py, "text"))?
+                .cast::<PyString>()?
+                .to_str()?,
         ))));
     }
     if value.is_instance(WRAPPER.import(py, "gres._json", "Json")?)? {
-        return Ok(Some(consume(Cow::Owned(encode(value.getattr("value")?)?))));
+        return Ok(Some(consume(Cow::Owned(encode(
+            value.getattr(pyo3::intern!(py, "value"))?,
+        )?))));
     }
     Ok(None)
 }
@@ -113,7 +118,7 @@ fn string(out: &mut String, value: &Bound<'_, PyString>) -> PyResult<()> {
     let py = value.py();
     let quote = QUOTE.get_or_try_init(py, || {
         py.import("_json")?
-            .getattr("encode_basestring_ascii")
+            .getattr(pyo3::intern!(py, "encode_basestring_ascii"))
             .map(Bound::unbind)
     })?;
     out.push_str(
@@ -170,15 +175,19 @@ pub(crate) fn encode(root: Bound<'_, PyAny>) -> PyResult<String> {
                 let object = value.is_instance_of::<PyDict>();
                 let iter = if object {
                     py.get_type::<PyDict>()
-                        .call_method1("items", (&value,))?
+                        .call_method1(pyo3::intern!(py, "items"), (&value,))?
                         .try_iter()?
+                } else if value.is_exact_instance_of::<PyList>()
+                    || value.is_exact_instance_of::<PyTuple>()
+                {
+                    value.try_iter()?
                 } else if value.is_instance_of::<PyList>() {
                     py.get_type::<PyList>()
-                        .call_method1("__iter__", (&value,))?
+                        .call_method1(pyo3::intern!(py, "__iter__"), (&value,))?
                         .cast_into()?
                 } else {
                     py.get_type::<PyTuple>()
-                        .call_method1("__iter__", (&value,))?
+                        .call_method1(pyo3::intern!(py, "__iter__"), (&value,))?
                         .cast_into()?
                 };
                 out.push(if object { '{' } else { '[' });
@@ -206,14 +215,13 @@ pub(crate) fn encode(root: Bound<'_, PyAny>) -> PyResult<String> {
             }
             if frame.object {
                 let pair = item.cast::<PyTuple>()?;
-                let key = pair.get_item(0)?;
-                string(
-                    &mut out,
-                    key.cast::<PyString>()
-                        .map_err(|_| encoding("JSON object keys must be strings"))?,
-                )?;
+                let key = pair.get_borrowed_item(0)?;
+                let key = key
+                    .cast::<PyString>()
+                    .map_err(|_| encoding("JSON object keys must be strings"))?;
+                string(&mut out, &key)?;
                 out.push(':');
-                current = Some(pair.get_item(1)?);
+                current = Some(pair.get_borrowed_item(1)?.to_owned());
             } else {
                 current = Some(item);
             }

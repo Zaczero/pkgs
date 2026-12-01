@@ -472,7 +472,7 @@ impl Projection {
                     .into_pyobject(py)?;
                 if identity_type
                     .as_ref()
-                    .is_some_and(|cls| cell.get_type().is(cls.bind(py)))
+                    .is_some_and(|cls| cell.is_exact_instance(cls.bind(py)))
                 {
                     return Ok(cell);
                 }

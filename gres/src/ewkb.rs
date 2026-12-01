@@ -234,9 +234,7 @@ impl Record {
         let data = if let Ok(data) = wkb.cast_exact::<PyBytes>() {
             data.clone()
         } else {
-            crate::buffer::view(wkb)?
-                .call_method0("tobytes")?
-                .cast_into::<PyBytes>()?
+            crate::buffer::Buffer::new(wkb)?.bytes()?
         };
         let py = data.py();
         let data = data.unbind();

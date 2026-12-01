@@ -3,9 +3,12 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use pyo3::exceptions::{PyIndexError, PyKeyError};
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyByteArray, PyBytes, PyList, PyMapping, PySequence, PyString, PyTuple, PyType};
+use pyo3::types::{
+    PyByteArray, PyBytes, PyDict, PyList, PyMapping, PySequence, PyString, PyTuple, PyType,
+};
 
 use crate::failure::Failure;
 use crate::literal::{self, Hole, Rendered};
@@ -393,10 +396,64 @@ impl Slots {
 #[pyclass(frozen, module = "gres._lib")]
 #[derive(Default)]
 pub(crate) struct BatchSlots {
-    live: Vec<(usize, Py<PyAny>, bool)>,
+    live: Vec<(usize, SlotKey, bool)>,
     named: bool,
     fixed: Vec<Py<PyAny>>,
     captured: bool,
+}
+enum SlotKey {
+    Name(Py<PyString>),
+    Index(usize),
+}
+impl SlotKey {
+    fn missing(&self, py: Python<'_>) -> PyResult<PyErr> {
+        match self {
+            Self::Name(name) => Key::Name(name.bind(py).to_str()?),
+            Self::Index(i) => Key::Index(*i),
+        }
+        .missing(py)
+    }
+}
+
+/// Built-in containers need no Python dispatch; subclasses retain their own indexing.
+#[derive(Clone, Copy)]
+enum Bundle<'a, 'py> {
+    Tuple(&'a Bound<'py, PyTuple>),
+    List(&'a Bound<'py, PyList>),
+    Dict(&'a Bound<'py, PyDict>),
+    Other(&'a Bound<'py, PyAny>),
+}
+impl<'a, 'py> Bundle<'a, 'py> {
+    fn new(value: &'a Bound<'py, PyAny>) -> Self {
+        if let Ok(tuple) = value.cast_exact::<PyTuple>() {
+            return Self::Tuple(tuple);
+        }
+        if let Ok(list) = value.cast_exact::<PyList>() {
+            return Self::List(list);
+        }
+        value
+            .cast_exact::<PyDict>()
+            .map_or(Self::Other(value), Self::Dict)
+    }
+    fn by_index(self, index: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self {
+            Self::Tuple(tuple) => Ok(if index < tuple.len() {
+                Some(tuple.get_borrowed_item(index)?.to_owned())
+            } else {
+                None
+            }),
+            Self::List(list) => optional(list.get_item(index), list.py()),
+            Self::Dict(dict) => optional(dict.get_item(index), dict.py()).map(Option::flatten),
+            Self::Other(obj) => optional(obj.get_item(index), obj.py()),
+        }
+    }
+    fn by_name<K: IntoPyObject<'py>>(self, key: K) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self {
+            Self::Dict(dict) => optional(dict.get_item(key), dict.py()).map(Option::flatten),
+            Self::Other(obj) => optional(obj.get_item(key), obj.py()),
+            Self::Tuple(_) | Self::List(_) => unreachable!("positional parameter container"),
+        }
+    }
 }
 #[pymethods]
 impl BatchSlots {
@@ -406,7 +463,9 @@ impl BatchSlots {
         visit: pyo3::class::gc::PyVisit<'_>,
     ) -> Result<(), pyo3::class::gc::PyTraverseError> {
         for (_, key, _) in &self.live {
-            visit.call(key)?;
+            if let SlotKey::Name(name) = key {
+                visit.call(name)?;
+            }
         }
         for value in &self.fixed {
             visit.call(value)?;
@@ -439,30 +498,33 @@ impl BatchSlots {
         if !self.captured && !self.named {
             let supplied = bundle.len()?;
             if supplied > self.live.len() {
-                let read: Vec<usize> = self
-                    .live
-                    .iter()
-                    .filter_map(|(_, key, _)| key.bind(py).extract::<usize>().ok())
-                    .collect();
                 let index = (0..supplied)
-                    .find(|i| !read.contains(i))
+                    .find(|i| {
+                        !self
+                            .live
+                            .iter()
+                            .any(|(_, key, _)| matches!(key, SlotKey::Index(read) if i == read))
+                    })
                     .unwrap_or(self.live.len());
                 return Err(unreferenced(py, index)?);
             }
         }
+        let bundle = Bundle::new(bundle);
         for (index, key, default) in &self.live {
-            match bundle.get_item(key) {
-                Ok(value) => {
+            match match key {
+                SlotKey::Name(name) => bundle.by_name(name.bind(py)),
+                SlotKey::Index(i) => bundle.by_index(*i),
+            }? {
+                Some(value) => {
                     *values
                         .get_mut(*index)
                         .expect("slot selected during binding") = value.unbind();
                 },
-                Err(err) if missing(&err, py) => {
+                None => {
                     if !*default {
-                        return Err(self.missing_key(py, key)?);
+                        return Err(key.missing(py)?);
                     }
                 },
-                Err(err) => return Err(err),
             }
         }
         Ok(values)
@@ -471,33 +533,33 @@ impl BatchSlots {
 impl BatchSlots {
     /// Width of a tuple prefix that already matches the server slots, without fixed
     /// or reordered positions. A tuple of any other length takes the checked path.
-    pub(crate) fn positional_width(&self, py: Python<'_>) -> Option<usize> {
+    pub(crate) fn positional_width(&self) -> Option<usize> {
         (!self.captured
             && !self.named
             && self.live.len() == self.fixed.len()
             && self.live.iter().enumerate().all(|(i, (slot, key, _))| {
-                *slot == i && key.extract::<usize>(py).is_ok_and(|k| k == i)
+                *slot == i && matches!(key, SlotKey::Index(k) if *k == i)
             }))
         .then_some(self.fixed.len())
     }
     /// With no overrides a prepared call uses the values owned by the original SQL.
     pub(crate) fn defaults(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
         if let Some((_, key, _)) = self.live.iter().find(|(_, _, supplied)| !supplied) {
-            return Err(self.missing_key(py, key)?);
+            return Err(key.missing(py)?);
         }
         Ok(self.fixed.iter().map(|v| v.clone_ref(py)).collect())
     }
-    fn missing_key(&self, py: Python<'_>, key: &Py<PyAny>) -> PyResult<PyErr> {
-        let key = if self.named {
-            Key::Name(key.cast_bound::<PyString>(py)?.to_str()?)
-        } else {
-            Key::Index(key.extract(py)?)
-        };
-        key.missing(py)
-    }
 }
-fn missing(err: &PyErr, py: Python<'_>) -> bool {
-    err.is_instance_of::<PyKeyError>(py) || err.is_instance_of::<PyIndexError>(py)
+fn optional<T>(result: PyResult<T>, py: Python<'_>) -> PyResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err)
+            if err.is_instance_of::<PyKeyError>(py) || err.is_instance_of::<PyIndexError>(py) =>
+        {
+            Ok(None)
+        },
+        Err(err) => Err(err),
+    }
 }
 /// Whether a parameter container binds by name. A tuple or list never does; answering
 /// that from its type flags skips the Python-level `collections.abc.Mapping` check that
@@ -623,16 +685,16 @@ pub(crate) fn bind_text<'py>(
             continue;
         }
         let py = query.py();
-        let value = match bundle
-            .filter(|b| !live || (token.style == Style::Named) == is_mapping(b))
-            .map(|b| match token.key {
-                Key::Name(name) => b.get_item(name),
-                Key::Index(i) => b.get_item(i),
-            }) {
-            Some(Ok(v)) => Some(v),
-            Some(Err(e)) if missing(&e, py) => None,
-            Some(Err(e)) => return Err(e),
-            None => None,
+        let value = if let Some(b) =
+            bundle.filter(|b| !live || (token.style == Style::Named) == is_mapping(b))
+        {
+            let bundle = Bundle::new(b);
+            match token.key {
+                Key::Name(name) => bundle.by_name(name)?,
+                Key::Index(i) => bundle.by_index(i)?,
+            }
+        } else {
+            None
         };
         if !live && value.is_none() {
             return Err(token.key.missing(py)?);
@@ -640,9 +702,9 @@ pub(crate) fn bind_text<'py>(
         let default = value.is_some();
         let value = value.unwrap_or_else(|| py.None().into_bound(py));
         let mut pending = None;
-        let value = if value.get_type().is(literal_atom) {
-            let payload = value.getattr("value")?;
-            let target = value.getattr("destination")?;
+        let value = if value.is_exact_instance(literal_atom) {
+            let payload = value.getattr(intern!(py, "value"))?;
+            let target = value.getattr(intern!(py, "destination"))?;
             if target.is_none() {
                 if let Some(name) = crate::pgvector::carrier_type(&payload) {
                     if frame.type_only {
@@ -682,7 +744,7 @@ pub(crate) fn bind_text<'py>(
         } else {
             value
         };
-        let is_template = template.is_some_and(|ty| value.get_type().is(ty));
+        let is_template = template.is_some_and(|ty| value.is_exact_instance(ty));
         if value.is_instance(query)? || is_template {
             let owner = value.as_ptr().addr();
             if !active.insert(owner) {
@@ -701,18 +763,19 @@ pub(crate) fn bind_text<'py>(
                 },
             };
             let mut child = Frame::new(
-                record.2.getattr("_text")?.extract()?,
-                Some(record.2.getattr("_params")?),
+                record.2.getattr(intern!(py, "_text"))?.extract()?,
+                Some(record.2.getattr(intern!(py, "_params"))?),
                 owner,
-                record.2.getattr("_captured")?.extract()?,
+                record.2.getattr(intern!(py, "_captured"))?.extract()?,
             )?;
-            child.type_only = frame.type_only || record.2.getattr("_type_only")?.is_truthy()?;
+            child.type_only =
+                frame.type_only || record.2.getattr(intern!(py, "_type_only"))?.is_truthy()?;
             rendered.push(' ');
             child.literal = pending.map(|(at, value)| (at, rendered.len(), value));
             parents.push(std::mem::replace(&mut frame, child));
         } else if value.is_instance(identifier)? {
             let quoted = identifier
-                .call_method1("_sql", (value,))?
+                .call_method1(intern!(py, "_sql"), (value,))?
                 .extract::<PyBackedStr>()?;
             rendered.push(' ');
             rendered.push_str(&quoted);
@@ -726,8 +789,8 @@ pub(crate) fn bind_text<'py>(
             if live && let Some(plan) = batch.as_deref_mut() {
                 plan.named = token.style == Style::Named;
                 let key = match token.key {
-                    Key::Name(n) => n.into_pyobject(py)?.into_any().unbind(),
-                    Key::Index(i) => i.into_pyobject(py)?.into_any().unbind(),
+                    Key::Name(n) => SlotKey::Name(n.into_pyobject(py)?.unbind()),
+                    Key::Index(i) => SlotKey::Index(i),
                 };
                 plan.live.push((values.len(), key, default && plan.named));
             }

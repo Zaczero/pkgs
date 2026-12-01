@@ -3,7 +3,8 @@ pub(crate) mod text;
 use bytes::{BufMut as _, BytesMut};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBytes, PyDict, PyString, PyTuple, PyType};
 
 use crate::catalog::Entry;
 use crate::failure::Failure;
@@ -244,6 +245,7 @@ fn field_length(n: usize) -> PyResult<i32> {
 
 impl RecordCodec {
     fn source<'py>(&self, value: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, bool)> {
+        static MAPPING: PyOnceLock<Py<PyType>> = PyOnceLock::new();
         let py = value.py();
         let value = if let Some(f) = &self.extract {
             f.bind(py).call1((value,))?
@@ -251,7 +253,7 @@ impl RecordCodec {
             value.clone()
         };
         let mapping = value.is_instance_of::<PyDict>()
-            || value.is_instance(&py.import("collections.abc")?.getattr("Mapping")?)?;
+            || value.is_instance(MAPPING.import(py, "collections.abc", "Mapping")?)?;
         Ok((value, mapping))
     }
 }

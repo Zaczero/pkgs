@@ -489,7 +489,7 @@ impl ArrayCodec {
                 return Ok(());
             }
             if v.is_instance(explicit)? {
-                ids.insert(v.getattr("srid")?.extract()?);
+                ids.insert(v.getattr(pyo3::intern!(v.py(), "srid"))?.extract()?);
             } else {
                 lookup = true;
             }

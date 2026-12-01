@@ -6,8 +6,8 @@ use pyo3::types::{PyByteArray, PyBytes};
 
 use crate::failure::Failure;
 
-/// Immutable bytes can be read in place. A view may be signed, indirect, strided or writable;
-/// let the built-in memoryview gather its bytes without invoking the exporter's `__bytes__`.
+/// Immutable bytes can be read in place. A buffer may be signed, indirect, strided or
+/// writable; gather its bytes in logical order without invoking the exporter's `__bytes__`.
 pub(crate) fn snapshot(value: &Bound<'_, PyAny>) -> PyResult<PyBackedBytes> {
     if let Ok(bytes) = value.cast_exact::<PyBytes>() {
         return Ok(bytes.clone().into());
@@ -15,7 +15,7 @@ pub(crate) fn snapshot(value: &Bound<'_, PyAny>) -> PyResult<PyBackedBytes> {
     if let Ok(bytes) = value.cast::<PyByteArray>() {
         return Ok(bytes.clone().into());
     }
-    let view = crate::buffer::view(value).map_err(|err| {
+    let view = crate::buffer::Buffer::new(value).map_err(|err| {
         if err.is_instance_of::<PyTypeError>(value.py()) {
             let problem = Failure::Encoding("expected a one-byte buffer").python(false, false);
             problem.set_cause(value.py(), Some(err));
@@ -24,10 +24,10 @@ pub(crate) fn snapshot(value: &Bound<'_, PyAny>) -> PyResult<PyBackedBytes> {
             err
         }
     })?;
-    if view.getattr("itemsize")?.extract::<usize>()? != 1 {
+    if view.item_size()? != 1 {
         return Err(Failure::Encoding("expected a one-byte buffer").python(false, false));
     }
-    Ok(view.call_method0("tobytes")?.cast_into::<PyBytes>()?.into())
+    Ok(view.bytes()?.into())
 }
 
 /// Decode either server output setting. The enclosing array or record has already removed its quoting.

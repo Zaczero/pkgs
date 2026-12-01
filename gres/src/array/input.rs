@@ -28,10 +28,16 @@ impl<'py> ArrayInput<'py> {
                 storage: Storage::Nested(list.clone()),
             })
         } else if value.is_instance(ARRAY.import(value.py(), "gres._array", "Array")?)? {
-            let values = value.getattr("values")?.cast_into::<PyTuple>()?;
+            let values = value
+                .getattr(pyo3::intern!(value.py(), "values"))?
+                .cast_into::<PyTuple>()?;
             let shape = Shape::new(
-                value.getattr("dimensions")?.extract()?,
-                value.getattr("lower_bounds")?.extract()?,
+                value
+                    .getattr(pyo3::intern!(value.py(), "dimensions"))?
+                    .extract()?,
+                value
+                    .getattr(pyo3::intern!(value.py(), "lower_bounds"))?
+                    .extract()?,
                 values.len(),
             )
             .map_err(input_error)?;

@@ -58,21 +58,21 @@ fn input<T: Component>(value: &Bound<'_, PyAny>) -> PyResult<Arc<[T]>> {
     // or non-native-endian view whose Python scalar indexing is not implemented (notably float16).
     // SAFETY: value owns a live Python object for the duration of the capability check.
     if unsafe { ffi::PyObject_CheckBuffer(value.as_ptr()) } != 0 {
-        let view = crate::buffer::view(value)?;
-        if view.getattr("ndim")?.extract::<usize>()? != 1 {
+        let view = crate::buffer::Buffer::new(value)?;
+        if view.dimensions()? != 1 {
             return Err(PyValueError::new_err(
                 "expected a one-dimensional numeric buffer",
             ));
         }
-        let format: String = view.getattr("format")?.extract()?;
-        let width = view.getattr("itemsize")?.extract::<usize>()?;
-        let (little, code) = match format.as_bytes() {
+        let format = view.format()?;
+        let width = view.item_size()?;
+        let (little, code) = match format.as_ref() {
             [b'<', c] => (true, *c),
             [b'>' | b'!', c] => (false, *c),
             [b'=' | b'@', c] | [c] => (cfg!(target_endian = "little"), *c),
             _ => return Err(PyTypeError::new_err("expected a real numeric buffer")),
         };
-        let data = view.call_method0("tobytes")?.cast_into::<PyBytes>()?;
+        let data = view.bytes()?;
         macro_rules! collect {
             ($ty:ty,$convert:expr) => {{
                 if width != size_of::<$ty>() {

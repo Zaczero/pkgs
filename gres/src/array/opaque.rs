@@ -99,8 +99,8 @@ pub(super) fn encode<'py>(
             return Ok(());
         }
         if !v.is_instance(carrier)?
-            || v.getattr("type")?
-                .getattr("parts")?
+            || v.getattr(pyo3::intern!(v.py(), "type"))?
+                .getattr(pyo3::intern!(v.py(), "parts"))?
                 .extract::<(String, String)>()?
                 != *element.name
         {
@@ -108,7 +108,7 @@ pub(super) fn encode<'py>(
                 "opaque array element requires PgValue of the declared element type",
             ));
         }
-        let data = v.getattr("data")?;
+        let data = v.getattr(pyo3::intern!(v.py(), "data"))?;
         if writer.is_none() {
             let mut w = Writer::new(&input, element, data.is_instance_of::<PyBytes>(), limit)?;
             for _ in 0..leading {

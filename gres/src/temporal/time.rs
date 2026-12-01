@@ -131,7 +131,8 @@ impl PgTime {
     #[pyo3(signature=(value,/))]
     fn from_time(value: &Bound<'_, PyTime>) -> PyResult<Self> {
         let offset = if let Some(tz) = value.get_tzinfo() {
-            let delta = tz.call_method1("utcoffset", (value.py().None(),))?;
+            let py = value.py();
+            let delta = tz.call_method1(pyo3::intern!(py, "utcoffset"), (py.None(),))?;
             if delta.is_none() {
                 return Err(PyValueError::new_err(
                     "time zone has no fixed offset without a date",

@@ -20,11 +20,19 @@ fn decimal_class(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     DECIMAL.import(py, "decimal", "Decimal")
 }
 
+/// Built-in integers only, excluding bool and subclasses. Wider values still use Decimal.
+pub(crate) fn exact_i64(value: &Bound<'_, PyAny>) -> Option<i64> {
+    value.cast_exact::<PyInt>().ok()?.extract().ok()
+}
+
 /// Canonical decimal spelling, detached from Python. Constructing Decimal from a string
 /// or int is exact even when the active arithmetic context has low precision.
 pub(crate) struct DecimalText(pub(crate) String);
 impl DecimalText {
     pub(crate) fn extract(value: &Bound<'_, PyAny>, integers: bool) -> PyResult<Option<Self>> {
+        if integers && let Some(n) = exact_i64(value) {
+            return Ok(Some(Self(n.to_string())));
+        }
         let cls = decimal_class(value.py())?;
         let decimal = if value.is_instance(cls)? {
             value.clone()
@@ -39,7 +47,7 @@ impl DecimalText {
             return Ok(None);
         };
         let spelling = cls
-            .call_method1("__str__", (decimal,))?
+            .call_method1(pyo3::intern!(value.py(), "__str__"), (decimal,))?
             .cast_into::<PyString>()?
             .to_str()?
             .to_owned();

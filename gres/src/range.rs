@@ -224,7 +224,9 @@ impl RangeCodec {
             if !value.is_instance(multi.bind(value.py()))? {
                 return Err(Failure::Encoding("expected MultiRange").python(false, false));
             }
-            let members = value.getattr("_ranges")?.cast_into::<PyTuple>()?;
+            let members = value
+                .getattr(pyo3::intern!(value.py(), "_ranges"))?
+                .cast_into::<PyTuple>()?;
             if self.binary {
                 out.put_i32(length(members.len())?);
             } else {
@@ -245,7 +247,10 @@ impl RangeCodec {
         if !value.is_instance(self.range.bind(value.py()))? {
             return Err(Failure::Encoding("expected Range").python(false, false));
         }
-        if value.getattr("is_empty")?.is_truthy()? {
+        if value
+            .getattr(pyo3::intern!(value.py(), "is_empty"))?
+            .is_truthy()?
+        {
             if self.binary {
                 out.put_u8(EMPTY);
             } else {
@@ -253,9 +258,9 @@ impl RangeCodec {
             }
             return Ok(());
         }
-        let lower = value.getattr("lower")?;
-        let upper = value.getattr("upper")?;
-        let bounds = value.getattr("bounds")?;
+        let lower = value.getattr(pyo3::intern!(value.py(), "lower"))?;
+        let upper = value.getattr(pyo3::intern!(value.py(), "upper"))?;
+        let bounds = value.getattr(pyo3::intern!(value.py(), "bounds"))?;
         let bounds = bounds.extract::<&str>()?;
         let flags = match bounds {
             "()" => 0,
@@ -353,13 +358,13 @@ impl RangeCodec {
         let (flags, lower, upper) = if self.binary {
             let b = Bounds::read(data).map_err(bad)?;
             if b.flags == EMPTY {
-                return cls.call_method0("empty");
+                return cls.call_method0(pyo3::intern!(py, "empty"));
             }
             (b.flags, read(b.lower)?, read(b.upper)?)
         } else {
             let (flags, mut f) = text::bounds(data).map_err(bad)?;
             if flags == EMPTY {
-                return cls.call_method0("empty");
+                return cls.call_method0(pyo3::intern!(py, "empty"));
             }
             let lo = read(f.next(false).map_err(bad)?)?;
             let hi = read(f.next(true).map_err(bad)?)?;

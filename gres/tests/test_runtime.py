@@ -7,6 +7,7 @@ import gc
 import subprocess
 import sys
 import weakref
+from array import array
 from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,16 @@ from threading import Barrier
 from typing import TYPE_CHECKING
 
 import pytest
-from gres import EwkbGeometry, Identifier, JsonDocument, PgValue, Query, Vector, errors
+from gres import (
+    EwkbGeometry,
+    HalfVector,
+    Identifier,
+    JsonDocument,
+    PgValue,
+    Query,
+    Vector,
+    errors,
+)
 from gres._lib import (
     Deferred,
     PackedGroup,
@@ -126,6 +136,47 @@ def test_native_copy_encoder_survives_collection_in_adapter(postgres: Postgres) 
     ref = asyncio.run(cycle())
     gc.collect()
     assert ref() is None
+
+
+def test_native_row_and_parameter_container_dispatch(postgres: Postgres) -> None:
+    class DictDefault(dict[str, int]):
+        def __missing__(self, _key: str) -> int:
+            return 17
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            backend = _native_session(db)
+            arguments = (Query, Identifier, LiteralAtom, None, False, False)
+            for value in ((42,), [42]):
+                _, bound, _ = backend.bind_text('SELECT $1::integer', value, *arguments)
+                assert bound == [42]
+            _, bound, _ = backend.bind_text(
+                'SELECT $number::integer', DictDefault(), *arguments
+            )
+            assert bound == [17]
+            _, slots, _ = backend.batch_text(
+                'SELECT $number::integer, $optional::integer',
+                {'optional': 9},
+                *arguments,
+            )
+            assert slots.bind({'number': 42}) == [42, 9]
+            assert slots.bind(DictDefault(number=42)) == [42, 17]
+            with pytest.raises(errors.EncodingError, match=r'\$number:'):
+                slots.bind({})
+
+            (entry,) = await backend.describe_types([23])
+            for row in ((42,), [42], {'number': 42}, DictDefault()):
+                encoder = RowEncoder(
+                    [('number', entry, None, None, None)], PgValue, None
+                )
+                encoder.push(row)
+                assert encoder.take() is not None
+            encoder = RowEncoder([('number', entry, None, None, None)], PgValue, None)
+            with pytest.raises(KeyError) as missing:
+                encoder.push({})
+            assert missing.value.args == ('number',)
+
+    asyncio.run(run())
 
 
 def test_deferred_literal_releases_payload_cycle(postgres: Postgres) -> None:
@@ -359,8 +410,10 @@ def test_array_axis_resize_in_converter_is_not_sent(postgres: Postgres) -> None:
 def test_shared_constructor_views() -> None:
     view = memoryview(pack('=fff', 1.5, 2.5, 3.5)).cast('f')[::-1]
     expected = Vector([3.5, 2.5, 1.5])
+    vector_exporter = array('f', [3.5, 2.5, 1.5])
     point = pack('<BIdd', 1, 1, 1.5, 2.5)
     geometry = memoryview(point[::-1])[::-1]
+    geometry_exporter = array('B', point)
     json = memoryview(b'}{')[::-1]
     workers = 4 if get_config_var('Py_GIL_DISABLED') else 1
     iterations = 5_000 if workers > 1 else 1
@@ -370,13 +423,17 @@ def test_shared_constructor_views() -> None:
         start.wait()
         for _ in range(iterations):
             assert Vector(view) == expected
+            assert Vector(vector_exporter) == expected
             assert EwkbGeometry(geometry).ewkb == point
+            assert EwkbGeometry(geometry_exporter).ewkb == point
             assert JsonDocument(json).text == '{}'
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         tasks = [pool.submit(convert) for _ in range(workers)]
         for task in tasks:
             task.result(timeout=15)
+    if sys.version_info >= (3, 13) and workers > 1:
+        assert not sys._is_gil_enabled()
 
     view.release()
     with pytest.raises(ValueError, match='released memoryview'):
@@ -384,6 +441,15 @@ def test_shared_constructor_views() -> None:
     with pytest.raises(ValueError, match='expected a one-byte buffer'):
         JsonDocument(memoryview(b'{}').cast('H'))
     assert JsonDocument(json).text == '{}'
+
+
+def test_vector_buffer_format_and_negative_stride() -> None:
+    np = pytest.importorskip('numpy')
+    for dtype in ('<f2', '>f2', '<f4', '>f4', '<f8', '>f8'):
+        source = np.array([1.5, 2.5, 3.5], dtype=dtype)
+        assert list(Vector(source[::-1])) == [3.5, 2.5, 1.5]
+        assert list(HalfVector(source[::-1])) == [3.5, 2.5, 1.5]
+        assert list(Vector(memoryview(source)[::-1])) == [3.5, 2.5, 1.5]
 
 
 def test_exact_nested_collection_preserves_snapshot_and_reports_late_failure() -> None:
@@ -421,6 +487,9 @@ def test_independent_loops_share_immutable_values(postgres: Postgres) -> None:
         async def queries() -> None:
             async with postgres.connect() as db:
                 source = bytearray(b'hello')
+                assert await db.fetch_one(
+                    'SELECT $1::bytea', (array('b', [0, -1]),), row=tuple
+                ) == (b'\x00\xff',)
                 for i in range(12):
                     source[0] = 65 + worker + i
                     amount = Decimal(f'{i}.2500')

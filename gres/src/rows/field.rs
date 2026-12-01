@@ -3,7 +3,7 @@ use std::borrow::Cow;
 
 use bytes::BytesMut;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyInt, PyString};
+use pyo3::types::{PyBytes, PyString};
 
 use super::{Codec, Value};
 use crate::catalog::Entry;
@@ -104,8 +104,7 @@ pub(crate) fn encode_python_binary(
         return append_payload(out, [bytes.as_bytes()], limit).map_err(error);
     }
     if matches!(codec, Codec::Numeric)
-        && let Ok(int) = value.cast_exact::<PyInt>()
-        && let Ok(n) = int.extract::<i64>()
+        && let Some(n) = crate::numeric::exact_i64(value)
     {
         // The small-integer conversion is exact. Larger ints still go through Decimal,
         // which avoids Python's decimal string digit limit.

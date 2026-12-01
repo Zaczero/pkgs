@@ -33,8 +33,11 @@ pub(crate) fn is_carrier(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 impl Input {
     pub(crate) fn admit(value: Bound<'_, PyAny>) -> PyResult<Self> {
         if is_carrier(&value)? {
-            let name = value.getattr("type")?.getattr("parts")?.extract()?;
-            let payload = value.getattr("data")?;
+            let name = value
+                .getattr(pyo3::intern!(value.py(), "type"))?
+                .getattr(pyo3::intern!(value.py(), "parts"))?
+                .extract()?;
+            let payload = value.getattr(pyo3::intern!(value.py(), "data"))?;
             let text = payload
                 .cast::<PyString>()
                 .map_err(|_| {

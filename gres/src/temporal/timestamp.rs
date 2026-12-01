@@ -3,7 +3,7 @@ use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyDateAccess as _, PyDateTime, PyDelta, PyDeltaAccess as _, PyDict, PyTimeAccess as _, PyType,
-    PyTzInfo,
+    PyTzInfo, PyTzInfoAccess as _,
 };
 
 use super::date::PgDate;
@@ -99,8 +99,12 @@ impl PgTimestamp {
             None,
         )
         .expect("datetime clock");
-        // datetime.utcoffset uses the actual date and fold. Do not use time.utcoffset or a float timestamp.
-        let delta = value.call_method0("utcoffset")?;
+        if value.is_exact_instance_of::<PyDateTime>() && value.get_tzinfo().is_none() {
+            return Self::normalized(day, clock, None);
+        }
+        // A subclass can provide an offset even without tzinfo. datetime.utcoffset
+        // also accounts for the date and fold of aware values.
+        let delta = value.call_method0(pyo3::intern!(value.py(), "utcoffset"))?;
         let offset = if delta.is_none() {
             None
         } else {

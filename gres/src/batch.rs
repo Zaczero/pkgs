@@ -65,7 +65,7 @@ pub(crate) async fn pack_group(
     max_value_bytes: Option<u32>,
     mut first: Option<Vec<Py<PyAny>>>,
 ) -> PyResult<Option<PackedGroup>> {
-    let width = Python::attach(|py| slots.get().positional_width(py));
+    let width = slots.get().positional_width();
     let mut group = Group {
         bytes: BytesMut::new(),
         count: 0,
@@ -151,7 +151,7 @@ impl Group {
                     && let Ok(tuple) = row.cast_exact::<PyTuple>()
                     && tuple.len() == n
                 {
-                    if !tuple.iter().take(n).all(|v| primitive(&v)) {
+                    if !tuple.iter_borrowed().all(|v| primitive(&v)) {
                         break;
                     }
                     desc.extract_params(tuple.iter().take(n), None, &mut params)

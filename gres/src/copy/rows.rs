@@ -1,6 +1,8 @@
 //! Binary COPY of Python records. Each selected value is consumed before requesting the next row.
 use bytes::{BufMut as _, BytesMut};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
+use pyo3::exceptions::PyKeyError;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyString, PyTuple, PyType};
@@ -115,7 +117,10 @@ impl RowEncoder {
 }
 impl RowEncoder {
     fn encode(&mut self, row: &Bound<'_, PyAny>) -> PyResult<()> {
-        enum Shape {
+        enum Shape<'a, 'py> {
+            Tuple(&'a Bound<'py, PyTuple>),
+            List(&'a Bound<'py, PyList>),
+            Dict(&'a Bound<'py, PyDict>),
             Position,
             Key,
             Attribute,
@@ -126,10 +131,16 @@ impl RowEncoder {
         // Plain tuples and sequences match the selected columns by position. Records with
         // field names, such as NamedTuples, dataclasses, attrs classes, pydantic models and
         // msgspec structs, match by name, so their field order cannot swap columns.
-        let shape = if row.is_exact_instance_of::<PyTuple>() || row.is_instance_of::<PyList>() {
+        let shape = if let Ok(tuple) = row.cast_exact::<PyTuple>() {
+            Shape::Tuple(tuple)
+        } else if let Ok(list) = row.cast_exact::<PyList>() {
+            Shape::List(list)
+        } else if let Ok(dict) = row.cast_exact::<PyDict>() {
+            Shape::Dict(dict)
+        } else if row.is_instance_of::<PyList>() {
             Shape::Position
         } else if row.is_instance_of::<PyTuple>() {
-            if row.get_type().hasattr("_fields")? {
+            if row.get_type().hasattr(intern!(py, "_fields"))? {
                 Shape::Attribute
             } else {
                 Shape::Position
@@ -149,7 +160,13 @@ impl RowEncoder {
         } else {
             Shape::Attribute
         };
-        if matches!(shape, Shape::Position) && row.len()? != self.columns.len() {
+        let length = match shape {
+            Shape::Tuple(row) => Some(row.len()),
+            Shape::List(row) => Some(row.len()),
+            Shape::Position => Some(row.len()?),
+            Shape::Dict(_) | Shape::Key | Shape::Attribute => None,
+        };
+        if length.is_some_and(|n| n != self.columns.len()) {
             return Err(error(
                 "positional COPY row does not match the selected columns",
             ));
@@ -157,46 +174,68 @@ impl RowEncoder {
         self.bytes.put_i16(self.arity);
         for (i, col) in self.columns.iter().enumerate() {
             let key = col.name.bind(py);
-            let value = match shape {
-                Shape::Position => row.get_item(i)?,
-                Shape::Key => row.get_item(key)?,
-                Shape::Attribute => match row.getattr(key) {
-                    Ok(value) => value,
-                    Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
-                        let err = error("COPY row has no field for a selected column");
-                        err.value(py).setattr(
-                            "args",
-                            (format!(
-                                "COPY row of type {} has no field {} for the selected column",
-                                row.get_type().name()?,
-                                key.repr()?
-                            ),),
-                        )?;
-                        return Err(err);
-                    },
-                    Err(e) => return Err(e),
-                },
-            };
-            let value = if let Some(adapt) = &col.adapt
-                && !value.is_none()
-                && !value.is_instance(self.carrier.bind(py))?
-            {
-                adapt.bind(py).call1((value,))?
+            let mut owned = None;
+            let borrowed;
+            let value = if let Shape::Tuple(tuple) = shape {
+                borrowed = tuple.get_borrowed_item(i)?;
+                &*borrowed
             } else {
-                value
+                owned.insert(match shape {
+                    Shape::Tuple(_) => unreachable!(),
+                    Shape::List(list) => list.get_item(i)?,
+                    Shape::Dict(dict) => dict
+                        .get_item(key)?
+                        .ok_or_else(|| PyKeyError::new_err((key.clone().unbind(),)))?,
+                    Shape::Position => row.get_item(i)?,
+                    Shape::Key => row.get_item(key)?,
+                    Shape::Attribute => match row.getattr(key) {
+                        Ok(value) => value,
+                        Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
+                            let err = error("COPY row has no field for a selected column");
+                            err.value(py).setattr(
+                                "args",
+                                (format!(
+                                    "COPY row of type {} has no field {} for the selected column",
+                                    row.get_type().name()?,
+                                    key.repr()?
+                                ),),
+                            )?;
+                            return Err(err);
+                        },
+                        Err(e) => return Err(e),
+                    },
+                })
             };
             if value.is_none() {
                 self.bytes.put_i32(-1);
                 continue;
             }
+            let carrier = self.carrier.bind(py);
+            let mut qualified = value.is_instance(carrier)?;
+            let adapted;
+            let value = if !qualified && let Some(adapt) = &col.adapt {
+                adapted = adapt.bind(py).call1((value,))?;
+                drop(owned);
+                if adapted.is_none() {
+                    self.bytes.put_i32(-1);
+                    continue;
+                }
+                qualified = adapted.is_instance(carrier)?;
+                &adapted
+            } else {
+                value
+            };
             let pos = self.bytes.len();
             self.bytes.put_i32(0);
             let start = self.bytes.len();
-            if value.is_instance(self.carrier.bind(py))? {
-                if !value.getattr("type")?.eq(col.identity.bind(py))? {
+            if qualified {
+                if !value
+                    .getattr(intern!(py, "type"))?
+                    .eq(col.identity.bind(py))?
+                {
                     return Err(error("PgValue does not match the COPY destination type"));
                 }
-                let data = value.getattr("data")?;
+                let data = value.getattr(intern!(py, "data"))?;
                 let payload = data
                     .cast::<PyBytes>()
                     .map_err(|_| error("binary COPY requires binary PgValue data"))?
@@ -214,7 +253,7 @@ impl RowEncoder {
             } else if let Some(codec) = col.codec {
                 encode_python_binary(
                     codec,
-                    &value,
+                    value,
                     &mut self.bytes,
                     self.max_value_bytes,
                     &mut self.numeric,

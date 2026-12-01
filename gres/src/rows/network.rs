@@ -131,14 +131,21 @@ impl Network {
             {
                 let ip = value.extract::<IpAddr>()?;
                 let v6 = ip.is_ipv6();
-                if v6 && !value.getattr("scope_id")?.is_none() {
+                if v6
+                    && !value
+                        .getattr(pyo3::intern!(value.py(), "scope_id"))?
+                        .is_none()
+                {
                     return Err(Failure::Encoding(
                         "PostgreSQL inet cannot store an IPv6 scope identifier",
                     )
                     .python(false, false));
                 }
                 let prefix = if value.is_instance(class(py, v6, NetworkKind::Inet)?)? {
-                    value.getattr("network")?.getattr("prefixlen")?.extract()?
+                    value
+                        .getattr(pyo3::intern!(value.py(), "network"))?
+                        .getattr(pyo3::intern!(value.py(), "prefixlen"))?
+                        .extract()?
                 } else if v6 {
                     128
                 } else {
@@ -148,9 +155,9 @@ impl Network {
             } else if value.is_instance(class(py, false, NetworkKind::Cidr)?)?
                 || value.is_instance(class(py, true, NetworkKind::Cidr)?)?
             {
-                let a = value.getattr("network_address")?;
+                let a = value.getattr(pyo3::intern!(value.py(), "network_address"))?;
                 let ip = a.extract::<IpAddr>()?;
-                if ip.is_ipv6() && !a.getattr("scope_id")?.is_none() {
+                if ip.is_ipv6() && !a.getattr(pyo3::intern!(value.py(), "scope_id"))?.is_none() {
                     return Err(Failure::Encoding(
                         "PostgreSQL cidr cannot store an IPv6 scope identifier",
                     )
@@ -158,7 +165,9 @@ impl Network {
                 }
                 (
                     ip,
-                    value.getattr("prefixlen")?.extract()?,
+                    value
+                        .getattr(pyo3::intern!(value.py(), "prefixlen"))?
+                        .extract()?,
                     NetworkKind::Cidr,
                 )
             } else {
