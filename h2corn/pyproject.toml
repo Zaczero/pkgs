@@ -3,7 +3,7 @@ name = "h2corn"
 description = "High-performance ASGI server for Python, built in Rust"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "MIT"
+license = "Apache-2.0 OR MIT"
 authors = [{ name = "Kamil Monicz", email = "kamil@monicz.dev" }]
 keywords = [
   "asgi",
@@ -21,6 +21,7 @@ classifiers = [
   "Framework :: AsyncIO",
   "Intended Audience :: Developers",
   "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: Apache Software License",
   "License :: OSI Approved :: MIT License",
   "Operating System :: Microsoft :: Windows",
   "Operating System :: POSIX",
