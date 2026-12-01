@@ -46,9 +46,9 @@ your chosen background first.
 
 ## Benchmarks
 
-**About 125–225× faster encoding and 13–21× faster decoding** than
-[`blurhash-python`](https://github.com/woltapp/blurhash-python) for 32–128 pixel
-square RGB [Pillow](https://python-pillow.org/) images using 4 by 3 components.
+**120–325× faster encoding and 16–25× faster decoding** than
+[`blurhash-python`](https://github.com/woltapp/blurhash-python) on 32–128 px
+square RGB [Pillow](https://python-pillow.org/) images (4 × 3 components).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/encode-dark.svg">
@@ -70,18 +70,23 @@ square RGB [Pillow](https://python-pillow.org/) images using 4 by 3 components.
   <img src="benchmarks/decode-workloads.svg" alt="Median time to decode landscape and portrait output sizes and 1 by 1 or 9 by 9 component cases.">
 </picture>
 
-| Workload, median time per image | blurhash-rs 2.0.1 | blurhash 1.1.5 | blurhash-python 1.2.2 |
+<details>
+<summary>Square RGB median timings</summary>
+
+| Workload, median time per image | blurhash-rs 3.0.0 | blurhash 1.1.5 | blurhash-python 1.2.2 |
 | --- | ---: | ---: | ---: |
-| Encode 32 × 32 square RGB, 4 × 3 | 4.47 µs | 5.29 ms | 559 µs |
-| Encode 64 × 64 square RGB, 4 × 3 | 9.59 µs | 21.7 ms | 2.16 ms |
-| Encode 128 × 128 square RGB, 4 × 3 | 39 µs | 81.3 ms | 7.95 ms |
-| Decode 32 × 32 square RGB, 4 × 3 | 13.3 µs | 4.84 ms | 172 µs |
-| Decode 64 × 64 square RGB, 4 × 3 | 34.1 µs | 26.4 ms | 652 µs |
-| Decode 128 × 128 square RGB, 4 × 3 | 120 µs | 81.7 ms | 2.51 ms |
+| Encode 32 × 32 square RGB, 4 × 3 | 4.31 µs | 5.32 ms | 516 µs |
+| Encode 64 × 64 square RGB, 4 × 3 | 8.33 µs | 19.7 ms | 2.08 ms |
+| Encode 128 × 128 square RGB, 4 × 3 | 26 µs | 76.7 ms | 8.44 ms |
+| Decode 32 × 32 square RGB, 4 × 3 | 11 µs | 6.01 ms | 173 µs |
+| Decode 64 × 64 square RGB, 4 × 3 | 31.6 µs | 22.5 ms | 794 µs |
+| Decode 128 × 128 square RGB, 4 × 3 | 114 µs | 98.5 ms | 2.73 ms |
+
+</details>
 
 All three encoders produced identical hashes; decoded RGB channels differed by
 at most one 8-bit level. Measurements used CPython 3.15.1, Pillow 13.0.0, NumPy 2.5.4,
-and a shared Ryzen 9 5950X workstation running Linux 7.3.5. Table values are
+and a shared Ryzen 9 5950X workstation running Linux 7.3.6. Values are
 medians of twelve worker-process means; chart whiskers show 95% bootstrap intervals.
 
 [Full workload medians](benchmarks/results.md) ·
