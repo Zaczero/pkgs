@@ -21,10 +21,9 @@ __all__ = [
 
 
 class BlurhashDecodeError(ValueError):
-    """A hash or output-dimension error raised by :func:`decode`.
+    """A hash or output-dimension error raised by ``decode``.
 
-    This is a :class:`ValueError`. The ``blurhash`` attribute retains the input
-    passed to the decoder.
+    The ``blurhash`` attribute retains the input passed to the decoder.
     """
 
     def __init__(self, blurhash: str, message: str | None = None):
@@ -42,7 +41,7 @@ def encode(
     Parameters
     ----------
     image
-        A Pillow image, or an image source accepted by :func:`PIL.Image.open`.
+        A Pillow image, or an image source accepted by ``PIL.Image.open``.
     x_components, y_components
         Component counts from 1 through 9.
 

@@ -57,7 +57,7 @@ attempts; enforce those in your application.
 
 **About 5.2–75× faster than [PyOTP](https://github.com/pyauth/pyotp)** at
 generating and verifying six-digit codes with SHA-1, SHA-256, and SHA-512, by
-median time on this workstation.
+median time.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/results-dark.svg">

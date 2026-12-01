@@ -33,9 +33,8 @@ assert html == "<p>&lt;Hello&gt;</p>"
 print(html)
 ```
 
-Next, replace `DictLoader` with `FileSystemLoader` pointing at your template
-directory. Keep Jinja autoescaping configured for your application;
-minification does not escape or sanitize HTML.
+Keep Jinja autoescaping configured for your application; minification does not
+escape or sanitize HTML.
 
 <a id="how-it-works"></a>
 

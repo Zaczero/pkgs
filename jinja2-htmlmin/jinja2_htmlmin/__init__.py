@@ -132,7 +132,12 @@ def minify_loader(
 
     Args:
         loader: Jinja2 loader instance to wrap in place.
-        **kwargs: Minifier options passed to ``htmlmin2`` when source is loaded.
+        **kwargs: Options forwarded to ``htmlmin2.Minifier`` on each source
+            load: ``remove_comments``, ``remove_empty_space``,
+            ``remove_all_empty_space``, ``reduce_empty_attributes``,
+            ``reduce_boolean_attributes``, ``remove_optional_attribute_quotes``,
+            ``convert_charrefs``, ``keep_pre``, ``pre_tags``, ``pre_attr``, and
+            ``cls``.
 
     Returns:
         The same loader instance with ``get_source`` replaced in place.
