@@ -5,15 +5,15 @@
 <h1 align="center">h2corn</h1>
 
 <p align="center">
-  <strong>Rust speed. Python ASGI. HTTP/2 end to end.</strong>
+  <strong>The fastest ASGI server for Python.</strong>
 </p>
 
 <p align="center">
-  An ASGI server for Python built in Rust — HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
+  Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
 </p>
 
 <p align="center">
-  8.6–30× the throughput of Gunicorn, Uvicorn, and Hypercorn over Unix sockets (1 worker, Starlette).
+  Up to <strong>36× the throughput</strong> of Uvicorn, Hypercorn, and Gunicorn.
   <a href="https://h2corn.monicz.dev/benchmarks/">Explore the benchmarks</a>.
 </p>
 
@@ -78,13 +78,13 @@ For production, place h2corn behind a TLS-terminating reverse proxy over a priva
 
 ## Benchmarks
 
-In the direction-resolved one-worker HTTP/1.1 GET over Unix socket benchmark, h2corn delivered **8.6–30× the throughput** of [Gunicorn](https://gunicorn.org/), [Uvicorn](https://www.uvicorn.org/), and [Hypercorn](https://hypercorn.readthedocs.io/) (98,347 req/s median) serving the same [Starlette](https://www.starlette.io/) application on standard asyncio.
+Serving the same [Starlette](https://www.starlette.io/) application on one worker, h2corn delivered **116,913 req/s** — **10×** [Gunicorn](https://gunicorn.org/), **15×** [Uvicorn](https://www.uvicorn.org/), and **36×** [Hypercorn](https://hypercorn.readthedocs.io/).
 
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_over_uds_1_worker-loopback-narrow-dark.svg">
-  <source media="(max-width: 600px)" srcset="bench/results/plots/benchmark_http_1_get_over_uds_1_worker-loopback-narrow.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_over_uds_1_worker-loopback-dark.svg">
-  <img src="bench/results/plots/benchmark_http_1_get_over_uds_1_worker-loopback.svg" alt="One-worker HTTP/1.1 over Unix socket text-response comparison: request rate, latency percentiles, and sampled deployment memory for h2corn, Gunicorn, Uvicorn, and Hypercorn.">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_1_worker-loopback-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="bench/results/plots/benchmark_http_1_get_1_worker-loopback-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_1_worker-loopback-dark.svg">
+  <img src="bench/results/plots/benchmark_http_1_get_1_worker-loopback.svg" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for h2corn, Gunicorn, Uvicorn, and Hypercorn.">
 </picture>
 
 See [Benchmarks](https://h2corn.monicz.dev/benchmarks/) for the full environment, methodology, HTTP/2, streaming, WebSockets, and gRPC comparisons.

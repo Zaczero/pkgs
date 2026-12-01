@@ -9,11 +9,14 @@ hide:
 
 <img src="assets/logo.svg" alt="h2corn" class="hero-logo">
 
-# Rust speed. Python ASGI. HTTP/2 end to end.
+<a id="http2-asgi-server-for-python"></a>
+<a id="the-fastest-python-asgi-server"></a>
 
-An ASGI server for Python built in Rust — HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
+# The fastest ASGI server for Python
 
-**8.6–30× the throughput** of [Gunicorn](https://gunicorn.org/), [Uvicorn](https://www.uvicorn.org/), and [Hypercorn](https://hypercorn.readthedocs.io/) over Unix sockets. [Explore the benchmarks](benchmarks.md).
+Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
+
+Up to **36× the throughput** of [Uvicorn](https://www.uvicorn.org/), [Hypercorn](https://hypercorn.readthedocs.io/), and [Gunicorn](https://gunicorn.org/). [Explore the benchmarks](benchmarks.md).
 
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
@@ -58,19 +61,18 @@ An ASGI server for Python built in Rust — HTTP/2, HTTP/1.1, WebSockets, direct
 
 ## Benchmarks
 
-In the direction-resolved one-worker HTTP/1.1 GET over Unix socket benchmark,
-h2corn delivered **8.6–30× the throughput** of [Gunicorn](https://gunicorn.org/),
-[Uvicorn](https://www.uvicorn.org/), and [Hypercorn](https://hypercorn.readthedocs.io/)
-(98,347 req/s median) serving the same [Starlette](https://www.starlette.io/)
-application on standard asyncio.
+Serving the same [Starlette](https://www.starlette.io/) application on one
+worker, h2corn delivered **116,913 req/s** — **10×** [Gunicorn](https://gunicorn.org/),
+**15×** [Uvicorn](https://www.uvicorn.org/), and **36×**
+[Hypercorn](https://hypercorn.readthedocs.io/).
 
 <picture>
-  <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_over_uds_1_worker-loopback-narrow.svg">
-  <img src="assets/benchmarks/benchmark_http_1_get_over_uds_1_worker-loopback.svg#only-light" alt="One-worker HTTP/1.1 over Unix socket text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
+  <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-narrow.svg">
+  <img src="assets/benchmarks/benchmark_http_1_get_1_worker-loopback.svg#only-light" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
 </picture>
 <picture>
-  <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_over_uds_1_worker-loopback-narrow-dark.svg">
-  <img src="assets/benchmarks/benchmark_http_1_get_over_uds_1_worker-loopback-dark.svg#only-dark" alt="One-worker HTTP/1.1 over Unix socket text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
+  <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-narrow-dark.svg">
+  <img src="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-dark.svg#only-dark" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
 </picture>
 
 [Measured environment, exact data, HTTP/2, WebSockets, and gRPC workloads](benchmarks.md).
