@@ -31,13 +31,15 @@ fn message<'py>(
 ```
 
 `dict!` reuses literal keys and values and accepts ordinary `IntoPyObject`
-expressions. Both unconditional and conditional forms materialize the dictionary
-in one presized `PyDict::from_borrowed_items` call, allowing CPython to select
-compact string-key storage without intermediate table growth or Python pair
-objects. Borrowed Python values stay borrowed during construction. Expressions
-run once; omitted conditional fields do not evaluate their values. Conversion
-errors release temporary construction state and propagate through the caller's
-`PyResult`.
+expressions. Both unconditional and conditional forms pass entries to
+`PyDict::from_borrowed_items`. On full CPython 3.13+ builds outside Windows,
+PyO3 uses a presized bulk constructor that can select compact string-key storage
+without intermediate table growth. On limited API builds, Windows, older
+CPython versions, and other interpreters, PyO3 inserts entries individually.
+Neither path constructs Python pair objects. Borrowed values stay borrowed
+during construction. Expressions run once; omitted conditional fields do not
+evaluate their values. Conversion errors release temporary construction state
+and propagate through the caller's `PyResult`.
 
 Use PyO3's `intern!` directly for individual key lookups. `cached_string!` and
 `cached_bytes!` select from a fixed vocabulary with an uncached fallback. Their
@@ -52,7 +54,8 @@ These static caches follow PyO3's single-interpreter extension model.
 - `protocol` admits and invokes Python's integer-index protocol
   (`has_index`, `has_non_bool_index`, `index`) without replacing provider
   exceptions with application-specific errors, and probes PEP 3118 buffer
-  support (`supports_buffer`) without acquiring a view.
+  support (`supports_buffer`) without acquiring a view. `has_float_slot` checks
+  for the type's `nb_float` slot without invoking conversion.
 - `types` supplies exact-first downcasting (`cast_exact_first`), runtime GIL
   inspection (`runtime_gil_enabled`), contextvars capture
   (`copy_current_context`), sequence-pattern initialization

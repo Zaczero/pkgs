@@ -44,12 +44,12 @@ pub fn runtime_gil_enabled(py: Python<'_>) -> PyResult<bool> {
 
 /// Snapshot the current Python `contextvars.Context`.
 ///
-/// Uses CPython's `PyContext_CopyCurrent` directly on non-limited builds and
-/// caches `contextvars.copy_context` under `Py_LIMITED_API` (`abi3`/`abi3t`).
+/// Uses `PyContext_CopyCurrent` on full CPython builds. Limited API builds
+/// (`abi3`/`abi3t`) and other interpreters cache `contextvars.copy_context`.
 #[inline]
 pub fn copy_current_context(py: Python<'_>) -> PyResult<Py<PyAny>> {
     std::cfg_select! {
-        Py_LIMITED_API => {
+        any(Py_LIMITED_API, PyPy, GraalPy, RustPython) => {
             static COPY_CONTEXT: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
             let func = COPY_CONTEXT.get_or_try_init(py, || {
                 py.import("contextvars")?

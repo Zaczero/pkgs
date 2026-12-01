@@ -23,9 +23,9 @@ impl<'py> EntryValue<'py> {
 /// Stack-backed accumulator for conditional [`dict!`] expansions.
 ///
 /// Collects live key/value entries on the stack up to the macro's compile-time
-/// upper bound `N`, then materializes the dictionary in one presized
-/// [`PyDict::from_borrowed_items`] call so conditional scopes and ASGI events
-/// avoid hash-table growth and rehashing.
+/// upper bound `N`, then passes them to [`PyDict::from_borrowed_items`]. PyO3
+/// uses a presized bulk constructor on full CPython 3.13+ builds outside
+/// Windows and inserts entries individually on other builds.
 #[doc(hidden)]
 pub struct DictEntryBuf<'py, const N: usize> {
     keys: [MaybeUninit<Borrowed<'py, 'py, PyAny>>; N],
@@ -121,8 +121,9 @@ impl<const N: usize> Drop for DictEntryBuf<'_, N> {
 ///
 /// Dynamic expressions run once. False conditional branches do not evaluate
 /// their values. Errors propagate through the caller's `PyResult`. Both
-/// unconditional and conditional forms construct the dictionary in one presized
-/// [`PyDict::from_borrowed_items`] call without intermediate table growth.
+/// unconditional and conditional forms use [`PyDict::from_borrowed_items`],
+/// which constructs a presized dictionary in one call on full CPython 3.13+
+/// builds outside Windows. Other builds insert entries individually.
 #[macro_export]
 macro_rules! dict {
     ($py:expr, { $($items:tt)* }) => {{
