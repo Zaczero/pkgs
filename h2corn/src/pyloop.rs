@@ -473,21 +473,21 @@ impl ShardHandle {
 
         let py_true = PyBool::new(py, true);
         if factory_is_none && stock_create_task {
-            let args: [*mut ffi::PyObject; 5] = [
+            let mut args: [*mut ffi::PyObject; 5] = [
                 ptr::null_mut(),
                 coroutine.as_ptr(),
                 self.event_loop.as_ptr(),
                 self.task_name.as_ptr(),
                 py_true.as_ptr(),
             ];
-            // SAFETY: `args[0]` is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`,
+            // SAFETY: `args[0]` is writable scratch for `PY_VECTORCALL_ARGUMENTS_OFFSET`,
             // `args[1]` is the single positional argument `coroutine`, and the
             // remaining elements match `self.task_kwnames` (2 or 3 entries).
             // Every borrowed pointer stays alive for the duration of the call.
             let result = unsafe {
                 ffi::PyObject_Vectorcall(
                     self.task_type.as_ptr(),
-                    args.as_ptr().add(1),
+                    args.as_mut_ptr().add(1),
                     1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
                     self.task_kwnames.as_ptr(),
                 )
@@ -495,20 +495,20 @@ impl ShardHandle {
             // SAFETY: `PyObject_Vectorcall` returns a new reference or null with an error set.
             unsafe { Bound::from_owned_ptr_or_err(py, result) }
         } else {
-            let args: [*mut ffi::PyObject; 5] = [
-                ptr::null_mut(),
+            let mut args: [*mut ffi::PyObject; 4] = [
                 self.event_loop.as_ptr(),
                 coroutine.as_ptr(),
                 self.task_name.as_ptr(),
                 py_true.as_ptr(),
             ];
-            // SAFETY: `args[0]` is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`,
-            // `args[1]` is the receiver `event_loop`, `args[2]` is `coroutine`,
+            // SAFETY: `args[0]` is the receiver `event_loop`, which the method
+            // vectorcall may temporarily overwrite, `args[1]` is `coroutine`,
             // and the remaining elements match `self.create_task_kwnames` (1 or 2 entries).
+            // Every borrowed pointer stays alive for the duration of the call.
             let result = unsafe {
                 ffi::PyObject_VectorcallMethod(
                     pyo3::intern!(py, "create_task").as_ptr(),
-                    args.as_ptr().add(1),
+                    args.as_mut_ptr(),
                     2 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
                     self.create_task_kwnames.as_ptr(),
                 )

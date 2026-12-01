@@ -12,7 +12,7 @@ use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyList, PyString, PyWeakrefReference,
+    PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyList, PyString, PyWeakrefReference, SendOutput,
 };
 use pyo3_extra::dict;
 use pyo3_extra::types::cast_exact_first;
@@ -693,24 +693,21 @@ struct ReadyAwaitable {
 }
 
 impl ReadyAwaitable {
-    fn next_result(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.result.take().map_or_else(
-            || Err(PyRuntimeError::new_err("awaitable was already awaited")),
-            |result| {
-                // ASGI inbound events are always dicts (never tuples or
-                // exceptions), so CPython sets `StopIteration.value` directly
-                // from the object without allocating a 1-element args tuple.
-                debug_assert!(result.bind(py).is_exact_instance_of::<PyDict>());
-                Err(PyStopIteration::new_err(result))
-            },
-        )
+    fn take_ready(&mut self) -> PyResult<Py<PyAny>> {
+        self.result
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("awaitable was already awaited"))
     }
 }
 
 #[pymethods]
 impl ReadyAwaitable {
     fn send(&mut self, py: Python<'_>, _value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.next_result(py)
+        self.__next__(py)
+    }
+
+    fn __am_send__(&mut self, _value: &Bound<'_, PyAny>) -> PyResult<SendOutput<Py<PyAny>>> {
+        self.take_ready().map(SendOutput::Return)
     }
 
     fn close(&mut self) {
@@ -726,7 +723,11 @@ impl ReadyAwaitable {
     }
 
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.next_result(py)
+        let result = self.take_ready()?;
+        // Inbound events are dicts, so CPython can take StopIteration.value
+        // directly from the object instead of unpacking an argument tuple.
+        debug_assert!(result.bind(py).is_exact_instance_of::<PyDict>());
+        Err(PyStopIteration::new_err(result))
     }
 }
 
@@ -734,14 +735,9 @@ impl ReadyAwaitable {
 ///
 /// Every successful ASGI `send()` resolves to `None`, so instead of building a
 /// fresh awaitable per send we hand out a reference to one cached instance per
-/// shard. It holds no state and takes `&self`, so sharing
-/// it is sound even under repeated or concurrent awaits (including across
-/// free-threaded shard threads): `__next__` just raises a bare `StopIteration`
-/// synchronously, with nothing to corrupt.
-///
-/// The raise carries no argument. `StopIteration()` and `StopIteration(None)`
-/// both have `.value is None`, which is what `await` reads; passing `None`
-/// only differs in `.args`, and costs a one-element tuple on every `send()`.
+/// shard. It holds no state, so repeated or concurrent awaits are safe.
+/// Neither iterator exhaustion nor the send slot needs to set a Python
+/// exception; only a direct Python call to `.send()` raises `StopIteration`.
 #[pyclass(frozen, immutable_type, name = "_ReadyNone")]
 pub(crate) struct ReadyNone;
 
@@ -749,6 +745,10 @@ pub(crate) struct ReadyNone;
 impl ReadyNone {
     fn send(&self, _value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         Err(PyStopIteration::new_err(()))
+    }
+
+    fn __am_send__(&self, py: Python<'_>, _value: &Bound<'_, PyAny>) -> SendOutput<Py<PyAny>> {
+        SendOutput::Return(py.None())
     }
 
     const fn close(&self) {}
@@ -761,8 +761,8 @@ impl ReadyNone {
         self_
     }
 
-    fn __next__(&self) -> PyResult<Py<PyAny>> {
-        Err(PyStopIteration::new_err(()))
+    const fn __next__(&self) -> Option<Py<PyAny>> {
+        None
     }
 }
 

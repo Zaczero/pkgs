@@ -5,9 +5,176 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+#[cfg(not(PyPy))]
+use pyo3::types::iterator::PySendResult;
 
 use super::{ResolveOp, ResolvePayload, RustFuture, new_rust_future};
 use crate::pyloop::ShardHandle;
+
+#[rstest::rstest]
+#[case::none(c_str!("None"))]
+#[case::event(c_str!("{'type': 'http.request'}"))]
+#[case::tuple(c_str!("('first', 'second')"))]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn await_steps_preserve_result_identity(#[case] result: &CStr) {
+    Python::initialize();
+    Python::attach(|py| -> PyResult<()> {
+        let future = new_rust_future(py, &ShardHandle::test_stub(py))?;
+        let expected = py.eval(result, None, None)?;
+        let globals = PyDict::new(py);
+        globals.set_item("future", &future)?;
+        globals.set_item("expected", &expected)?;
+        py.run(
+            c_str!(
+                r#"
+async def consume():
+    return await future
+
+assert not future._asyncio_future_blocking
+for advance in (lambda: next(future), future.send):
+    assert advance() is future
+    assert future._asyncio_future_blocking
+    future._asyncio_future_blocking = False
+"#
+            ),
+            Some(&globals),
+            None,
+        )?;
+        #[cfg(not(PyPy))]
+        let (iterator, none) = {
+            let iterator = future.bind(py).try_iter()?;
+            let none = py.None();
+            assert!(matches!(iterator.send(none.bind(py))?,
+                PySendResult::Next(value) if value.is(future.bind(py))));
+            assert!(
+                future
+                    .bind(py)
+                    .getattr("_asyncio_future_blocking")?
+                    .is_truthy()?
+            );
+            (iterator, none)
+        };
+        let coroutine = globals.get_item("consume")?.unwrap().call0()?;
+        assert!(
+            coroutine
+                .call_method1("send", (py.None(),))?
+                .is(future.bind(py))
+        );
+        let resolved = expected.clone().unbind();
+        RustFuture::resolve(
+            &future,
+            py,
+            ResolvePayload::Simple(Box::new(|_| Ok(resolved))),
+        );
+        #[cfg(not(PyPy))]
+        {
+            assert!(matches!(iterator.send(none.bind(py))?,
+                PySendResult::Return(value) if value.is(&expected)));
+        }
+        globals.set_item("coroutine", coroutine)?;
+        py.run(
+            c_str!(
+                r#"
+import asyncio
+
+assert future.result() is expected
+assert asyncio.run(consume()) is expected
+for operation in (lambda: coroutine.send(None), lambda: next(future), future.send):
+    try:
+        operation()
+    except StopIteration as exc:
+        assert exc.value is expected
+    else:
+        raise AssertionError('resolved future did not stop')
+
+try:
+    future.send(None)
+except StopIteration as exc:
+    assert exc.args == (expected,)
+else:
+    raise AssertionError('resolved future.send did not stop')
+"#
+            ),
+            Some(&globals),
+            None,
+        )
+    })
+    .unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn await_steps_propagate_failures_and_cancellation() {
+    Python::initialize();
+    Python::attach(|py| -> PyResult<()> {
+        let shard = ShardHandle::test_stub(py);
+        let failed = new_rust_future(py, &shard)?;
+        let error = pyo3::exceptions::PyValueError::new_err("conversion failed");
+        let globals = PyDict::new(py);
+        globals.set_item("error", error.value(py))?;
+        globals.set_item("failed", &failed)?;
+        RustFuture::resolve(
+            &failed,
+            py,
+            ResolvePayload::Simple(Box::new(|_| Err(error))),
+        );
+        for name in ["cancelled", "cancelled_with_message", "closed"] {
+            globals.set_item(name, new_rust_future(py, &shard)?)?;
+        }
+        drop(shard);
+        py.run(
+            c_str!(
+                r#"
+import asyncio
+
+async def consume(future):
+    return await future
+
+def observe(operation, exc_type):
+    try:
+        operation()
+    except exc_type as exc:
+        return exc
+    raise AssertionError('future did not raise')
+
+assert cancelled.cancel()
+assert cancelled_with_message.cancel('client disconnected')
+closed.close()
+for future, exc_type, args in (
+    (failed, ValueError, ('conversion failed',)),
+    (cancelled, asyncio.CancelledError, ()),
+    (cancelled_with_message, asyncio.CancelledError, ('client disconnected',)),
+    (closed, asyncio.CancelledError, ()),
+):
+    for operation in (lambda: asyncio.run(consume(future)), lambda: next(future), future.send):
+        exc = observe(operation, exc_type)
+        assert exc.args == args
+        if future is failed:
+            assert exc is error
+"#
+            ),
+            Some(&globals),
+            None,
+        )?;
+        #[cfg(not(PyPy))]
+        {
+            use pyo3::exceptions::asyncio::CancelledError;
+
+            let none = py.None();
+            let err = failed.bind(py).try_iter()?.send(none.bind(py)).unwrap_err();
+            assert!(err.value(py).is(globals.get_item("error")?.unwrap()));
+            let cancelled = globals.get_item("cancelled_with_message")?.unwrap();
+            let err = cancelled.try_iter()?.send(none.bind(py)).unwrap_err();
+            assert!(err.is_instance_of::<CancelledError>(py));
+            assert_eq!(
+                err.value(py).getattr("args")?.extract::<(String,)>()?.0,
+                "client disconnected"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+}
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]

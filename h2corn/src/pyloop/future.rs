@@ -16,7 +16,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyTraceback, PyTuple, PyType};
+use pyo3::types::{PyTraceback, PyTuple, PyType, SendOutput};
 use smallvec::SmallVec;
 use tokio::task::AbortHandle;
 
@@ -243,10 +243,18 @@ impl RustFuture {
         }
     }
 
-    fn take_step_value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.current_result(py) {
-            Ok(value) => Err(PyStopIteration::new_err((value,))),
-            Err(err) => Err(err),
+    fn step(self_: &Bound<'_, Self>) -> PyResult<SendOutput<Py<PyAny>>> {
+        let py = self_.py();
+        let this = self_.get();
+        match this.snapshot(py) {
+            ResultSnapshot::Pending => {
+                // Yield self so Task.__step registers __wakeup and suspends.
+                this.blocking.store(true, Ordering::Relaxed);
+                Ok(SendOutput::Next(self_.as_any().clone().unbind()))
+            },
+            ResultSnapshot::Ready(value) => Ok(SendOutput::Return(value)),
+            ResultSnapshot::Failed(exc) => Err(PyErr::from_value(exc.into_bound(py))),
+            ResultSnapshot::Cancelled(msg) => Err(cancelled_error(py, msg.as_ref())),
         }
     }
 
@@ -289,19 +297,20 @@ impl RustFuture {
         let kwnames = CONTEXT_KWNAMES.get_or_try_init(py, || {
             Ok::<_, PyErr>(PyTuple::new(py, [pyo3::intern!(py, "context")])?.unbind())
         })?;
-        let args: [*mut ffi::PyObject; 4] = [
+        let mut args: [*mut ffi::PyObject; 4] = [
             ptr::null_mut(),
             callback.as_ptr(),
             future.as_ptr(),
             context.as_ptr(),
         ];
-        // SAFETY: `args[0]` is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`,
+        // SAFETY: `args[0]` is writable scratch for `PY_VECTORCALL_ARGUMENTS_OFFSET`,
         // `args[1..3]` are positional `(callback, future)`, and `args[3]` is the
-        // keyword value matching `kwnames = ("context",)`.
+        // keyword value matching `kwnames = ("context",)`. Every borrowed
+        // pointer stays alive for the duration of the call.
         let result = unsafe {
             ffi::PyObject_Vectorcall(
                 call_soon.as_ptr(),
-                args.as_ptr().add(1),
+                args.as_mut_ptr().add(1),
                 2 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
                 kwnames.as_ptr(),
             )
@@ -536,21 +545,27 @@ impl RustFuture {
         self_
     }
 
-    fn __next__(self_: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
-        let py = self_.py();
-        let this = self_.get();
-        if matches!(&*this.state.lock(), FutureState::Pending { .. }) {
-            // First poll while pending: yield self with the blocking flag
-            // set, so Task.__step registers __wakeup and suspends.
-            this.blocking.store(true, Ordering::Relaxed);
-            return Ok(self_.as_any().clone().unbind());
+    fn __next__(self_: &Bound<'_, Self>) -> PyResult<Option<Py<PyAny>>> {
+        match Self::step(self_)? {
+            SendOutput::Next(value) => Ok(Some(value)),
+            SendOutput::Return(value) if value.is_none(self_.py()) => Ok(None),
+            SendOutput::Return(value) => Err(PyStopIteration::new_err((value,))),
         }
-        this.take_step_value(py)
+    }
+
+    fn __am_send__(
+        self_: &Bound<'_, Self>,
+        _value: &Bound<'_, PyAny>,
+    ) -> PyResult<SendOutput<Py<PyAny>>> {
+        Self::step(self_)
     }
 
     #[pyo3(signature = (_value = None))]
     fn send(self_: &Bound<'_, Self>, _value: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
-        Self::__next__(self_)
+        match Self::step(self_)? {
+            SendOutput::Next(value) => Ok(value),
+            SendOutput::Return(value) => Err(PyStopIteration::new_err((value,))),
+        }
     }
 
     #[pyo3(signature = (exc_type, exc_val = None, exc_tb = None))]

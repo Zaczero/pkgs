@@ -9,14 +9,14 @@ use pyo3::ffi::c_str;
 use pyo3::types::{
     PyAnyMethods as _, PyBytes, PyDict, PyDictMethods as _, PyList, PyString, PyTuple,
 };
-use pyo3::{PyResult, Python};
+use pyo3::{Py, PyResult, Python};
 use pyo3_extra::dict;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::{
-    AsgiMessage, EventSource, HttpInboundEvent, HttpOutboundType, ReceiveResolve, Requeueable,
-    ResolveOp, WebSocketOutboundEvent, WebSocketOutboundType, build_http_inbound_event,
-    parse_http_outbound_event, parse_websocket_outbound_event,
+    AsgiMessage, EventSource, HttpInboundEvent, HttpOutboundType, ReadyAwaitable, ReadyNone,
+    ReceiveResolve, Requeueable, ResolveOp, WebSocketOutboundEvent, WebSocketOutboundType,
+    build_http_inbound_event, parse_http_outbound_event, parse_websocket_outbound_event,
 };
 use crate::config::{ConfiguredResponseHeader, ResponseHeaderConfig};
 use crate::error::{AsgiContainer, AsgiError, ErrorKind, HttpResponseError, WebSocketError};
@@ -67,6 +67,122 @@ impl EventSource for CountingEventSource {
 
 fn init_python() {
     Python::initialize();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn ready_none_can_be_reused_through_each_await_entry_point() {
+    init_python();
+    Python::attach(|py| -> PyResult<()> {
+        let ready = Py::new(py, ReadyNone)?.into_bound(py);
+        #[cfg(not(PyPy))]
+        {
+            use pyo3::types::iterator::PySendResult;
+
+            let iterator = ready.try_iter()?;
+            for _ in 0..2 {
+                assert!(matches!(iterator.send(py.None().bind(py))?,
+                    PySendResult::Return(value) if value.is_none()));
+            }
+        }
+        let globals = PyDict::new(py);
+        globals.set_item("ready", ready)?;
+        py.run(
+            c_str!(
+                r#"
+import asyncio
+
+async def use_ready():
+    assert await ready is None
+    await asyncio.sleep(0)
+    assert await ready is None
+
+async def main():
+    await asyncio.gather(use_ready(), use_ready())
+
+asyncio.run(main())
+ready.close()
+for operation in (lambda: next(ready), lambda: ready.send(None)):
+    try:
+        operation()
+    except StopIteration as exc:
+        assert exc.value is None
+        assert exc.args == ()
+    else:
+        raise AssertionError('ready iterator did not stop')
+"#
+            ),
+            Some(&globals),
+            None,
+        )
+    })
+    .unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn ready_event_is_consumed_once_or_closed() {
+    init_python();
+    Python::attach(|py| -> PyResult<()> {
+        let event = dict!(py, {"type" => "http.request", "more_body" => false});
+        let new_ready = || {
+            Py::new(py, ReadyAwaitable {
+                result: Some(event.clone().unbind().into_any()),
+            })
+        };
+        #[cfg(not(PyPy))]
+        {
+            use pyo3::exceptions::PyRuntimeError;
+            use pyo3::types::iterator::PySendResult;
+
+            let iterator = new_ready()?.bind(py).try_iter()?;
+            let none = py.None();
+            assert!(matches!(iterator.send(none.bind(py))?,
+                PySendResult::Return(value) if value.is(&event)));
+            assert!(
+                iterator
+                    .send(none.bind(py))
+                    .unwrap_err()
+                    .is_instance_of::<PyRuntimeError>(py)
+            );
+        }
+        let globals = PyDict::new(py);
+        globals.set_item("event", event.clone())?;
+        for name in ["via_await", "via_next", "via_send", "closed"] {
+            globals.set_item(name, new_ready()?)?;
+        }
+        py.run(
+            c_str!(
+                r#"
+import asyncio
+
+async def consume(ready):
+    return await ready
+
+assert asyncio.run(consume(via_await)) is event
+for operation in (lambda: next(via_next), lambda: via_send.send(None)):
+    try:
+        operation()
+    except StopIteration as exc:
+        assert exc.value is event
+    else:
+        raise AssertionError('ready event was not returned')
+
+closed.close()
+for ready in (via_await, via_next, via_send, closed):
+    try:
+        asyncio.run(consume(ready))
+    except RuntimeError as exc:
+        assert str(exc) == 'awaitable was already awaited'
+    else:
+        raise AssertionError('ready event was available twice or after close')
+"#
+            ),
+            Some(&globals),
+            None,
+        )
+    })
+    .unwrap();
 }
 
 #[test]
