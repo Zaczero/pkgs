@@ -391,7 +391,7 @@ pub(crate) fn snapshot_arrow_array(
     if let Ok(owned) = value.cast::<OwnedArrowArray>() {
         return Ok(owned.clone().unbind());
     }
-    let capsules = value.call_method1("__arrow_c_array__", (py.None(),))?;
+    let capsules = value.call_method1(pyo3::intern!(py, "__arrow_c_array__"), (py.None(),))?;
     let capsules = capsules.cast::<PyTuple>()?;
     if capsules.len() != 2 {
         return Err(PyTypeError::new_err(

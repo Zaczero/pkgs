@@ -87,6 +87,7 @@ _EXACT_INTS: list[int] = [
     10**18,  # exact in binary64
     -(2**63),  # i64::MIN = -2^63 — exact power of two
     2**100,  # beyond u64; exact power of two
+    -(2**100),  # below i64::MIN; exact power of two
 ]
 
 # Not exactly representable as f64 (reject on integer token / Python int).
@@ -99,6 +100,7 @@ _INEXACT_INTS: list[int] = [
     2**63 - 1,  # i64::MAX
     2**64 - 1,  # u64::MAX
     2**100 + 1,
+    -(2**100 + 1),
 ]
 
 

@@ -498,9 +498,7 @@ impl ListArray {
                 Ok(index) => index,
                 Err(error)
                     if error.is_instance_of::<PyTypeError>(item.py())
-                        && candidate
-                            .getattr_opt(pyo3::intern!(item.py(), "__index__"))?
-                            .is_none() =>
+                        && !pyo3_extra::protocol::has_index(&candidate) =>
                 {
                     return Ok(None);
                 },

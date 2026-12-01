@@ -95,7 +95,10 @@ fn shapely_wkb_batch<'py>(
     let is_list = values.cast::<PyList>().is_ok();
     let value_type = values.get_type();
     let is_ndarray = value_type.name()? == "ndarray"
-        && value_type.getattr("__module__")?.extract::<&str>()? == "numpy";
+        && value_type
+            .getattr(pyo3::intern!(values.py(), "__module__"))?
+            .extract::<&str>()?
+            == "numpy";
     let Some(first) = items.first() else {
         return Ok(None);
     };
@@ -222,7 +225,10 @@ impl PyGeometryArray {
         }
         let value_type = values.get_type();
         let is_ndarray = value_type.name()? == "ndarray"
-            && value_type.getattr("__module__")?.extract::<&str>()? == "numpy";
+            && value_type
+                .getattr(pyo3::intern!(values.py(), "__module__"))?
+                .extract::<&str>()?
+                == "numpy";
         if values.cast::<PyList>().is_err() && !is_ndarray {
             let explicit_crs = parse_crs(crs)?;
             let explicit_epoch = coordinate_epoch_option("epoch", epoch)?;
@@ -400,19 +406,19 @@ impl PyGeometryArray {
         let features = PyList::empty(py);
         for (row, text) in geometry_texts.iter().enumerate() {
             let feature = PyDict::new(py);
-            feature.set_item("type", "Feature")?;
-            feature.set_item("id", row)?;
-            feature.set_item("properties", PyDict::new(py))?;
+            feature.set_item(pyo3::intern!(py, "type"), "Feature")?;
+            feature.set_item(pyo3::intern!(py, "id"), row)?;
+            feature.set_item(pyo3::intern!(py, "properties"), PyDict::new(py))?;
             let geometry = match text {
                 Some(text) => crate::boundary::json_text_to_py(py, text)?.into_bound(py),
                 None => py.None().into_bound(py),
             };
-            feature.set_item("geometry", geometry)?;
+            feature.set_item(pyo3::intern!(py, "geometry"), geometry)?;
             features.append(feature)?;
         }
         let collection = PyDict::new(py);
-        collection.set_item("type", "FeatureCollection")?;
-        collection.set_item("features", features)?;
+        collection.set_item(pyo3::intern!(py, "type"), "FeatureCollection")?;
+        collection.set_item(pyo3::intern!(py, "features"), features)?;
         Ok(collection)
     }
     /// Per-geometry ordinate layout (see `Geometry.coordinate_axes`), with

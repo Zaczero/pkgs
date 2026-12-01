@@ -424,9 +424,12 @@ fn parse_uint64_ids(ids: &Bound<'_, PyAny>) -> PyResult<Option<Vec<u64>>> {
             "cell array ids must be zero- or one-dimensional",
         ));
     }
+    let dtype = array.dtype();
+    let kind = dtype.kind();
+    let itemsize = dtype.itemsize();
     macro_rules! try_array {
         ($ty:ty, $kind:literal) => {
-            if array.dtype().kind() == $kind && array.dtype().itemsize() == size_of::<$ty>() {
+            if kind == $kind && itemsize == size_of::<$ty>() {
                 if array.len() == 0 {
                     return Ok(Some(Vec::new()));
                 }
@@ -448,12 +451,7 @@ fn parse_uint64_ids(ids: &Bound<'_, PyAny>) -> PyResult<Option<Vec<u64>>> {
     try_array!(i32, b'i');
     try_array!(i64, b'i');
     try_array!(isize, b'i');
-    if array
-        .getattr("dtype")?
-        .getattr("kind")?
-        .extract::<String>()?
-        == "f"
-    {
+    if kind == b'f' {
         return Err(PyTypeError::new_err(
             "cell array ids must be integers representable as uint64, not floats",
         ));

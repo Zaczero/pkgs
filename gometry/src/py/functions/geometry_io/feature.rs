@@ -58,7 +58,7 @@ fn set_feature_id(feature: &Bound<'_, PyDict>, value: Option<&Bound<'_, PyAny>>)
             "feature id must be a string or finite number",
         ));
     }
-    feature.set_item("id", value)
+    feature.set_item(pyo3::intern!(feature.py(), "id"), value)
 }
 
 fn require_geojson_shape(shape: &Shape, crs: Option<&str>) -> PyResult<()> {
@@ -78,13 +78,13 @@ fn feature_dict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let properties = properties_value(py, properties, preserve_explicit_null)?;
     let feature = PyDict::new(py);
-    feature.set_item("type", "Feature")?;
+    feature.set_item(pyo3::intern!(py, "type"), "Feature")?;
     if let Some(geometry) = geometry {
-        feature.set_item("geometry", geometry)?;
+        feature.set_item(pyo3::intern!(py, "geometry"), geometry)?;
     } else {
-        feature.set_item("geometry", py.None())?;
+        feature.set_item(pyo3::intern!(py, "geometry"), py.None())?;
     }
-    feature.set_item("properties", properties)?;
+    feature.set_item(pyo3::intern!(py, "properties"), properties)?;
     set_feature_id(&feature, id)?;
     Ok(feature)
 }
@@ -513,7 +513,7 @@ fn to_feature_collection_impl(
         features.append(feature)?;
     }
     let collection = PyDict::new(py);
-    collection.set_item("type", "FeatureCollection")?;
-    collection.set_item("features", features)?;
+    collection.set_item(pyo3::intern!(py, "type"), "FeatureCollection")?;
+    collection.set_item(pyo3::intern!(py, "features"), features)?;
     Ok(collection.unbind())
 }

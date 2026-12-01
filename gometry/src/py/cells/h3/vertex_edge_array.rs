@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use numpy::PyArrayMethods as _;
+use numpy::PyArrayDescrMethods as _;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::PyAnyMethods as _;
 use pyo3::types::{PyAny, PyTuple};
@@ -22,7 +22,9 @@ use crate::py::cells::h3::{
     h3_edge_index, h3_vertex_index, validate_h3_index_ids,
 };
 use crate::py::cells::{GridKind, Point, PyCellArray, Shape, sort_value_counts};
-use crate::py::numpy::{ImmutableSliceOwner, float64_array, frozen_i64_owner};
+use crate::py::numpy::{
+    ImmutableSliceOwner, float64_array, frozen_i64_owner, object_array, requested_dtype,
+};
 use crate::py::row::{RowContainer, RowGetItemContainer, RowIterState, array_getitem};
 
 fn hex_token(id: u64) -> String {
@@ -719,16 +721,11 @@ macro_rules! h3_index_array_common {
                 copy: Option<bool>,
             ) -> PyResult<Py<PyAny>> {
                 let py = slf.py();
-                let mut requested_dtype = None;
+                let mut ids_dtype = None;
                 let mut native = true;
-                if let Some(dtype) = dtype
-                    && !dtype.is_none()
-                {
-                    let numpy = crate::py::numpy::numpy_module(py)?;
-                    let dtype = numpy.getattr("dtype")?.call1((dtype,))?;
-                    let kind = dtype.getattr("kind")?.extract::<String>()?;
-                    let itemsize = dtype.getattr("itemsize")?.extract::<usize>()?;
-                    if kind == "O" {
+                if let Some(dtype) = requested_dtype(py, dtype)? {
+                    let kind = dtype.kind();
+                    if kind == b'O' {
                         if copy == Some(false) {
                             return Err(crate::GeometryError::new_err(
                                 "gometry cannot return the requested array without copying",
@@ -747,20 +744,15 @@ macro_rules! h3_index_array_common {
                             }
                             values
                         };
-                        let array = numpy::PyArray1::from_owned_object_array(
-                            py,
-                            numpy::ndarray::Array1::from_vec(values),
-                        );
-                        array.try_readwrite()?.make_nonwriteable();
-                        return Ok(array.into_any().unbind());
+                        return Ok(object_array(py, values));
                     }
-                    if kind != "u" || itemsize != size_of::<u64>() {
+                    if kind != b'u' || dtype.itemsize() != size_of::<u64>() {
                         return Err(crate::GeometryError::new_err(
                             "dtype must be uint64, object, or None",
                         ));
                     }
-                    native = dtype.getattr("isnative")?.extract::<bool>()?;
-                    requested_dtype = Some(dtype);
+                    native = dtype.is_native_byteorder().unwrap_or(true);
+                    ids_dtype = Some(dtype);
                 }
                 if !native && copy == Some(false) {
                     return Err(crate::GeometryError::new_err(
@@ -784,8 +776,8 @@ macro_rules! h3_index_array_common {
                     Self::to_numpy(slf)?
                 };
                 if !native {
-                    let dtype = requested_dtype.expect("non-native ids require a requested dtype");
-                    return crate::py::numpy::astype_readonly(array.bind(py), &dtype);
+                    let dtype = ids_dtype.expect("non-native ids require a requested dtype");
+                    return crate::py::numpy::astype_readonly(array.bind(py), dtype.as_any());
                 }
                 Ok(array)
             }

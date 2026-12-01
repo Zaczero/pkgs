@@ -1,3 +1,5 @@
+use numpy::PyArrayDescrMethods as _;
+
 use super::*;
 
 fn parse_compact_floor(
@@ -221,7 +223,7 @@ impl PyCellArray {
         dtype: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<CellNumpyArrayKind> {
         // Omitted dtype and explicit None both mean the grid default.
-        if dtype.is_none_or(pyo3::types::PyAnyMethods::is_none) {
+        let Some(dtype) = requested_dtype(py, dtype)? else {
             return Ok(
                 if self.kind() == GridKind::GeohashCell || self.has_missing(py) {
                     CellNumpyArrayKind::Objects
@@ -232,15 +234,11 @@ impl PyCellArray {
                     }
                 },
             );
-        }
-        let dtype = dtype.expect("checked non-None above");
-        let numpy = numpy_module(py)?;
-        let dtype = numpy.getattr("dtype")?.call1((dtype,))?;
-        let kind = dtype.getattr("kind")?.extract::<String>()?;
-        let itemsize = dtype.getattr("itemsize")?.extract::<usize>()?;
-        if kind == "O" {
+        };
+        let kind = dtype.kind();
+        if kind == b'O' {
             Ok(CellNumpyArrayKind::Objects)
-        } else if kind == "u" && itemsize == size_of::<u64>() {
+        } else if kind == b'u' && dtype.itemsize() == size_of::<u64>() {
             if self.kind() == GridKind::GeohashCell {
                 return Err(GeometryError::new_err(
                     "geohash CellArray has string tokens, not public uint64 ids; use dtype=object or .token",
@@ -252,8 +250,8 @@ impl PyCellArray {
                 ));
             }
             Ok(CellNumpyArrayKind::Ids {
-                native: dtype.getattr("isnative")?.extract::<bool>()?,
-                dtype: Some(dtype.unbind()),
+                native: dtype.is_native_byteorder().unwrap_or(true),
+                dtype: Some(dtype.into_any().unbind()),
             })
         } else {
             Err(GeometryError::new_err(
@@ -264,10 +262,7 @@ impl PyCellArray {
 
     pub(super) fn object_numpy_array(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let values = self.to_cell_list(py)?;
-        let array =
-            numpy::PyArray1::from_owned_object_array(py, numpy::ndarray::Array1::from_vec(values));
-        array.try_readwrite()?.make_nonwriteable();
-        Ok(array.into_any().unbind())
+        Ok(object_array(py, values))
     }
 
     fn hierarchy_predicate(

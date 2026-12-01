@@ -6,6 +6,7 @@ use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyRuntimeError};
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PySlice, PyString, PyTuple};
 
 use crate::PyGeometryArray;
@@ -113,10 +114,10 @@ impl FeaturePropertyMapping {
         available(self.values.as_ref())?.bind(py).contains(key)
     }
 
-    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyIterator>> {
         Ok(available(self.values.as_ref())?
             .bind(py)
-            .call_method0("__iter__")?
+            .try_iter()?
             .unbind())
     }
 
@@ -247,17 +248,20 @@ fn concat_part<'py>(
 }
 
 fn column_value(column: &Bound<'_, PyAny>, physical: usize) -> PyResult<Py<PyAny>> {
-    let value = column.get_item(physical)?;
-    if column.cast_exact::<PyTuple>().is_ok() || column.cast_exact::<OwnedArrowColumn>().is_ok() {
-        Ok(value.unbind())
-    } else {
-        Ok(column
-            .py()
-            .import("gometry._feature_values")?
-            .getattr("column_value")?
-            .call1((value,))?
-            .unbind())
+    static COLUMN_VALUE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+    if let Ok(tuple) = column.cast_exact::<PyTuple>() {
+        return Ok(tuple.get_borrowed_item(physical)?.to_owned().unbind());
     }
+    let py = column.py();
+    if let Ok(arrow) = column.cast_exact::<OwnedArrowColumn>() {
+        return arrow.get().get_cell(py, physical);
+    }
+    let value = column.get_item(physical)?;
+    Ok(COLUMN_VALUE
+        .import(py, "gometry._feature_values", "column_value")?
+        .call1((value,))?
+        .unbind())
 }
 
 impl FeaturePropertyRows {

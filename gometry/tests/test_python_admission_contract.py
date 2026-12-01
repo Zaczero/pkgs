@@ -125,6 +125,49 @@ def test_scalar_float_providers_are_admitted_once_and_must_be_finite() -> None:
         gm.Point(0, 0).skew(x_angle=RaisingFloat())
 
 
+def test_point_binds_float_descriptor_once() -> None:
+    bindings = []
+
+    class FloatDescriptor:
+        def __get__(self, instance, owner):
+            bindings.append(instance)
+            return lambda: 1.5
+
+    class Scalar:
+        __float__ = FloatDescriptor()
+
+    value = Scalar()
+    assert gm.Point(value, 2.0).x == 1.5
+    assert bindings == [value]
+
+
+def test_point_preserves_numeric_slot_semantics() -> None:
+    class IndexScalar:
+        def __index__(self) -> int:
+            return -1
+
+    class FloatSubclass(float):
+        @property
+        def __float__(self):
+            raise AssertionError('C float conversion must not bind this descriptor')
+
+    assert gm.Point(IndexScalar(), FloatSubclass(2.5)).to_wkt() == 'POINT (-1 2.5)'
+
+    failure = TypeError('index provider failed')
+
+    class FailingIndex:
+        def __index__(self) -> int:
+            raise failure
+
+    with pytest.raises(TypeError) as raised:
+        gm.Point(FailingIndex(), 2.0)
+    assert raised.value is failure
+
+    with pytest.raises(TypeError) as raised:
+        gm.LineString([(0, 0), (FailingIndex(), 2.0)])
+    assert raised.value is failure
+
+
 def test_scalar_float_classification_does_not_reprobe_stateful_values() -> None:
     class OnceFloat:
         def __init__(self, value: float) -> None:

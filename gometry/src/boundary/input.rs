@@ -7,6 +7,7 @@ use numpy::PyUntypedArray;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
+use pyo3_extra::protocol::{has_float_slot, has_index};
 
 use crate::boundary::FloatInput;
 use crate::geometry::OriginSpec;
@@ -114,35 +115,42 @@ pub(crate) fn py_index_object<'py>(
     pyo3_extra::protocol::index(value)
 }
 
-/// Try the public float-like scalar protocol without treating provider
-/// failures as a failed classification. A plain ``TypeError`` means the
-/// value is a sequence; every other exception belongs to the provider.
-pub(crate) fn f64_scalar(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
-    reject_masked_array(value)?;
-    match value.extract::<f64>() {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_instance_of::<PyTypeError>(value.py()) => {
-            if value.cast::<PyUntypedArray>().is_ok() {
-                return Ok(None);
-            }
-            if value
-                .getattr_opt(pyo3::intern!(value.py(), "__float__"))?
-                .is_some()
-            {
-                Err(error)
-            } else {
-                Ok(None)
-            }
-        },
-        Err(error) => Err(error),
+/// Convert a number once, without looking up special methods as attributes.
+/// With `ALLOW_ARRAY_SEQUENCE`, an ndarray that cannot convert to a scalar
+/// can also return `None`; otherwise, only absent numeric slots do.
+fn f64_number<const ALLOW_ARRAY_SEQUENCE: bool>(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    if let Ok(float) = value.cast_exact::<PyFloat>() {
+        return Ok(Some(float.value()));
     }
+    if value.cast_exact::<PyInt>().is_ok() {
+        return value.extract().map(Some);
+    }
+    reject_masked_array(value)?;
+    if has_float_slot(value) || has_index(value) {
+        match value.extract::<f64>() {
+            Err(error)
+                if ALLOW_ARRAY_SEQUENCE
+                    && error.is_instance_of::<PyTypeError>(value.py())
+                    && value.cast::<PyUntypedArray>().is_ok() =>
+            {
+                Ok(None)
+            },
+            result => result.map(Some),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+/// Try scalar conversion, deferring ndarray conversion TypeErrors to the
+/// sequence lane (0-D numeric arrays can convert successfully).
+pub(crate) fn f64_scalar(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    f64_number::<true>(value)
 }
 
 pub(crate) fn f64_scalar_named(name: &str, value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
     match f64_scalar(value) {
-        Err(_error) if value.cast::<PyInt>().is_ok() || value.cast::<PyFloat>().is_ok() => Err(
-            PyTypeError::new_err(format!("{name} must be a finite float")),
-        ),
+        Err(_error) if value.cast_exact::<PyInt>().is_ok() => Err(not_a_float(name)),
         result => result,
     }
 }
@@ -417,20 +425,10 @@ pub(crate) fn parse_affine_matrix(matrix: &Bound<'_, PyAny>) -> PyResult<[f64; 6
         6,
         |item| {
             let name = names.next().expect("the affine matrix has six values");
-            match finite_f64_required(name, &item) {
-                Ok(value) => Ok(value),
-                Err(error)
-                    if error.is_instance_of::<PyTypeError>(matrix.py())
-                        && item
-                            .getattr_opt(pyo3::intern!(matrix.py(), "__float__"))?
-                            .is_none() =>
-                {
-                    Err(GeometryError::new_err(
-                        "affine matrix must be a sequence of 6 finite numbers",
-                    ))
-                },
-                Err(error) => Err(error),
-            }
+            let value = f64_required_with(name, &item, || {
+                GeometryError::new_err("affine matrix must be a sequence of 6 finite numbers")
+            })?;
+            require_finite(name, value, GeometryError::new_err)
         },
         |_| GeometryError::new_err("affine matrix must have exactly 6 elements"),
     )?;
@@ -490,12 +488,7 @@ pub(crate) fn parse_xy_pair(value: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
     ))
 }
 
-fn finite_f64_with(
-    name: &str,
-    value: &Bound<'_, PyAny>,
-    make_err: impl FnOnce(String) -> PyErr,
-) -> PyResult<f64> {
-    let value = f64_required(name, value)?;
+fn require_finite(name: &str, value: f64, make_err: impl FnOnce(String) -> PyErr) -> PyResult<f64> {
     if value.is_finite() {
         Ok(value)
     } else {
@@ -504,46 +497,49 @@ fn finite_f64_with(
 }
 
 pub(crate) fn finite_f64_required(name: &str, value: &Bound<'_, PyAny>) -> PyResult<f64> {
-    finite_f64_with(name, value, GeometryError::new_err)
+    require_finite(name, f64_required(name, value)?, GeometryError::new_err)
 }
 
 /// [`finite_f64_required`] for coordinate ordinates: a non-finite coordinate
 /// is a structural geometry rule, so it raises `InvalidGeometryError` (matching the
 /// column lanes), not the generic parameter class.
 pub(crate) fn finite_coordinate_required(name: &str, value: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let value = match f64_required(name, value) {
-        Ok(value) => value,
-        Err(_error) if value.cast::<PyInt>().is_ok() || value.cast::<PyFloat>().is_ok() => {
+    finite_coordinate_with(name, value, || not_a_float(name))
+}
+
+pub(super) fn finite_coordinate_with(
+    name: &str,
+    value: &Bound<'_, PyAny>,
+    on_absence: impl FnOnce() -> PyErr,
+) -> PyResult<f64> {
+    let value = match f64_number::<false>(value) {
+        Ok(value) => value.ok_or_else(on_absence)?,
+        Err(_error) if value.cast_exact::<PyInt>().is_ok() => {
             return Err(InvalidGeometryError::new_err(format!(
                 "{name} must be finite"
             )));
         },
         Err(error) => return Err(error),
     };
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(InvalidGeometryError::new_err(format!(
-            "{name} must be finite"
-        )))
-    }
+    require_finite(name, value, InvalidGeometryError::new_err)
+}
+
+fn not_a_float(name: &str) -> PyErr {
+    PyTypeError::new_err(format!("{name} must be a finite float"))
 }
 
 pub(crate) fn f64_required(name: &str, value: &Bound<'_, PyAny>) -> PyResult<f64> {
-    reject_masked_array(value)?;
-    let has_float_provider = value
-        .getattr_opt(pyo3::intern!(value.py(), "__float__"))?
-        .is_some();
-    match value.extract::<f64>() {
-        Ok(value) => Ok(value),
-        Err(error) if error.is_instance_of::<PyTypeError>(value.py()) && !has_float_provider => {
-            Err(PyTypeError::new_err(format!(
-                "{name} must be a finite float"
-            )))
-        },
-        Err(_error) if value.cast::<PyInt>().is_ok() || value.cast::<PyFloat>().is_ok() => Err(
-            PyTypeError::new_err(format!("{name} must be a finite float")),
-        ),
+    f64_required_with(name, value, || not_a_float(name))
+}
+
+pub(super) fn f64_required_with(
+    name: &str,
+    value: &Bound<'_, PyAny>,
+    on_absence: impl FnOnce() -> PyErr,
+) -> PyResult<f64> {
+    match f64_number::<false>(value) {
+        Ok(value) => value.ok_or_else(on_absence),
+        Err(_error) if value.cast_exact::<PyInt>().is_ok() => Err(not_a_float(name)),
         Err(error) => Err(error),
     }
 }

@@ -171,6 +171,15 @@ impl OwnedArrowColumn {
         Self::from_chunks(Arc::clone(&self.schema), output)
     }
 
+    /// Read a logical cell without Python index conversion. The caller's row
+    /// count need not match this column's length.
+    pub(crate) fn get_cell(&self, py: Python<'_>, index: usize) -> PyResult<Py<PyAny>> {
+        if index >= self.__len__() {
+            return Err(PyIndexError::new_err("Arrow column index out of range"));
+        }
+        self.cell(py, index)
+    }
+
     #[expect(
         clippy::indexing_slicing,
         clippy::arithmetic_side_effects,

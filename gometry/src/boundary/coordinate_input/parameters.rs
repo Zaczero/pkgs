@@ -1,4 +1,5 @@
 use super::*;
+use crate::boundary::input::{f64_required_with, finite_coordinate_with};
 
 /// How a float input is admitted: coordinates are finite values from a
 /// scalar or one-dimensional column; parameters accept any float.
@@ -10,20 +11,10 @@ pub(crate) enum FloatInput {
 
 impl FloatInput {
     pub(crate) fn item(self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<f64> {
-        let parsed = match self {
-            Self::Coordinate => crate::finite_coordinate_required(name, value),
-            Self::Parameter => f64_required(name, value),
-        };
-        match parsed {
-            Err(error)
-                if error.is_instance_of::<PyTypeError>(value.py())
-                    && value
-                        .getattr_opt(pyo3::intern!(value.py(), "__float__"))?
-                        .is_none() =>
-            {
-                Err(not_a_float_iterable(name))
-            },
-            parsed => parsed,
+        let on_absence = || not_a_float_iterable(name);
+        match self {
+            Self::Coordinate => finite_coordinate_with(name, value, on_absence),
+            Self::Parameter => f64_required_with(name, value, on_absence),
         }
     }
 }
@@ -69,7 +60,7 @@ pub(super) fn coordinate_scalar_named(
 ) -> PyResult<Option<f64>> {
     let scalar = match f64_scalar_named(name, value) {
         Ok(scalar) => scalar,
-        Err(_error) if value.cast::<PyInt>().is_ok() || value.cast::<PyFloat>().is_ok() => {
+        Err(_error) if value.cast_exact::<PyInt>().is_ok() => {
             return Err(InvalidGeometryError::new_err(format!(
                 "{name} must be finite"
             )));

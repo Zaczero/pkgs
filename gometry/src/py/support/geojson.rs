@@ -1,6 +1,6 @@
-use pyo3::PyErr;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::types::{PyDict, PyFloat, PyList, PyString};
+use pyo3::{PyErr, ffi};
 
 use crate::py::errors::parse_error;
 use crate::py::support::{
@@ -127,7 +127,10 @@ pub(crate) fn is_concrete_batch(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     }
     let value_type = value.get_type();
     Ok(value_type.name()? == "ndarray"
-        && value_type.getattr("__module__")?.extract::<&str>()? == "numpy")
+        && value_type
+            .getattr(pyo3::intern!(value.py(), "__module__"))?
+            .extract::<&str>()?
+            == "numpy")
 }
 
 /// Materialize a recognized foreign column as native Python row values.
@@ -139,11 +142,16 @@ pub(crate) fn normalize_format_column<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let mut kind = None;
-    let mro = value.get_type().getattr("__mro__")?;
+    let py = value.py();
+    let mro = value.get_type().getattr(pyo3::intern!(py, "__mro__"))?;
     for base in mro.try_iter()? {
         let base = base?;
-        let name = base.getattr("__name__")?.extract::<String>()?;
-        let module = base.getattr("__module__")?.extract::<String>()?;
+        let name = base
+            .getattr(pyo3::intern!(py, "__name__"))?
+            .extract::<String>()?;
+        let module = base
+            .getattr(pyo3::intern!(py, "__module__"))?
+            .extract::<String>()?;
         if name == "Series" && (module == "pandas" || module == "pandas.core.series") {
             kind = Some("pandas");
             break;
@@ -161,11 +169,10 @@ pub(crate) fn normalize_format_column<'py>(
         return Ok(None);
     };
 
-    let py = value.py();
     let method = match kind {
-        "pandas" => "tolist",
-        "polars" => "to_list",
-        "arrow" => "to_pylist",
+        "pandas" => pyo3::intern!(py, "tolist"),
+        "polars" => pyo3::intern!(py, "to_list"),
+        "arrow" => pyo3::intern!(py, "to_pylist"),
         _ => unreachable!("the recognized column kind has one conversion method"),
     };
     let values = value.call_method0(method)?.cast::<PyList>()?.clone();
@@ -174,8 +181,8 @@ pub(crate) fn normalize_format_column<'py>(
     }
 
     let missing = value
-        .call_method0("isna")?
-        .call_method0("tolist")?
+        .call_method0(pyo3::intern!(py, "isna"))?
+        .call_method0(pyo3::intern!(py, "tolist"))?
         .cast::<PyList>()?
         .clone();
     if missing.len() != values.len() {
@@ -298,7 +305,10 @@ fn py_int_to_json_number(value: &Bound<'_, PyAny>) -> PyResult<Value> {
         ))
         .into());
     }
-    let as_int = value.py().get_type::<PyInt>().call1((float,))?;
+    // SAFETY: `float` is finite and the interpreter is attached. The result
+    // is a new reference, or NULL with a Python error.
+    let as_int =
+        unsafe { Bound::from_owned_ptr_or_err(value.py(), ffi::PyLong_FromDouble(float)) }?;
     if value.eq(&as_int)? {
         serde_json::Number::from_f64(float)
             .map(Value::Number)
@@ -326,16 +336,35 @@ fn py_int_to_json_data_number(value: &Bound<'_, PyAny>) -> Result<Value, JsonVal
 }
 
 fn json_integer_float(value: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let float = match value.call_method0(pyo3::intern!(value.py(), "__float__")) {
-        Ok(float) => float,
-        Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
-            return Err(
-                crate::io::IoError::geojson("JSON number is outside the supported range").into(),
-            );
-        },
-        Err(error) => return Err(error),
+    let py = value.py();
+    let float = if value.cast_exact::<PyInt>().is_ok() {
+        // SAFETY: `value` is a live exact Python int and the thread is attached.
+        let number = unsafe { ffi::PyLong_AsDouble(value.as_ptr()) };
+        // -1 is both a valid conversion and the C API's error sentinel.
+        #[expect(
+            clippy::float_cmp,
+            reason = "CPython returns the exact -1.0 sentinel on failure"
+        )]
+        if number == -1.0
+            && let Some(error) = PyErr::take(py)
+        {
+            Err(error)
+        } else {
+            Ok(number)
+        }
+    } else {
+        // An int subclass can override __float__; keep normal Python dispatch.
+        match value.call_method0(pyo3::intern!(py, "__float__")) {
+            Ok(float) => return float.extract(),
+            Err(error) => Err(error),
+        }
     };
-    float.extract()
+    match float {
+        Err(error) if error.is_instance_of::<PyOverflowError>(py) => {
+            Err(crate::io::IoError::geojson("JSON number is outside the supported range").into())
+        },
+        result => result,
+    }
 }
 
 fn python_json_type_summary(

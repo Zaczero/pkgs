@@ -1,13 +1,13 @@
-use numpy::PyArrayMethods as _;
+use numpy::PyArrayDescrMethods as _;
 use pyo3::IntoPyObjectExt as _;
 
 use crate::array::{
-    ArrayRow, ArrowEncoding, Bound, F64Param, GeometryError, Py, PyAny, PyAnyMethods as _,
-    PyGeometry, PyGeometryArray, PyResult, PyValueError, Python, SimplifyMethod, Typed, pymethods,
+    ArrayRow, ArrowEncoding, Bound, F64Param, GeometryError, Py, PyAny, PyGeometry,
+    PyGeometryArray, PyResult, PyValueError, Python, SimplifyMethod, Typed, pymethods,
 };
 use crate::geometry::storage::{GeometryArrayStorage, PackedStorage};
 use crate::py::functions::polyline;
-use crate::py::numpy::numpy_module;
+use crate::py::numpy::{object_array, requested_dtype};
 use crate::py::{arrow, arrow_c, errors};
 
 impl PyGeometryArray {
@@ -56,10 +56,7 @@ impl PyGeometryArray {
                 },
             }
         }
-        let array =
-            numpy::PyArray1::from_owned_object_array(py, numpy::ndarray::Array1::from_vec(values));
-        array.try_readwrite()?.make_nonwriteable();
-        Ok(array.into_any().unbind())
+        Ok(object_array(py, values))
     }
 
     #[pyo3(signature = (dtype=None, copy=None))]
@@ -74,14 +71,8 @@ impl PyGeometryArray {
                 "gometry cannot return the requested array without copying",
             ));
         }
-        if let Some(dtype) = dtype
-            && !dtype.is_none()
-        {
-            let numpy = numpy_module(py)?;
-            let dtype = numpy.getattr("dtype")?.call1((dtype,))?;
-            if dtype.getattr("kind")?.extract::<String>()? != "O" {
-                return Err(GeometryError::new_err("dtype must be object or None"));
-            }
+        if requested_dtype(py, dtype)?.is_some_and(|dtype| dtype.kind() != b'O') {
+            return Err(GeometryError::new_err("dtype must be object or None"));
         }
         self.to_numpy(py)
     }

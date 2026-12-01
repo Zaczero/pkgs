@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use pyo3::exceptions::{PyModuleNotFoundError, PyOverflowError, PyTypeError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyModule, PyTuple};
@@ -75,13 +76,17 @@ enum PyArrowInputKind {
 /// A genuine PyArrow object necessarily keeps its top-level module loaded.
 /// Looking there avoids importing an optional dependency merely to inspect a
 /// foreign Arrow-C provider.
-fn loaded_pyarrow_module(py: Python<'_>) -> PyResult<Option<&Bound<'_, PyModule>>> {
-    let modules = py.import("sys")?.getattr("modules")?;
-    let module = modules.call_method1("get", ("pyarrow", py.None()))?;
-    if module.is_none() {
-        return Ok(None);
+fn loaded_pyarrow_module(py: Python<'_>) -> PyResult<Option<Bound<'_, PyModule>>> {
+    let name = pyo3::intern!(py, "pyarrow");
+    // SAFETY: the name is live and the interpreter attached. The API returns a
+    // new reference, or NULL for either absence or a pending Python error.
+    let module =
+        unsafe { Bound::from_owned_ptr_or_opt(py, ffi::PyImport_GetModule(name.as_ptr())) };
+    match module {
+        Some(module) if module.is_none() => Ok(None),
+        Some(module) => Ok(Some(module.cast_into()?)),
+        None => PyErr::take(py).map_or(Ok(None), Err),
     }
-    Ok(Some(pyarrow_module(py)?))
 }
 
 fn pyarrow_input_kind(
@@ -642,7 +647,7 @@ fn pyarrow_batch(
     value: &Bound<'_, PyAny>,
     classification: NativeArrowClassification,
 ) -> PyResult<NativeArrowBatch> {
-    let capsules = value.call_method1("__arrow_c_array__", (py.None(),))?;
+    let capsules = value.call_method1(pyo3::intern!(py, "__arrow_c_array__"), (py.None(),))?;
     let tuple = capsules.cast::<PyTuple>()?;
     if tuple.len() != 2 {
         return Err(PyTypeError::new_err(
@@ -850,15 +855,15 @@ fn from_arrow(
         ));
     }
     if let Some(pa) = loaded_pyarrow_module(py)? {
-        match pyarrow_input_kind(pa, data)? {
+        match pyarrow_input_kind(&pa, data)? {
             Some(PyArrowInputKind::Container) => {
-                return geometries_from_pyarrow(py, pa, data, crs, epoch);
+                return geometries_from_pyarrow(py, &pa, data, crs, epoch);
             },
             Some(PyArrowInputKind::Reader) => {
                 // Reader consumption and table construction are attached; the
                 // selected table column still enters the same C-export decoder.
                 let table = data.call_method0("read_all")?;
-                return geometries_from_pyarrow(py, pa, &table, crs, epoch);
+                return geometries_from_pyarrow(py, &pa, &table, crs, epoch);
             },
             None => {},
         }

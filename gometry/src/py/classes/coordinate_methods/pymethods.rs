@@ -388,56 +388,37 @@ impl PyCoordinates {
         dtype: Option<&Bound<'_, PyAny>>,
         copy: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
+        static NP_FLOAT64: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+
         if copy == Some(false) {
             return Err(PyValueError::new_err(
                 "gometry cannot return the requested array without copying",
             ));
         }
         let array = self.to_numpy_internal(py, None, f64::NAN)?;
-        let Some(dtype) = dtype else {
+        let Some(dtype) = dtype.filter(|value| !value.is_none()) else {
             return Ok(array);
         };
-        if dtype.is_none() {
+        // Native float64 is already the output dtype. Retain the identity
+        // shortcut for the common requests before invoking the converter.
+        let np_float64 = NP_FLOAT64.get_or_try_init(py, || {
+            numpy_module(py)?
+                .getattr(pyo3::intern!(py, "float64"))
+                .map(Bound::unbind)
+        })?;
+        if dtype.is(np_float64.bind(py)) || dtype.is(py.get_type::<pyo3::types::PyFloat>()) {
             return Ok(array);
         }
-        // Fast path: exact `np.float64` / `float` / native `np.dtype('float64')`
-        // avoids calling `numpy.dtype(dtype)` and three attribute lookups.
-        {
-            use numpy::{Element as _, PyArrayDescr, PyArrayDescrMethods as _};
-            static NP_FLOAT64: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
-            let np_float64 = NP_FLOAT64.get_or_try_init(py, || {
-                numpy_module(py)?
-                    .getattr(pyo3::intern!(py, "float64"))
-                    .map(Bound::unbind)
-            })?;
-            if dtype.is(np_float64.bind(py)) || dtype.is(py.get_type::<pyo3::types::PyFloat>()) {
-                return Ok(array);
-            }
-            if let Ok(descr) = dtype.cast::<PyArrayDescr>()
-                && descr.is_equiv_to(&f64::get_dtype(py))
-                && descr
-                    .getattr(pyo3::intern!(py, "isnative"))?
-                    .extract::<bool>()?
-            {
-                return Ok(array);
-            }
-        }
-        let numpy = numpy_module(py)?;
-        let dtype = numpy.getattr(pyo3::intern!(py, "dtype"))?.call1((dtype,))?;
-        let descr = dtype.cast::<numpy::PyArrayDescr>()?;
-        let kind = descr.kind();
-        let native = descr
-            .getattr(pyo3::intern!(py, "isnative"))?
-            .extract::<bool>()?;
-        if kind == b'f' && descr.itemsize() == 8 && native {
-            return Ok(array);
-        }
-        if kind != b'f' {
+        let dtype = numpy::PyArrayDescr::new(py, dtype)?;
+        if dtype.kind() != b'f' {
             return Err(GeometryError::new_err(
                 "dtype must be a floating dtype or None",
             ));
         }
-        astype_readonly(array.bind(py), &dtype)
+        if dtype.itemsize() == size_of::<f64>() && dtype.is_native_byteorder().unwrap_or(true) {
+            return Ok(array);
+        }
+        astype_readonly(array.bind(py), dtype.as_any())
     }
 
     /// Return the coordinates as a nested structure mirroring the geometry's topology

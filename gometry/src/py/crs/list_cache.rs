@@ -17,8 +17,9 @@
 
 use std::cell::RefCell;
 
+use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyMappingProxy, PyTuple};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::crs;
 
@@ -74,13 +75,15 @@ thread_local! {
 
 /// Return a shallow copy of a cached authority list.
 fn shallow_copy_list<'py>(py: Python<'py>, list: &Py<PyList>) -> PyResult<Bound<'py, PyList>> {
-    // list.copy() is a shallow copy: new list, same element objects — O(n)
-    // pointer writes, not re-IntoPyObject. Matches the public "fresh list"
-    // contract without letting callers mutate the cached list in place.
-    list.bind(py)
-        .call_method0("copy")?
-        .extract::<Bound<'py, PyList>>()
-        .map_err(PyErr::from)
+    // SAFETY: the cache owns a live list. CPython clips the upper bound to
+    // its length and returns a new exact list, or NULL with a Python error.
+    unsafe {
+        Ok(Bound::from_owned_ptr_or_err(
+            py,
+            ffi::PyList_GetSlice(list.as_ptr(), 0, ffi::PY_SSIZE_T_MAX),
+        )?
+        .cast_into_unchecked())
+    }
 }
 
 /// Generation-stamped, error-aware list/dict resolve shaped like
@@ -134,7 +137,10 @@ fn freeze_nested<'py>(py: Python<'py>, value: &Bound<'py, PyAny>) -> PyResult<Py
         for (key, item) in dict.iter() {
             inner.set_item(key, freeze_nested(py, &item)?)?;
         }
-        let proxy = py.get_type::<PyMappingProxy>().call1((inner,))?;
+        // SAFETY: `inner` is a live mapping. The API returns an owned proxy
+        // that retains the mapping, or NULL with a Python error.
+        let proxy =
+            unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyDictProxy_New(inner.as_ptr())) }?;
         return Ok(proxy.unbind());
     }
     if let Ok(list) = value.cast::<PyList>() {

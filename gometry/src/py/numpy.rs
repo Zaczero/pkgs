@@ -7,7 +7,7 @@
 use numpy::ndarray::{Array2, ArrayView1};
 use numpy::npyffi::_PyArray_GET_ITEM_DATA;
 use numpy::npyffi::flags::NPY_ARRAY_WRITEABLE;
-use numpy::{Element, IntoPyArray as _, PyArray1, PyUntypedArrayMethods as _};
+use numpy::{Element, IntoPyArray as _, PyArray1, PyArrayDescr, PyUntypedArrayMethods as _};
 use pyo3::PyClass;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -110,6 +110,24 @@ pub(crate) fn uint64_array(py: Python<'_>, values: Vec<u64>) -> PyResult<Py<PyAn
     let array = values.try_into_pyarray(py)?;
     freeze(&array);
     Ok(array.into_any().unbind())
+}
+
+pub(crate) fn object_array(py: Python<'_>, values: Vec<Py<PyAny>>) -> Py<PyAny> {
+    let array = PyArray1::from_owned_object_array(py, numpy::ndarray::Array1::from_vec(values));
+    freeze(&array);
+    array.into_any().unbind()
+}
+
+/// Resolve an explicit NumPy dtype. Omission and Python `None` leave the
+/// default to the caller, not to NumPy's dtype converter.
+pub(crate) fn requested_dtype<'py>(
+    py: Python<'py>,
+    dtype: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Option<Bound<'py, PyArrayDescr>>> {
+    dtype
+        .filter(|value| !value.is_none())
+        .map(|value| PyArrayDescr::new(py, value))
+        .transpose()
 }
 
 pub(crate) fn astype_readonly(
