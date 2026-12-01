@@ -25,6 +25,7 @@ pipe in a table cell as `<code>a \| b</code>`, whose escape the table extension 
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
@@ -48,7 +49,7 @@ def _holds(run: str, limit: int | None) -> bool:
     )
 
 
-def _is_code(node: object) -> bool:
+def _is_code(node: Any) -> bool:
     """An inline code span, alone or as the whole text of a reference link."""
     if not isinstance(node, Tag) or node.name not in ('code', 'a'):
         return False

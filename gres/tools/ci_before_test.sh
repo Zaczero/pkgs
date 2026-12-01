@@ -15,7 +15,21 @@ case "${RUNNER_OS:?}" in
     fi
     if "$install"; then
       sudo apt-get update -qq
-      sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      if [[ ${1:-} != --training ]]; then
+        # Ubuntu runners may preinstall PostgreSQL from PGDG while leaving only the
+        # distro archive enabled; align the binary packages to server-dev's candidate.
+        pg_ver="$(apt-cache policy "postgresql-server-dev-$major" | awk '/Candidate:/ { print $2 }')"
+        if [[ -n $pg_ver && $pg_ver != "(none)" ]]; then
+          aligned=()
+          for pkg in "postgresql-$major" "postgresql-client-$major" "postgresql-server-dev-$major" libpq5 libpq-dev; do
+            if apt-cache madison "$pkg" | awk '{ print $3 }' | grep -Fxq "$pg_ver"; then
+              aligned+=("$pkg=$pg_ver")
+            fi
+          done
+          packages=("${aligned[@]}" "postgresql-$major-postgis-3" "postgresql-$major-pgvector" openssl pgbouncer)
+        fi
+      fi
+      sudo apt-get install -y --allow-downgrades --no-install-recommends "${packages[@]}"
     fi
     if [[ ${1:-} == --training ]]; then
       echo "$bindir" >> "$GITHUB_PATH"
