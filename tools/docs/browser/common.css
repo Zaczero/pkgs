@@ -14,6 +14,140 @@
   white-space: nowrap;
 }
 
+/* Inline code wraps at spaces. Material breaks it between any two characters, which
+   splits an identifier (`datetime.timed|elta`) and lets an automatic table squeeze a column
+   below one name. `break-word` still splits a token wider than a whole line, without
+   narrowing table columns. The `inline_code` hook marks each token that a browser would
+   split after a hyphen or before a bracket, and flags prose tokens too long for a phone. */
+.md-typeset :not(pre) > code {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.md-typeset .code-token {
+  white-space: nowrap;
+}
+
+/* Chromium breaks at `<wbr>` even inside `nowrap`, so the hook's break points stay inert
+   until a rule below lets the token break. Otherwise a desktop table squeezes a column to
+   the longest segment and splits `postgresql.UUID(as_uuid=False)` after its `=`. */
+.md-typeset .code-token wbr {
+  display: none;
+}
+
+/* On a phone, a long token moves to the next line whole and, only when it is longer than a
+   full line, breaks at the syntactic boundaries the `inline_code` hook marks. */
+@media screen and (max-width: 29.9375em) {
+  .md-typeset .code-token--wide {
+    display: inline-block;
+    max-width: 100%;
+    white-space: normal;
+  }
+
+  .md-typeset .code-token--wide wbr {
+    display: inline;
+  }
+}
+
+/* A table too wide for the text column stacks instead of scrolling sideways; `tables.ts`
+   measures the fit. Each row becomes a block titled by its first cell, and every other
+   value appears under its column header. mkdocstrings forces `display: table !important`
+   on docstring section tables, so the stacked state overrides it the same way. */
+.md-typeset__table:has(> table[data-stacked]) {
+  display: block !important;
+}
+
+.md-typeset table[data-stacked]:not([class]) {
+  display: block !important;
+  overflow: visible;
+}
+
+.md-typeset table[data-stacked]:not([class]) :is(tbody, tr) {
+  display: block;
+}
+
+.md-typeset table[data-stacked]:not([class]) thead {
+  /* `display: block` so `overflow` applies: on a table-header-group it does not, and the
+     header cells then lay out at full width and widen the page even though `clip-path`
+     hides them. The row stays in the accessibility tree. */
+  display: block;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.md-typeset table[data-stacked]:not([class]) tr {
+  padding: 0.9375em 1.25em;
+  border-top: 0.05rem solid var(--md-typeset-table-color);
+}
+
+.md-typeset table[data-stacked]:not([class]) tbody tr:first-child {
+  border-top: 0;
+}
+
+.md-typeset table[data-stacked]:not([class]) :is(td, tbody th) {
+  display: block;
+  padding: 0;
+  border: 0;
+}
+
+.md-typeset table[data-stacked]:not([class]) :is(td, tbody th):first-child {
+  font-weight: 700;
+}
+
+.md-typeset table[data-stacked]:not([class]) :is(td, tbody th) + :is(td, th) {
+  margin-top: 0.5em;
+}
+
+.md-typeset table[data-stacked]:not([class]) :is(td, th):empty {
+  display: none;
+}
+
+/* A stacked value has the full row width, so a token breaks only when it is longer. */
+.md-typeset table[data-stacked]:not([class]) .code-token {
+  display: inline-block;
+  max-width: 100%;
+  white-space: normal;
+}
+
+.md-typeset table[data-stacked]:not([class]) .code-token wbr {
+  display: inline;
+}
+
+/* The cell's role already ties it to its header, so the visible label is not read twice. */
+.md-typeset table[data-stacked]:not([class]) :is(td, th):not(:first-child)[data-label]::before {
+  content: attr(data-label) / "";
+  display: block;
+  color: var(--md-default-fg-color--light);
+  font-size: 0.9em;
+  font-weight: 700;
+}
+
+/* With room beside the value, the label sits to its left like a property list. The cell
+   contains its floated label, so a wrapped label never overlaps the next value. */
+@media screen and (min-width: 45em) {
+  .md-typeset table[data-stacked]:not([class]) :is(td, th):not(:first-child)[data-label] {
+    display: flow-root;
+    padding-inline-start: 8rem;
+  }
+
+  .md-typeset
+    table[data-stacked]:not([class])
+    :is(td, th):not(:first-child)[data-label]::before {
+    float: inline-start;
+    width: 7.5rem;
+    margin-inline-start: -8rem;
+  }
+}
+
+/* The header swaps the site name and page title by sliding one out of view; clip the one
+   that is leaving so it cannot overlap the search field or repository link. */
+.md-header__ellipsis {
+  overflow: hidden;
+}
+
 .md-header__button.md-logo img {
   height: 1.8rem;
   width: auto;
@@ -41,6 +175,30 @@
   width: clamp(5rem, 12vw, 8.4rem);
   height: auto;
   margin: 0 auto clamp(0.75rem, 2vw, 1.5rem);
+}
+
+.md-typeset .hero-wordmark {
+  display: block;
+  width: clamp(11rem, 30vw, 19rem);
+  height: auto;
+  margin: 0 auto clamp(1rem, 2.5vw, 1.75rem);
+}
+
+/* A hero whose heading is a short statement, not a page title. Each span stays on one line,
+   so the smallest size keeps a phrase such as "All of PostgreSQL." inside a 320 px page's
+   text column, scrollbar included. */
+.md-typeset .hero-statement h1 {
+  margin-bottom: 0.9rem;
+  font-size: clamp(1.5rem, 1.1rem + 2.6vw, 2.9rem);
+  font-weight: 800;
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+  color: var(--md-default-fg-color);
+  text-wrap: balance;
+}
+
+.md-typeset .hero-statement h1 span {
+  white-space: nowrap;
 }
 
 .md-typeset .hero p {

@@ -215,7 +215,7 @@ if (config.python) {
 const result = await Bun.build({
     loader: { ".woff2": "file" },
     entrypoints: [
-        join(import.meta.dir, "accessibility.ts"),
+        join(import.meta.dir, "common.ts"),
         join(import.meta.dir, "common.css"),
         ...Object.values(config.stylesheets ?? {}),
         ...(config.python
