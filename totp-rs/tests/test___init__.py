@@ -1,6 +1,7 @@
 import array
 import base64
 import math
+import sys
 from collections.abc import Callable
 from functools import partial
 
@@ -298,6 +299,21 @@ def test_secret_accepts_buffer_objects() -> None:
 
     with pytest.raises(BufferError):
         generate(memoryview(array.array('I', [1, 2, 3])), time=59)
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason='requires Python-level buffer protocol'
+)
+def test_secret_propagates_buffer_exporter_type_error() -> None:
+    failure = TypeError('buffer unavailable')
+
+    class FailingBuffer:
+        def __buffer__(self, _flags: int, /) -> memoryview:
+            raise failure
+
+    with pytest.raises(TypeError) as caught:
+        generate(FailingBuffer(), time=59)
+    assert caught.value is failure
 
 
 @pytest.mark.parametrize('length', range(10))

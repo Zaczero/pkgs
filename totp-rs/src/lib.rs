@@ -15,6 +15,7 @@ use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyInt, PyString};
 
@@ -30,6 +31,10 @@ impl From<TotpError> for PyErr {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "CPython buffer-slot detection preserves exporter errors"
+)]
 fn parse_secret<'a>(py: Python<'_>, secret: &'a Bound<'_, PyAny>) -> PyResult<Secret<'a>> {
     if let Ok(value) = secret.cast::<PyBytes>() {
         return Ok(Secret::Raw(value.as_bytes()));
@@ -37,13 +42,13 @@ fn parse_secret<'a>(py: Python<'_>, secret: &'a Bound<'_, PyAny>) -> PyResult<Se
     if let Ok(value) = secret.cast::<PyString>() {
         return Ok(Secret::Base32(value.to_str()?));
     }
-    match PyBuffer::<u8>::get(secret) {
-        Ok(buffer) => Ok(Secret::Owned(buffer.to_vec(py)?)),
-        Err(err) if err.is_instance_of::<PyTypeError>(py) => Err(PyTypeError::new_err(
+    // SAFETY: `secret` is a live object bound to the attached Python thread.
+    if unsafe { ffi::PyObject_CheckBuffer(secret.as_ptr()) } == 0 {
+        return Err(PyTypeError::new_err(
             "secret must be a bytes-like object or a Base32 string",
-        )),
-        Err(err) => Err(err),
+        ));
     }
+    Ok(Secret::Owned(PyBuffer::<u8>::get(secret)?.to_vec(py)?))
 }
 
 const MODULUS_BY_DIGITS: [NonZeroU32; 9] = {

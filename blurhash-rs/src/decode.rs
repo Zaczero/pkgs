@@ -1,6 +1,7 @@
 //! BlurHash field admission, component decoding and RGB reconstruction.
 
 use std::hint::unlikely;
+use std::mem::MaybeUninit;
 use std::num::{NonZeroU8, NonZeroUsize};
 use std::simd::num::SimdFloat as _;
 
@@ -41,11 +42,12 @@ pub(crate) struct DecodeLayout {
     punch: f64,
 }
 
+/// Initialize every output byte on success; validation errors leave the output untouched.
 pub(crate) fn decode_rgb_into(
     blurhash: &str,
     dimensions: &RgbDimensions,
     layout: &DecodeLayout,
-    out_pixels: &mut [u8],
+    out_pixels: &mut [MaybeUninit<u8>],
 ) -> Result<(), BlurhashError> {
     let bytes = blurhash.as_bytes();
     validate_output_buffer(dimensions.rgb_len(), out_pixels)?;
@@ -64,7 +66,7 @@ pub(crate) fn decode_rgb_into(
         let (pixels, []) = out_pixels.as_chunks_mut::<3>() else {
             unreachable!("the output buffer contains whole RGB pixels")
         };
-        pixels.fill(rgb);
+        pixels.fill(rgb.map(MaybeUninit::new));
         return Ok(());
     }
     #[expect(
@@ -167,7 +169,7 @@ pub(crate) fn decode_layout(bytes: &[u8], punch: f64) -> Result<DecodeLayout, Bl
 
 const fn validate_output_buffer(
     expected_len: usize,
-    out_pixels: &[u8],
+    out_pixels: &[MaybeUninit<u8>],
 ) -> Result<(), BlurhashError> {
     if out_pixels.len() != expected_len {
         return Err(BlurhashError::InvalidRGBBufferLength {
@@ -273,7 +275,7 @@ fn set_component(channel: &mut [V4], slot: usize, lane: usize, value: f32) {
 fn render_pixels<const SCALE_AC: bool>(
     width: usize,
     height: usize,
-    out_pixels: &mut [u8],
+    out_pixels: &mut [MaybeUninit<u8>],
     layout: &DecodeLayout,
     colors: &ComponentVectors,
     dc: [f32; 3],
@@ -296,7 +298,7 @@ fn render_pixels<const SCALE_AC: bool>(
 fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
     width: usize,
     height: usize,
-    out_pixels: &mut [u8],
+    out_pixels: &mut [MaybeUninit<u8>],
     layout: &DecodeLayout,
     colors: &ComponentVectors,
     dc: [f32; 3],
@@ -306,6 +308,8 @@ fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
     debug_assert_eq!(num_x.div_ceil(LANES), BLOCKS);
 
     let cos_y = cos::cos_axis_cached(height, num_y);
+    let cos_y_rows = cos_y.chunks_exact(num_y);
+    assert_eq!(cos_y_rows.len(), height);
     let cos_x_simd = cos::cos_axis_simd_cached(width, num_x);
     let (cos_x_pixels, []) = cos_x_simd.as_chunks::<BLOCKS>() else {
         unreachable!("cosine cache rows are generated with the selected block count")
@@ -316,10 +320,8 @@ fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
     // Separable basis:
     //
     //   pixel[x,y] = sum_i cos_x[x,i] * (sum_j colors[i,j] * cos_y[y,j])
-    for (cos_y_row, out_row) in cos_y
-        .chunks_exact(num_y)
+    for (cos_y_row, out_row) in cos_y_rows
         .zip(out_pixels.chunks_exact_mut(width.checked_mul(3).expect("RGB row size was admitted")))
-        .take(height)
     {
         let mut row = row_vectors();
         #[expect(
@@ -371,9 +373,9 @@ fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
                 b = scale(b, dc_b);
             }
             *pixel = [
-                srgb::linear_to_srgb_u8(r),
-                srgb::linear_to_srgb_u8(g),
-                srgb::linear_to_srgb_u8(b),
+                MaybeUninit::new(srgb::linear_to_srgb_u8(r)),
+                MaybeUninit::new(srgb::linear_to_srgb_u8(g)),
+                MaybeUninit::new(srgb::linear_to_srgb_u8(b)),
             ];
         }
     }

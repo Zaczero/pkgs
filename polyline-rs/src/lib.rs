@@ -39,9 +39,6 @@ fn extract_coord_pair(coord: &Bound<'_, PyAny>, index: usize) -> PyResult<(f64, 
         return Ok((first.extract()?, second.extract()?));
     }
     if let Ok(list) = coord.cast_exact::<PyList>() {
-        if list.len() < 2 {
-            return Err(PolylineError::CoordinateMustContain2Values { index }.into());
-        }
         let (Ok(first), Ok(second)) = (list.get_item(0), list.get_item(1)) else {
             return Err(PolylineError::CoordinateMustContain2Values { index }.into());
         };
@@ -63,6 +60,13 @@ fn encode_with<const LATLON: bool>(
 ) -> PyResult<Vec<Char>> {
     let scale =
         precision_scale(precision).ok_or(PolylineError::PrecisionOutOfRange { precision })?;
+    if let Ok(tuple) = coordinates.cast_exact::<PyTuple>() {
+        let mut encoder = Encoder::new(&scale, tuple.len().checked_mul(12).unwrap_or(0));
+        for (index, coord) in tuple.iter_borrowed().enumerate() {
+            encoder.push::<LATLON>(extract_coord_pair(&coord, index)?, index)?;
+        }
+        return Ok(encoder.finish());
+    }
     let iter = coordinates.try_iter()?;
     let capacity = pyo3_extra::iter::optional_len(coordinates)?
         .and_then(|n| n.checked_mul(12))

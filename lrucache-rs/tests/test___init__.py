@@ -212,6 +212,41 @@ def test_eq_exception_propagates():
     assert cache.get(a) == 1
 
 
+def test_key_comparison_reflects_and_propagates_truthiness_errors():
+    failure = ValueError('comparison result has no truth value')
+    calls = []
+
+    class Truth:
+        def __bool__(self) -> bool:
+            calls.append('truth')
+            raise failure
+
+    class Stored:
+        def __hash__(self) -> int:
+            return 0
+
+        def __eq__(self, _other: object):
+            calls.append('stored')
+            return NotImplemented
+
+    class Probe:
+        def __hash__(self) -> int:
+            return 0
+
+        def __eq__(self, _other: object):
+            calls.append('probe')
+            return Truth()
+
+    cache = LRUCache[object, int](2)
+    cache[Stored()] = 42
+    with pytest.raises(
+        ValueError, match='comparison result has no truth value'
+    ) as caught:
+        _ = cache[Probe()]
+    assert caught.value is failure
+    assert calls == ['stored', 'probe', 'truth']
+
+
 def test_hash_exception_propagates():
     class BadHash:
         def __hash__(self) -> int:

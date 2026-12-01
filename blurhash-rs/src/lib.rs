@@ -238,6 +238,10 @@ fn encode_rgb<'py>(
 ///     If Python cannot allocate the output byte buffer.
 #[pyfunction]
 #[pyo3(signature = (blurhash, width, height, *, punch = 1.0))]
+#[expect(
+    unsafe_code,
+    reason = "the decoder initializes the private bytes directly"
+)]
 fn decode_rgb(
     py: Python<'_>,
     blurhash: &str,
@@ -252,10 +256,15 @@ fn decode_rgb(
         NonZeroUsize::from(layout.num_x).get(),
         NonZeroUsize::from(layout.num_y).get(),
     )?;
-    let out = PyBytes::new_with(py, dimensions.rgb_len(), |buf| {
-        py.detach(|| decode::decode_rgb_into(blurhash, &dimensions, &layout, buf))
-            .map_err(PyErr::from)
-    })?;
+    // SAFETY: the decoder fills all RGB triples on the flat path and all
+    // width × height triples on either render path. Output references do not
+    // escape; on error PyO3 drops the private bytes without reading the data.
+    let out = unsafe {
+        PyBytes::new_with_uninit(py, dimensions.rgb_len(), |buf| {
+            py.detach(|| decode::decode_rgb_into(blurhash, &dimensions, &layout, buf))
+                .map_err(PyErr::from)
+        })
+    }?;
     Ok(out.unbind())
 }
 

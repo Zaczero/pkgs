@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 
 use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::MutexExt as _;
@@ -39,6 +40,25 @@ struct Entry<'py> {
     pair: Bound<'py, PyTuple>,
 }
 
+impl<'py> Entry<'py> {
+    #[expect(
+        unsafe_code,
+        reason = "CPython comparison preserves mapping key semantics"
+    )]
+    fn matches_key(&self, key: &Bound<'py, PyAny>) -> PyResult<bool> {
+        let stored = self.pair.get_borrowed_item(0)?;
+        if stored.is(key) {
+            return Ok(true);
+        }
+        // SAFETY: both objects are live through this call on the attached thread.
+        // Rich comparison may run Python, so this must run outside the store lock.
+        match unsafe { ffi::PyObject_RichCompareBool(stored.as_ptr(), key.as_ptr(), ffi::Py_EQ) } {
+            -1 => Err(PyErr::fetch(key.py())),
+            result => Ok(result != 0),
+        }
+    }
+}
+
 enum Candidates<'py> {
     Empty,
     One(Entry<'py>),
@@ -67,8 +87,7 @@ impl<'py> Candidates<'py> {
         match self {
             Self::Empty => Ok(None),
             Self::One(entry) => {
-                let stored = entry.pair.get_borrowed_item(0)?;
-                if stored.is(key) || stored.eq(key)? {
+                if entry.matches_key(key)? {
                     Ok(Some(entry))
                 } else {
                     Ok(None)
@@ -76,8 +95,7 @@ impl<'py> Candidates<'py> {
             },
             Self::Many(entries) => {
                 for entry in entries {
-                    let stored = entry.pair.get_borrowed_item(0)?;
-                    if stored.is(key) || stored.eq(key)? {
+                    if entry.matches_key(key)? {
                         return Ok(Some(entry));
                     }
                 }

@@ -126,8 +126,19 @@ def test_encode_accepts_extra_tuple_values_and_subclass_iterators():
 
     assert encode([(0.000006, 0.000002, float('nan'))], order='latlon') == 'A?'
     assert encode([CustomTuple((42.0, 42.0))], order='latlon') == 'A?'
+    assert encode(([0.000006, 0.000002, float('nan')],), order='latlon') == 'A?'
+
+    class CustomRows(tuple):
+        __slots__ = ()
+
+        def __iter__(self):
+            return iter(((0.000006, 0.000002),))
+
+    assert encode(CustomRows(((42.0, 42.0),)), order='latlon') == 'A?'
     with pytest.raises(ValueError, match='coordinate'):
         encode([(0.0,)], order='latlon')
+    with pytest.raises(ValueError, match='coordinate'):
+        encode(([0.0],), order='latlon')
 
 
 @pytest.mark.parametrize('order', ['latlon', 'lonlat'])
