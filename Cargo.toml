@@ -6,6 +6,7 @@ members = [
   "blurhash-rs",
   "fast",
   "gometry",
+  "gres",
   "h2corn",
   "lrucache-rs",
   "native/cmake-flags",
@@ -14,6 +15,7 @@ members = [
   "polyline-rs",
   "pyo3-extra",
   "totp-rs",
+  "wkb",
   "zid",
 ]
 exclude = ["vendor"]
@@ -32,6 +34,9 @@ exclude = [
   "gometry/site",
   "gometry/spec",
   "gometry/tests",
+  "gres/python",
+  "gres/spec",
+  "gres/tests",
   "h2corn/assets",
   "h2corn/bench",
   "h2corn/dist",
@@ -56,6 +61,7 @@ serde = "1.0"
 serde_json = "1.0"
 sha2 = "0.11.1"
 thiserror = "2.0"
+wkb = { path = "wkb", version = "0.1.0" }
 zerocopy = { version = "0.8", features = ["derive"] }
 
 [patch.crates-io]

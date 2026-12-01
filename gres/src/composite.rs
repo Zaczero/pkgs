@@ -1,0 +1,275 @@
+//! Text and binary PostgreSQL records. A plan owns the live fields in database order; Python names need not follow constructor order.
+pub(crate) mod text;
+use bytes::{BufMut as _, BytesMut};
+use pyo3::class::gc::{PyTraverseError, PyVisit};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
+
+use crate::catalog::Entry;
+use crate::failure::Failure;
+use crate::rows::Fields;
+use crate::rows::field::{FieldCodec, remaining};
+
+struct Attribute {
+    name: Py<PyString>,
+    declared: u32,
+    finish: Option<Py<PyAny>>,
+    codec: FieldCodec,
+    adapt: Option<Py<PyAny>>,
+}
+type AttributeSpec<'py> = (
+    Py<PyString>,
+    u32,
+    Option<PyRef<'py, Entry>>,
+    Option<Py<PyAny>>,
+    Option<Py<PyAny>>,
+);
+/// Compile one direction; callbacks transform native values, or bytes when a child plan owns the field.
+#[pyclass(frozen, module = "gres._lib")]
+pub(crate) struct RecordCodec {
+    limit: Option<u32>,
+    fields: Vec<Attribute>,
+    count: u32,
+    binary: bool,
+    temporal_exact: bool,
+    factory: Option<Py<PyAny>>,
+    extract: Option<Py<PyAny>>,
+}
+#[pymethods]
+impl RecordCodec {
+    #[expect(clippy::same_name_method, reason = "PyO3 garbage collector slot")]
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.factory)?;
+        visit.call(&self.extract)?;
+        for field in &self.fields {
+            visit.call(&field.name)?;
+            visit.call(&field.adapt)?;
+            visit.call(&field.finish)?;
+        }
+        Ok(())
+    }
+    #[new]
+    #[pyo3(signature=(fields,factory=None,extract=None,binary=true,temporal_exact=false,limit=None))]
+    fn new(
+        fields: Vec<AttributeSpec<'_>>,
+        factory: Option<Py<PyAny>>,
+        extract: Option<Py<PyAny>>,
+        binary: bool,
+        temporal_exact: bool,
+        limit: Option<u32>,
+    ) -> PyResult<Self> {
+        let count = u32::try_from(fields.len())
+            .map_err(|_| Failure::Encoding("too many composite attributes").python(false, false))?;
+        let fields = fields
+            .into_iter()
+            .map(|(name, declared, storage, adapt, finish)| {
+                Ok(Attribute {
+                    name,
+                    declared,
+                    finish,
+                    codec: FieldCodec::compile(storage)?,
+                    adapt,
+                })
+            })
+            .collect::<PyResult<_>>()?;
+        Ok(Self {
+            limit,
+            fields,
+            count,
+            binary,
+            temporal_exact,
+            factory,
+            extract,
+        })
+    }
+    fn decode<'py>(&self, py: Python<'py>, payload: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+        let bad = |e: Failure| e.python(true, true);
+        let mut fields = Fields(payload);
+        let mut record_text = if self.binary {
+            if fields.oid().map_err(bad)? != self.count {
+                return Err(Failure::Decoding("composite field count changed").python(true, false));
+            }
+            None
+        } else {
+            Some(text::Fields::new(payload).map_err(bad)?)
+        };
+        let result = PyDict::new(py);
+        for (i, field) in self.fields.iter().enumerate() {
+            let bytes = if let Some(reader) = &mut record_text {
+                reader
+                    .next(i.wrapping_add(1) == self.fields.len())
+                    .map_err(bad)?
+            } else {
+                if fields.oid().map_err(bad)? != field.declared {
+                    return Err(
+                        Failure::Decoding("composite field type changed").python(true, false)
+                    );
+                }
+                fields.value().map_err(bad)?
+            };
+            let value = if let Some(bytes) = bytes {
+                let v = field
+                    .codec
+                    .decode(py, bytes, self.binary, self.temporal_exact)?;
+                if let Some(f) = &field.adapt {
+                    f.bind(py).call1((v,))?
+                } else {
+                    v
+                }
+            } else {
+                py.None().into_bound(py)
+            };
+            result.set_item(field.name.bind(py), value)?;
+        }
+        if let Some(reader) = record_text {
+            reader.finish().map_err(bad)?;
+        } else {
+            fields.finish().map_err(bad)?;
+        }
+        if let Some(factory) = &self.factory {
+            factory.bind(py).call((), Some(&result))
+        } else {
+            Ok(result.into_any())
+        }
+    }
+    fn encode<'py>(&self, value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
+        let py = value.py();
+        let (value, mapping) = self.source(value)?;
+        let mut out = BytesMut::new();
+        if self.binary {
+            out.put_u32(self.count);
+        } else {
+            out.put_u8(b'(');
+        }
+        let mut scratch = Default::default();
+        let mut field_text = String::new();
+        for (i, f) in self.fields.iter().enumerate() {
+            if self.binary {
+                out.put_u32(f.declared);
+            } else if i != 0 {
+                out.put_u8(b',');
+            }
+            remaining(self.limit, out.len())?;
+            let v = f.input(&value, mapping)?;
+            if v.is_none() {
+                if self.binary {
+                    out.put_i32(-1);
+                }
+                continue;
+            }
+            if !self.binary {
+                text::quoted(&mut out, f.codec.text(&v, &mut field_text)?, self.limit)?;
+                continue;
+            }
+            let at = out.len();
+            out.put_i32(0);
+            let start = out.len();
+            let available = remaining(self.limit, start)?;
+            f.codec.binary(&v, &mut out, &mut scratch, available)?;
+            let n = field_length(out.len().wrapping_sub(start))?;
+            out.get_mut(at..start)
+                .expect("reserved length")
+                .copy_from_slice(&n.to_be_bytes());
+        }
+        if !self.binary {
+            out.put_u8(b')');
+        }
+        remaining(self.limit, out.len())?;
+        Ok(PyBytes::new(py, &out))
+    }
+
+    /// Freeze ordinary fields to their wire payload; a spatial child instead supplies owned input for finalization.
+    fn capture<'py>(&self, value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
+        let py = value.py();
+        let (value, mapping) = self.source(value)?;
+        let mut cells = Vec::with_capacity(self.fields.len());
+        let mut buf = BytesMut::new();
+        let mut scratch = Default::default();
+        for f in &self.fields {
+            let v = f.input(&value, mapping)?;
+            cells.push(
+                if f.finish.is_some()
+                    || v.is_none()
+                    || (f.codec.bytes() && v.is_exact_instance_of::<PyBytes>())
+                {
+                    v
+                } else {
+                    buf.clear();
+                    f.codec.binary(&v, &mut buf, &mut scratch, self.limit)?;
+                    PyBytes::new(py, &buf).into_any()
+                },
+            );
+        }
+        PyTuple::new(py, cells)
+    }
+
+    /// Frame an owned capture. Only driver spatial conversions, never application extractors, run here.
+    fn finish<'py>(
+        &self,
+        plan: &Bound<'py, PyAny>,
+        cells: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        if cells.len() != self.fields.len() {
+            return Err(
+                Failure::Encoding("record capture has wrong field count").python(false, false)
+            );
+        }
+        let mut out = BytesMut::new();
+        out.put_u32(self.count);
+        for (f, v) in self.fields.iter().zip(cells.iter()) {
+            out.put_u32(f.declared);
+            if v.is_none() {
+                out.put_i32(-1);
+                continue;
+            }
+            let v = if let Some(finish) = &f.finish {
+                finish.bind(plan.py()).call1((plan, v))?
+            } else {
+                v
+            };
+            let b = v.cast::<PyBytes>()?.as_bytes();
+            out.put_i32(field_length(b.len())?);
+            remaining(self.limit, out.len().saturating_add(b.len()))?;
+            out.extend_from_slice(b);
+        }
+        remaining(self.limit, out.len())?;
+        Ok(PyBytes::new(plan.py(), &out))
+    }
+}
+
+fn field_length(n: usize) -> PyResult<i32> {
+    i32::try_from(n)
+        .map_err(|_| Failure::Encoding("record attribute exceeds wire length").python(false, false))
+}
+
+impl RecordCodec {
+    fn source<'py>(&self, value: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, bool)> {
+        let py = value.py();
+        let value = if let Some(f) = &self.extract {
+            f.bind(py).call1((value,))?
+        } else {
+            value.clone()
+        };
+        let mapping = value.is_instance_of::<PyDict>()
+            || value.is_instance(&py.import("collections.abc")?.getattr("Mapping")?)?;
+        Ok((value, mapping))
+    }
+}
+impl Attribute {
+    fn input<'py>(&self, value: &Bound<'py, PyAny>, mapping: bool) -> PyResult<Bound<'py, PyAny>> {
+        let py = value.py();
+        let key = self.name.bind(py);
+        let v = if mapping {
+            value.get_item(key)?
+        } else {
+            value.getattr(key)?
+        };
+        if let Some(adapt) = &self.adapt
+            && !v.is_none()
+        {
+            adapt.bind(py).call1((v,))
+        } else {
+            Ok(v)
+        }
+    }
+}

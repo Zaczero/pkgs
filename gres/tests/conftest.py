@@ -1,0 +1,439 @@
+"""Each worker owns a loopback PostgreSQL server, its credentials and its trust root."""
+
+import asyncio
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from gres import Connection, Identifier, Pool, Query
+
+if TYPE_CHECKING:
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+
+@dataclass(frozen=True)
+class RecordedMetrics:
+    """One application's recording SDK, independent of process-global providers."""
+
+    provider: 'MeterProvider'
+    reader: 'InMemoryMetricReader'
+
+    def counts(self, name: str, key: str | None = None) -> dict[str, int | float]:
+        from opentelemetry.sdk.metrics.export import Sum
+
+        data = self.reader.get_metrics_data()
+        if data is None:
+            return {}
+        return {
+            str(p.attributes[key]) if key and p.attributes else '': p.value
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == name and isinstance(metric.data, Sum)
+            for p in metric.data.data_points
+        }
+
+
+@pytest.fixture
+def recorded_metrics() -> Iterator[RecordedMetrics]:
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    try:
+        yield RecordedMetrics(provider, reader)
+    finally:
+        provider.shutdown()
+
+
+@dataclass(frozen=True)
+class Postgres:
+    directory: str
+    port: int
+    cert: Path
+    password: str
+
+    @property
+    def host(self) -> str:
+        return 'localhost' if os.name == 'nt' else self.directory
+
+    def connect(self, **settings: Any) -> Connection:
+        settings.setdefault('dbname', 'postgres')
+        return Connection(
+            host=self.host,
+            port=self.port,
+            user='gres_test',
+            sslrootcert=self.cert,
+            password=self.password,
+            **settings,
+        )
+
+    def pool(self, **settings: Any) -> Pool:
+        settings.setdefault('dbname', 'postgres')
+        return Pool(
+            host=self.host,
+            port=self.port,
+            user='gres_test',
+            sslrootcert=self.cert,
+            password=self.password,
+            **settings,
+        )
+
+    async def install_pgvector(self, db: Connection) -> None:
+        """Install the extension in a nondefault schema, skipping only optional local coverage."""
+        (available,) = await db.fetch_one(
+            "SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name='vector')",
+            row=tuple,
+        )
+        if not available:
+            if os.environ.get('GRES_TEST_REQUIRE_PGVECTOR') == '1':
+                pytest.fail(
+                    'pgvector is required by this test run but is unavailable on the selected server'
+                )
+            pytest.skip('requires the pgvector server extension')
+        await db.execute(
+            'CREATE SCHEMA IF NOT EXISTS embedding; CREATE EXTENSION IF NOT EXISTS vector SCHEMA embedding'
+        )
+
+    async def create_opaque_text_type(
+        self, name: Identifier, *, binary_input: bool = True
+    ) -> None:
+        """Install an application base type with UTF-8 wire I/O but no known driver codec."""
+        *schema, local = name.parts
+        args = {
+            kind: Identifier(*schema, f'{local}_{kind}')
+            for kind in ('input', 'output', 'receive', 'send')
+        }
+        receive_clause = Query('RECEIVE=$receive,', args) if binary_input else Query('')
+        async with self.connect() as admin:
+            await admin.execute(
+                'CREATE TYPE $t; '
+                "CREATE FUNCTION $input(cstring) RETURNS $t AS 'textin' LANGUAGE internal IMMUTABLE STRICT; "
+                "CREATE FUNCTION $output($t) RETURNS cstring AS 'textout' LANGUAGE internal IMMUTABLE STRICT; "
+                "CREATE FUNCTION $receive(internal) RETURNS $t AS 'textrecv' LANGUAGE internal IMMUTABLE STRICT; "
+                "CREATE FUNCTION $send($t) RETURNS bytea AS 'textsend' LANGUAGE internal IMMUTABLE STRICT; "
+                'CREATE TYPE $t (INPUT=$input, OUTPUT=$output, $binary SEND=$send, INTERNALLENGTH=VARIABLE)',
+                {'t': name, 'binary': receive_clause, **args},
+            )
+
+    async def drop_hstore(self) -> None:
+        """Remove every hstore installation and shadow type a test left in the shared database."""
+        async with self.connect() as admin:
+            await admin.execute(
+                'DROP EXTENSION IF EXISTS hstore CASCADE; '
+                'DROP SCHEMA IF EXISTS tags_ext CASCADE; '
+                'DROP TYPE IF EXISTS public.hstore CASCADE'
+            )
+
+    @asynccontextmanager
+    async def intercept(
+        self,
+        forward: Callable[[bytes, bytes], Awaitable[tuple[bool, bool]]],
+        **settings: Any,
+    ) -> AsyncGenerator[Connection, None]:
+        """Intercept backend frames; the hook chooses delivery and whether to keep the socket open."""
+        async with (
+            self.intercept_port(forward) as port,
+            Connection(
+                host='127.0.0.1',
+                port=port,
+                sslmode='disable',
+                user='gres_test',
+                dbname='postgres',
+                password=self.password,
+                **settings,
+            ) as db,
+        ):
+            yield db
+
+    @asynccontextmanager
+    async def intercept_port(
+        self,
+        forward: Callable[[bytes, bytes], Awaitable[tuple[bool, bool]]],
+        *,
+        listen: str = '127.0.0.1',
+        port: int = 0,
+        count_request_bytes: Callable[[int], None] | None = None,
+    ) -> AsyncGenerator[int, None]:
+        """Proxy endpoint shared by all physical sessions of a test resource."""
+
+        # PostgreSQL cancellation opens a *second* socket. Join all handlers,
+        # not a single Event that either connection could set before the other exits.
+        async def proxy(
+            client: asyncio.StreamReader, down: asyncio.StreamWriter
+        ) -> None:
+            try:
+                server, up = await asyncio.open_connection('127.0.0.1', self.port)
+
+                async def requests() -> None:
+                    while chunk := await client.read(8192):
+                        if count_request_bytes is not None:
+                            count_request_bytes(len(chunk))
+                        up.write(chunk)
+                        await up.drain()
+                    up.write_eof()
+
+                sender = asyncio.create_task(requests())
+                try:
+                    while True:
+                        tag = await server.readexactly(1)
+                        size = await server.readexactly(4)
+                        body = await server.readexactly(int.from_bytes(size, 'big') - 4)
+                        send, keep = await forward(tag, body)
+                        if send:
+                            down.write(tag + size + body)
+                            await down.drain()
+                        if not keep:
+                            break
+                finally:
+                    up.close()
+                    sender.cancel()
+                    await asyncio.gather(
+                        sender, up.wait_closed(), return_exceptions=True
+                    )
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                down.close()
+                await asyncio.gather(down.wait_closed(), return_exceptions=True)
+
+        handlers: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
+        async with asyncio.TaskGroup() as group:
+
+            def accept(
+                client: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
+                task = group.create_task(proxy(client, writer))
+                handlers[task] = writer
+                task.add_done_callback(handlers.pop)
+
+            service = await asyncio.start_server(accept, listen, port)
+            try:
+                yield service.sockets[0].getsockname()[1]
+            finally:
+                service.close()
+                for task, writer in handlers.items():
+                    writer.close()
+                    task.cancel()
+                await service.wait_closed()
+
+
+@pytest.fixture(scope='session')
+def postgres() -> Iterator[Postgres]:
+    yield from _postgres_server()
+
+
+@pytest.fixture(scope='session', params=['digest', '32'])
+def postgres_pss(request: pytest.FixtureRequest) -> Iterator[tuple[Postgres, bool]]:
+    """The server leaf uses RSA-PSS with SHA-384; its issuer uses ordinary RSA."""
+    salt = request.param
+    for server in _postgres_server(
+        '-sha384',
+        '-sigopt',
+        'rsa_padding_mode:pss',
+        '-sigopt',
+        f'rsa_pss_saltlen:{salt}',
+    ):
+        yield server, salt == 'digest'
+
+
+def _postgres_server(*leaf_signature: str) -> Iterator[Postgres]:
+    initdb = shutil.which('initdb')
+    if initdb is None:
+        pytest.fail(
+            'PostgreSQL server binaries (initdb and pg_ctl) are required on PATH'
+        )
+    pg_ctl = str(Path(initdb).with_name('pg_ctl' + Path(initdb).suffix))
+    with TemporaryDirectory(prefix='gres-') as directory:
+        data = Path(directory) / 'data'
+        env = {'PATH': os.environ['PATH'], 'LC_ALL': 'C', 'HOME': directory}
+        if os.name == 'nt':
+            env.update({
+                k: os.environ[k]
+                for k in ('SYSTEMROOT', 'TEMP', 'TMP')
+                if k in os.environ
+            })
+        with socket.socket() as reserved:
+            reserved.bind(('127.0.0.1', 0))
+            port = reserved.getsockname()[1]
+        cert = Path(directory) / 'server.crt'
+        key = Path(directory) / 'server.key'
+        root = Path(directory) / 'ca.crt'
+
+        def openssl(*args: str | Path) -> None:
+            subprocess.run(
+                ['openssl', *args],
+                cwd=directory,
+                check=True,
+                capture_output=True,
+                timeout=15,
+            )
+
+        openssl(
+            'req',
+            '-x509',
+            '-newkey',
+            'rsa:2048',
+            '-nodes',
+            '-days',
+            '1',
+            '-subj',
+            '/CN=Gres Test CA',
+            '-addext',
+            'basicConstraints=critical,CA:TRUE',
+            '-keyout',
+            'ca.key',
+            '-out',
+            root,
+        )
+        openssl(
+            'req',
+            '-new',
+            '-newkey',
+            'rsa:2048',
+            '-nodes',
+            '-subj',
+            '/CN=localhost',
+            '-keyout',
+            key,
+            '-out',
+            'server.csr',
+        )
+        extensions = Path(directory) / 'server.extensions'
+        extensions.write_text(
+            'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n'
+        )
+        openssl(
+            'x509',
+            '-req',
+            '-days',
+            '1',
+            '-in',
+            'server.csr',
+            '-CA',
+            root,
+            '-CAkey',
+            'ca.key',
+            '-extfile',
+            extensions,
+            *leaf_signature,
+            '-out',
+            cert,
+        )
+        password = secrets.token_hex(24)
+        pwfile = Path(directory) / 'initdb.password'
+        pwfile.write_text(password + '\n')
+        subprocess.run(
+            [
+                initdb,
+                '-D',
+                data,
+                '--no-locale',
+                '--encoding=UTF8',
+                '--auth-local=trust',
+                '--auth-host=scram-sha-256',
+                f'--pwfile={pwfile}',
+                '-U',
+                'gres_test',
+            ],
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        pwfile.unlink()
+        # One database requires TLS before HBA authentication. The default database allows
+        # either transport so tests can distinguish pre-auth retry from credential replay.
+        hba = data / 'pg_hba.conf'
+        validator = os.environ.get('GRES_TEST_OAUTH_VALIDATOR')
+        auth_rules = 'hostnossl gres_tls_only all 127.0.0.1/32 reject\n'
+        auth_rules += 'host postgres gres_md5_reader 127.0.0.1/32 md5\n'
+        if os.name == 'nt':
+            auth_rules += 'hostssl postgres gres_sspi_reader 127.0.0.1/32 sspi\n'
+        if validator:
+            auth_rules += 'host gres_oauth gres_reader 127.0.0.1/32 oauth issuer="https://issuer.invalid" scope="database"\n'
+        hba.write_text(auth_rules + hba.read_text())
+
+        def quote(path: Path) -> str:
+            return "'" + path.as_posix().replace("'", "''") + "'"
+
+        with (data / 'postgresql.conf').open('a') as config:
+            config.write(
+                f"\nlisten_addresses='127.0.0.1'\nport={port}\nssl=on\nssl_cert_file={quote(cert)}\nssl_key_file={quote(key)}\nssl_ca_file={quote(root)}\n"
+            )
+            if validator:
+                config.write(
+                    f'oauth_validator_libraries={quote(Path(validator).resolve(strict=True))}\n'
+                    "log_connections='receipt'\n"
+                )
+            if os.name != 'nt':
+                config.write(f'unix_socket_directories={quote(Path(directory))}\n')
+        subprocess.run(
+            [pg_ctl, '-D', data, '-l', str(data / 'log'), '-w', '-t', '15', 'start'],
+            env=env,
+            check=True,
+        )
+        try:
+            yield Postgres(directory, port, root, password)
+        finally:
+            subprocess.run(
+                [pg_ctl, '-D', data, '-w', '-t', '15', '-m', 'immediate', 'stop'],
+                env=env,
+                check=True,
+            )
+
+
+@pytest.fixture
+def standby_port(postgres: Postgres, tmp_path: Path) -> Iterator[int]:
+    """A hot standby streaming from this worker's primary; no external replication setup."""
+    data = tmp_path / 'replica'
+    subprocess.run(
+        [
+            'pg_basebackup',
+            '-D',
+            data,
+            '-h',
+            'localhost',
+            '-p',
+            str(postgres.port),
+            '-U',
+            'gres_test',
+            '-w',
+            '--checkpoint=fast',
+            '--write-recovery-conf',
+        ],
+        env={
+            **os.environ,
+            'PGPASSWORD': postgres.password,
+            'PGSSLMODE': 'verify-full',
+            'PGHOSTADDR': '127.0.0.1',
+            'PGSSLROOTCERT': str(postgres.cert),
+        },
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    with socket.socket() as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        port = reserved.getsockname()[1]
+    ctl = ['pg_ctl', '-D', str(data), '-w', '-t', '15']
+    subprocess.run(
+        [*ctl, '-l', str(tmp_path / 'standby.log'), '-o', f'-p {port}', 'start'],
+        check=True,
+        timeout=20,
+    )
+    try:
+        yield port
+    finally:
+        subprocess.run([*ctl, '-m', 'immediate', 'stop'], check=True, timeout=20)

@@ -1,0 +1,82 @@
+use super::*;
+
+fn data_row(fields: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut row = u16::try_from(fields.len()).unwrap().to_be_bytes().to_vec();
+    for field in fields {
+        let size = field.map_or(-1, |bytes| i32::try_from(bytes.len()).unwrap());
+        row.extend_from_slice(&size.to_be_bytes());
+        if let Some(bytes) = field {
+            row.extend_from_slice(bytes);
+        }
+    }
+    row
+}
+
+async fn wire(bytes: &[u8], limit: Option<u32>) -> Wire {
+    let (client, mut server) = tokio::io::duplex(bytes.len());
+    server.write_all(bytes).await.unwrap();
+    let socket: Box<dyn Transport> = Box::new(client);
+    Wire {
+        socket: BufStream::with_capacity(32, 32, socket),
+        row_scratch: Vec::new(),
+        max_value_bytes: limit,
+        observation: None,
+    }
+}
+
+#[tokio::test]
+async fn fragmented_row_staging_reuses_and_releases_capacity() {
+    let row = data_row(&[None, Some(&[b'x'; 200])]);
+    let huge = data_row(&[Some(&vec![b'y'; 70 * 1024])]);
+    let mut wire = wire(&[&row[..], &huge, &row, b"I"].concat(), None).await;
+    let len = row.len() as u64;
+    let first = wire
+        .decode_row(len, |buf| {
+            assert_eq!(buf, row);
+            Ok(buf.as_ptr().addr())
+        })
+        .await
+        .unwrap();
+    assert_eq!(wire.row_scratch.as_ptr().addr(), first);
+    wire.decode_row(huge.len() as u64, |buf| {
+        assert_eq!(buf, huge);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let last = wire
+        .decode_row(len, |buf| {
+            assert_eq!(buf, row);
+            Ok(buf.as_ptr().addr())
+        })
+        .await
+        .unwrap();
+    assert_eq!(first, last);
+    assert_eq!(wire.read_status(1).await.unwrap(), b'I');
+    assert_eq!(wire.row_scratch.capacity(), 0);
+}
+
+#[tokio::test]
+async fn oversize_field_keeps_following_frame_aligned() {
+    for oversize in [
+        data_row(&[None, Some(b"four")]),
+        data_row(&[None, Some(&[b'w'; 48])]),
+    ] {
+        for discard in [false, true] {
+            let mut wire = wire(&[&oversize[..], b"I"].concat(), Some(3)).await;
+            let length = oversize.len() as u64;
+            let result = if discard {
+                wire.discard_row(length).await
+            } else {
+                wire.decode_row(length, |_| panic!("rejected row reached the decoder"))
+                    .await
+            };
+            assert!(matches!(
+                result,
+                Err(Failure::ColumnDecoding { index: 1, .. })
+            ));
+            assert_eq!(wire.row_scratch.capacity(), 0);
+            assert_eq!(wire.read_status(1).await.unwrap(), b'I');
+        }
+    }
+}

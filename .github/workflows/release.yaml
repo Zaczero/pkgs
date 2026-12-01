@@ -11,6 +11,7 @@ on:
           - blurhash-rs
           - githead
           - gometry
+          - gres
           - h2corn
           - httpx-secure
           - jinja2-htmlmin

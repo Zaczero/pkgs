@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Install a matched server and extensions for the disposable test database.
+set -euo pipefail
+case "${RUNNER_OS:?}" in
+  Linux)
+    # Use the packaged server's binaries, not a separately selected libpq client.
+    major=18
+    bindir="/usr/lib/postgresql/$major/bin"
+    packages=("postgresql-$major" "postgresql-$major-postgis-3")
+    install=false
+    if [[ ! -x $bindir/initdb || ! -f /usr/share/postgresql/$major/extension/postgis.control ]]; then install=true; fi
+    if [[ ${1:-} != --training ]]; then
+      packages+=("postgresql-server-dev-$major" "postgresql-$major-pgvector" openssl pgbouncer)
+      if [[ ! -f /usr/include/postgresql/$major/server/libpq/oauth.h || ! -f /usr/share/postgresql/$major/extension/vector.control ]] || ! command -v pgbouncer >/dev/null; then install=true; fi
+    fi
+    if "$install"; then
+      sudo apt-get update -qq
+      sudo apt-get install -y --no-install-recommends "${packages[@]}"
+    fi
+    if [[ ${1:-} == --training ]]; then
+      echo "$bindir" >> "$GITHUB_PATH"
+      exit 0
+    fi
+    # Build the disposable OAuth validator against the exact server under test.
+    validator="$RUNNER_TEMP/gres-test-oauth.so"
+    cc -shared -fPIC -isystem "$("$bindir/pg_config" --includedir-server)" \
+      "$(dirname "$0")/../tests/fixtures/oauth_validator.c" -o "$validator"
+    echo "GRES_TEST_OAUTH_VALIDATOR=$validator" >> "$GITHUB_ENV"
+    ;;
+  macOS)
+    brew install postgresql@18 postgis pgvector openssl@3 pgbouncer
+    bindir="$(brew --prefix postgresql@18)/bin"
+    echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+    ;;
+  Windows)
+    msys=/c/msys64
+    "$msys/usr/bin/bash.exe" -lc 'pacman --noconfirm --needed -S mingw-w64-ucrt-x86_64-postgis mingw-w64-ucrt-x86_64-openssl'
+    bindir="$msys/ucrt64/bin"
+    ;;
+  *) echo "Unsupported runner: $RUNNER_OS" >&2; exit 1 ;;
+esac
+if [[ $RUNNER_OS == Linux || $RUNNER_OS == macOS ]]; then
+  echo 'GRES_TEST_REQUIRE_PGVECTOR=1' >> "$GITHUB_ENV"
+fi
+"$bindir/initdb" --version
+if [[ $RUNNER_OS == Windows ]]; then cygpath -w "$bindir"; else printf '%s\n' "$bindir"; fi >> "$GITHUB_PATH"

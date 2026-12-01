@@ -1,0 +1,221 @@
+//! Bind and fetch in one native operation, reusing the admitted signature when eligible.
+use std::sync::Arc;
+
+use bytes::BytesMut;
+use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString};
+
+use super::{Boundary, Description, ResultMode, Rows, Signature};
+use crate::bindings::Origins;
+use crate::failure::Failure;
+use crate::rows::{Codec, Integer, Value};
+use crate::wire::Wire;
+
+/// One native bind and fetch. Values the worker cannot bind on its own return the
+/// statement to the caller's task for the normal descriptor-directed admission.
+pub(crate) struct Fetch {
+    pub(crate) auto: bool,
+    pub(crate) sql: String,
+    pub(crate) mode: ResultMode,
+    pub(crate) scalar: bool,
+    pub(crate) singular: bool,
+    pub(crate) origins: Option<Py<Origins>>,
+    pub(crate) params: Option<Params>,
+    /// A statement-cache hit the caller already read; the worker revalidates it instead of
+    /// looking the SQL up again.
+    pub(crate) cached: Option<Description>,
+}
+
+/// Parameter values converted on the caller's thread, where Python objects are readable.
+pub(crate) enum Params {
+    /// Exact primitives; each must suit the codec of the parameter the worker finds.
+    Primitive(Vec<Option<Value<PyBackedBytes>>>),
+    /// Converted for one cached signature exactly as the caller's admission converts them.
+    /// Like that admission, they bind only while the backend still describes the statement
+    /// identically; any other description is a `QueryShapeError`, since conversion has run.
+    Converted(Arc<Signature>, Vec<Option<Value<PyBackedBytes>>>),
+}
+impl Params {
+    /// Exact primitives, which convert without running user code. `None` returns to the
+    /// caller for descriptor-directed conversion.
+    pub(crate) fn primitive(values: &Bound<'_, PyList>) -> Option<Self> {
+        values
+            .iter()
+            .map(|v| {
+                if v.is_none() {
+                    return Some(None);
+                }
+                if !(v.is_exact_instance_of::<PyInt>()
+                    || v.is_exact_instance_of::<PyBool>()
+                    || v.is_exact_instance_of::<PyFloat>()
+                    || v.is_exact_instance_of::<PyString>()
+                    || v.is_exact_instance_of::<PyBytes>())
+                {
+                    return None;
+                }
+                Some(Some(Value::extract(&v, None).ok()?))
+            })
+            .collect::<Option<_>>()
+            .map(Self::Primitive)
+    }
+    /// Values for a statement-cache hit. Primitives that suit their codecs keep the cheapest
+    /// snapshot; anything else converts exactly as the caller's admission does when no type
+    /// plan is needed. A warm statement therefore binds any built-in type, such as
+    /// `uuid.UUID`, `datetime` or `Decimal`, in the same single native operation as an
+    /// `int`, instead of a second dispatch through Python admission.
+    ///
+    /// `Ok(None)` leaves the values to that admission: a catalog-described parameter or
+    /// result type, or a `PgValue` carrier. The decision precedes any conversion, which can
+    /// run user code or consume an iterator, so no value converts twice; a rejected value
+    /// raises here with the caller's labelled error.
+    pub(crate) fn cached(values: &Bound<'_, PyList>, desc: &Description) -> PyResult<Option<Self>> {
+        if let Some(primitive) = Self::primitive(values).filter(|p| p.executes(desc)) {
+            return Ok(Some(primitive));
+        }
+        if values.len() != desc.params.len()
+            || desc.outputs.is_err()
+            || desc
+                .params
+                .iter()
+                .any(|&oid| Codec::from_oid(oid).is_none())
+        {
+            return Ok(None);
+        }
+        for value in values {
+            if crate::literal::is_carrier(&value)? {
+                return Ok(None);
+            }
+        }
+        let mut out = Vec::with_capacity(values.len());
+        desc.extract_params(values.to_tuple().iter(), None, &mut out)?;
+        Ok(Some(Self::Converted(Arc::clone(&desc.signature), out)))
+    }
+    /// Whether the worker can bind these values for `desc` without the caller: every result
+    /// column decodes natively and each value suits its parameter's codec.
+    pub(crate) fn executes(&self, desc: &Description) -> bool {
+        desc.outputs.is_ok()
+            && match self {
+                Self::Converted(signature, _) => {
+                    Arc::ptr_eq(signature, &desc.signature) || signature.matches(&desc.signature)
+                },
+                Self::Primitive(values) => {
+                    values.len() == desc.params.len()
+                        && values.iter().zip(&desc.params).all(|(v, &id)| {
+                            matches!(
+                                (v, Codec::from_oid(id)),
+                                (None, Some(_))
+                                    | (Some(Value::Bool(_)), Some(Codec::Bool))
+                                    | (
+                                        Some(Value::Int(_)),
+                                        Some(
+                                            Codec::Integer(
+                                                Integer::I16 | Integer::I32 | Integer::I64
+                                            ) | Codec::Float4
+                                                | Codec::Float8
+                                        )
+                                    )
+                                    | (Some(Value::Float(_)), Some(Codec::Float4 | Codec::Float8))
+                                    | (Some(Value::Text(_)), Some(Codec::Text))
+                                    | (Some(Value::Bytes(_)), Some(Codec::Bytea))
+                            )
+                        })
+                },
+            }
+    }
+    fn values(&self) -> &[Option<Value<PyBackedBytes>>] {
+        match self {
+            Self::Primitive(values) | Self::Converted(_, values) => values,
+        }
+    }
+}
+
+impl Fetch {
+    pub(crate) fn caller_eligible(&self) -> bool {
+        self.singular
+            && super::caller_bind_fits(
+                self.sql.len(),
+                self.cached.as_ref().map_or(0, |d| d.layout.oids.len()),
+                self.params.as_ref().map_or(&[], Params::values),
+            )
+    }
+
+    /// Hold the described backend through Bind. If caller-side conversion is required,
+    /// Sync releases it; the retained target selects and revalidates the execution backend.
+    pub(crate) async fn run(
+        self,
+        wire: &mut Wire,
+        sent: &mut bool,
+        session_affinity: bool,
+        tracked: Option<&mut Option<crate::statements::Statements>>,
+    ) -> Result<(Description, Option<Rows>), Failure> {
+        // When conversion must run on the caller, send Sync with Describe instead of
+        // waiting for a flushed signature just to issue a separate Sync exchange.
+        let boundary = if self.params.is_some() {
+            Boundary::Dependent
+        } else {
+            Boundary::Checkpoint
+        };
+        let hit = self
+            .cached
+            .filter(|_| session_affinity && tracked.is_some())
+            .and_then(|hit| crate::statements::admit_hit(wire, hit));
+        let (mut desc, boundary) = match hit {
+            Some(desc) => (desc, Boundary::Checkpoint),
+            None => {
+                crate::statements::describe(
+                    wire,
+                    self.sql,
+                    self.mode,
+                    boundary,
+                    session_affinity,
+                    tracked,
+                )
+                .await?
+            },
+        };
+        desc.origins = self.origins;
+        if self.scalar
+            && let Err(error) = desc.scalar_shape()
+        {
+            boundary.release(wire).await?;
+            return Err(error);
+        }
+        let params = match self.params {
+            Some(params) if params.executes(&desc) => params,
+            Some(Params::Converted(..)) => {
+                boundary.release(wire).await?;
+                return Err(Failure::Shape(super::DESCRIPTION_CHANGED));
+            },
+            _ => {
+                boundary.release(wire).await?;
+                return Ok((desc, None));
+            },
+        };
+        let mut buf = BytesMut::new();
+        let codecs = match desc.encode_bind(
+            desc.target.bind_name(),
+            params.values(),
+            None,
+            &mut buf,
+            wire.max_value_bytes,
+        ) {
+            Ok(codecs) => codecs,
+            Err(e) => {
+                boundary.release(wire).await?;
+                return Err(e);
+            },
+        };
+        drop(params);
+        let rows = desc
+            .execute_bound(
+                wire,
+                sent,
+                buf,
+                &codecs,
+                super::Retention::fetch(self.singular),
+            )
+            .await?;
+        Ok((desc, Some(rows)))
+    }
+}

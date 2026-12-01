@@ -1,0 +1,241 @@
+//! Binary COPY of Python records. Each selected value is consumed before requesting the next row.
+use bytes::{BufMut as _, BytesMut};
+use pyo3::class::gc::{PyTraverseError, PyVisit};
+use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyString, PyTuple, PyType};
+
+use super::EncodedBatch;
+use crate::failure::Failure;
+use crate::rows::Codec;
+use crate::rows::field::{append_payload, encode_python_binary};
+
+fn error(s: &'static str) -> PyErr {
+    Failure::Encoding(s).python(true, false)
+}
+struct Column {
+    name: Py<PyString>,
+    codec: Option<Codec>,
+    identity: Py<PyAny>,
+    adapt: Option<Py<PyAny>>,
+    convert: Option<Py<PyAny>>,
+}
+/// A bounded group of final wire rows. A single row may exceed the scheduling quantum.
+#[pyclass(module = "gres._lib")]
+pub(crate) struct RowEncoder {
+    columns: Vec<Column>,
+    arity: i16,
+    max_value_bytes: Option<u32>,
+    carrier: Py<PyType>,
+    bytes: BytesMut,
+    numeric: (String, Vec<u8>),
+}
+type FieldSpec<'py> = (
+    Py<PyString>,
+    PyRef<'py, crate::catalog::Entry>,
+    Py<PyAny>,
+    Option<Py<PyAny>>,
+    Option<Py<PyAny>>,
+);
+#[pymethods]
+impl RowEncoder {
+    // Encoding mutates only native scratch. The invoking Python call keeps the encoder
+    // alive if an adapter triggers collection while PyO3 holds its mutable borrow.
+    #[expect(clippy::same_name_method, reason = "PyO3 garbage collector slot")]
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.carrier)?;
+        for col in &self.columns {
+            visit.call(&col.name)?;
+            visit.call(&col.identity)?;
+            visit.call(&col.adapt)?;
+            visit.call(&col.convert)?;
+        }
+        Ok(())
+    }
+    #[new]
+    fn new(
+        columns: Vec<FieldSpec<'_>>,
+        carrier: Py<PyType>,
+        max_value_bytes: Option<u32>,
+    ) -> PyResult<Self> {
+        let arity = i16::try_from(columns.len()).map_err(|_| {
+            Failure::Encoding("COPY row exceeds wire column count").python(false, false)
+        })?;
+        Ok(Self {
+            columns: columns
+                .into_iter()
+                .map(|(name, oid, identity, adapt, convert)| Column {
+                    name,
+                    codec: oid.scalar.and_then(crate::catalog::Scalar::codec),
+                    identity,
+                    adapt,
+                    convert,
+                })
+                .collect(),
+            arity,
+            max_value_bytes,
+            carrier,
+            bytes: BytesMut::new(),
+            numeric: Default::default(),
+        })
+    }
+    /// Encode one async-produced row and indicate whether to flush before the next pull.
+    fn push(&mut self, row: &Bound<'_, PyAny>) -> PyResult<bool> {
+        if let Err(err) = self.encode(row) {
+            // Shared parameter encoders also serve pre-dispatch Bind. Here the server
+            // has already accepted COPY, for sync and async producers alike.
+            static DRIVER: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+            let py = row.py();
+            if err.is_instance(py, DRIVER.import(py, "gres.errors", "Error")?) {
+                err.value(py).setattr("_dispatch_state", "possibly_sent")?;
+                err.value(py).setattr("_connection_invalidated", false)?;
+            }
+            return Err(err);
+        }
+        Ok(self.bytes.len() >= 256 * 1024)
+    }
+    /// Consume synchronous Python producers on the calling task. Network backpressure limits read-ahead.
+    fn next_block(&mut self, source: &Bound<'_, PyIterator>) -> PyResult<Option<EncodedBatch>> {
+        let start = std::time::Instant::now();
+        let mut iter = source.clone();
+        for _ in 0..8192 {
+            let Some(row) = iter.next().transpose()? else {
+                break;
+            };
+            if self.push(&row)? || start.elapsed() >= std::time::Duration::from_millis(2) {
+                break;
+            }
+        }
+        Ok(self.take())
+    }
+    fn take(&mut self) -> Option<EncodedBatch> {
+        (!self.bytes.is_empty())
+            .then(|| EncodedBatch::single(std::mem::take(&mut self.bytes).into()))
+    }
+}
+impl RowEncoder {
+    fn encode(&mut self, row: &Bound<'_, PyAny>) -> PyResult<()> {
+        enum Shape {
+            Position,
+            Key,
+            Attribute,
+        }
+        static MAPPING: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+        static SEQUENCE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+        let py = row.py();
+        // Plain tuples and sequences match the selected columns by position. Records with
+        // field names, such as NamedTuples, dataclasses, attrs classes, pydantic models and
+        // msgspec structs, match by name, so their field order cannot swap columns.
+        let shape = if row.is_exact_instance_of::<PyTuple>() || row.is_instance_of::<PyList>() {
+            Shape::Position
+        } else if row.is_instance_of::<PyTuple>() {
+            if row.get_type().hasattr("_fields")? {
+                Shape::Attribute
+            } else {
+                Shape::Position
+            }
+        } else if row.is_instance_of::<PyDict>()
+            || row.is_instance(MAPPING.import(py, "collections.abc", "Mapping")?)?
+        {
+            Shape::Key
+        } else if row.is_instance_of::<PyString>()
+            || row.is_instance_of::<PyBytes>()
+            || row.is_instance_of::<PyByteArray>()
+            || row.is_instance_of::<PyType>()
+        {
+            return Err(error("text, bytes or a class are not a COPY row"));
+        } else if row.is_instance(SEQUENCE.import(py, "collections.abc", "Sequence")?)? {
+            Shape::Position
+        } else {
+            Shape::Attribute
+        };
+        if matches!(shape, Shape::Position) && row.len()? != self.columns.len() {
+            return Err(error(
+                "positional COPY row does not match the selected columns",
+            ));
+        }
+        self.bytes.put_i16(self.arity);
+        for (i, col) in self.columns.iter().enumerate() {
+            let key = col.name.bind(py);
+            let value = match shape {
+                Shape::Position => row.get_item(i)?,
+                Shape::Key => row.get_item(key)?,
+                Shape::Attribute => match row.getattr(key) {
+                    Ok(value) => value,
+                    Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
+                        let err = error("COPY row has no field for a selected column");
+                        err.value(py).setattr(
+                            "args",
+                            (format!(
+                                "COPY row of type {} has no field {} for the selected column",
+                                row.get_type().name()?,
+                                key.repr()?
+                            ),),
+                        )?;
+                        return Err(err);
+                    },
+                    Err(e) => return Err(e),
+                },
+            };
+            let value = if let Some(adapt) = &col.adapt
+                && !value.is_none()
+                && !value.is_instance(self.carrier.bind(py))?
+            {
+                adapt.bind(py).call1((value,))?
+            } else {
+                value
+            };
+            if value.is_none() {
+                self.bytes.put_i32(-1);
+                continue;
+            }
+            let pos = self.bytes.len();
+            self.bytes.put_i32(0);
+            let start = self.bytes.len();
+            if value.is_instance(self.carrier.bind(py))? {
+                if !value.getattr("type")?.eq(col.identity.bind(py))? {
+                    return Err(error("PgValue does not match the COPY destination type"));
+                }
+                let data = value.getattr("data")?;
+                let payload = data
+                    .cast::<PyBytes>()
+                    .map_err(|_| error("binary COPY requires binary PgValue data"))?
+                    .as_bytes();
+                append_payload(&mut self.bytes, [payload], self.max_value_bytes)
+                    .map_err(|e| e.python(true, false))?;
+            } else if let Some(convert) = &col.convert {
+                let wire = convert.bind(py).call1((value,))?;
+                append_payload(
+                    &mut self.bytes,
+                    [wire.cast::<PyBytes>()?.as_bytes()],
+                    self.max_value_bytes,
+                )
+                .map_err(|e| e.python(true, false))?;
+            } else if let Some(codec) = col.codec {
+                encode_python_binary(
+                    codec,
+                    &value,
+                    &mut self.bytes,
+                    self.max_value_bytes,
+                    &mut self.numeric,
+                    true,
+                )?;
+            } else {
+                return Err(error(
+                    "COPY destination requires a qualified binary PgValue",
+                ));
+            }
+            let len = self.bytes.len().wrapping_sub(start);
+            if self.max_value_bytes.is_some_and(|n| len > n as usize) {
+                return Err(error("COPY field exceeds max_value_bytes"));
+            }
+            let n = i32::try_from(len)
+                .map_err(|_| error("COPY field exceeds the wire length limit"))?;
+            self.bytes
+                .get_mut(pos..start)
+                .expect("reserved field length")
+                .copy_from_slice(&n.to_be_bytes());
+        }
+        Ok(())
+    }
+}

@@ -42,3 +42,8 @@ files = [{ path = "../../LICENSE", checksum = "82ade5d7d9b029044b5fbbc326207fc47
 [mimalloc-sys.clarify]
 license = "MIT"
 files = [{ path = "../../../LICENSE", checksum = "82ade5d7d9b029044b5fbbc326207fc47c2d44ee4dd71e8a559c36d728217de9" }]
+
+# Mozilla trust-anchor data, not a license for Gres itself. Reproduce its
+# data-sharing agreement in the generated third-party notice.
+[webpki-root-certs]
+accepted = ["CDLA-Permissive-2.0"]

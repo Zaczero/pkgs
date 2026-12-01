@@ -1,0 +1,92 @@
+[project]
+name = "gres"
+description = "The typed PostgreSQL and PostGIS driver for Python, built in Rust"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0 OR MIT"
+authors = [{ name = "Kamil Monicz", email = "kamil@monicz.dev" }]
+keywords = ["asyncio", "postgresql", "postgis"]
+classifiers = ["Framework :: AsyncIO", "Programming Language :: Python :: Implementation :: CPython", "Programming Language :: Rust", "Typing :: Typed"]
+dynamic = ["version"]
+dependencies = ["arro3-core>=0.9.1", "typing-extensions>=4.15; python_version < '3.15'"]
+
+[project.optional-dependencies]
+kerberos = ["gssapi>=1.12; sys_platform != 'win32'", "sspilib>=0.6; sys_platform == 'win32'"]
+opentelemetry = ["opentelemetry-api>=1.30,<2"]
+postgis = ["gometry>=2,<3"]
+sqlalchemy = ["SQLAlchemy[asyncio]>=2.1,<3"]
+
+[project.entry-points."sqlalchemy.dialects"]
+"postgresql.gres" = "gres._sqlalchemy:Dialect"
+
+[project.urls]
+Documentation = "https://gres.monicz.dev/"
+Homepage = "https://gres.monicz.dev/"
+Issues = "https://github.com/Zaczero/pkgs/issues"
+Repository = "https://github.com/Zaczero/pkgs/tree/main/gres"
+
+[build-system]
+requires = ["maturin~=1.14"]
+build-backend = "maturin"
+
+[tool.maturin]
+include = [{ path = "LICENSE*.md", format = "sdist" }]
+exclude = ["**/__pycache__/**", "**/*.py[co]"]
+module-name = "gres._lib"
+python-source = "python"
+
+[dependency-groups]
+pgo = []  # Training and installed-wheel checks use only the driver's runtime dependencies.
+docs = ["mkdocs-material>=9.7.7", "mkdocstrings[python]>=0.27", "properdocs>=1.6"]
+dev = [
+  "gres[postgis,sqlalchemy]", "gres[kerberos]; sys_platform == 'win32'",
+  "opentelemetry-sdk>=1.30,<2", "alembic>=1.17,<2", "tzdata",
+  "pytest>=9.1", "pytest-timeout>=2.4", "pytest-xdist[psutil]>=3.8",
+]
+
+[tool.uv]
+cache-keys = [
+  { file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" },
+  { file = "python/gres/**/*" }, { file = "LICENSE*.md" },
+  { file = "../Cargo.toml" }, { file = "../Cargo.lock" }, { file = "../.cargo/config.toml" },
+  { file = "../wkb/**/*" },
+  { file = "../vendor/pyo3/**/*" }, { env = "MATURIN_PEP517_ARGS" },
+  { env = "CARGO_BUILD_TARGET" }, { env = "RUSTFLAGS" }, { env = "CARGO_ENCODED_RUSTFLAGS" },
+  { env = "PYO3_PYTHON" }, { env = "PYO3_CONFIG_FILE" },
+]
+
+[tool.uv.sources]
+gometry = { path = "../gometry" }
+
+[tool.ci.pgo]
+builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
+adapter = "bench.pgo.adapter"
+test-groups = ["pgo"]
+native-inputs = ["wkb/Cargo.toml", "wkb/src/**/*.rs"]
+
+[tool.pyright]
+include = ["python/gres", "tests"]
+extraPaths = ["python"]
+pythonVersion = "3.11"
+pythonPlatform = "All"
+typeCheckingMode = "strict"
+# The compiled module's .pyi is authoritative. Internal modules share private session owners;
+# consumers (including tests) are outside this implementation boundary.
+reportMissingModuleSource = "none"
+[[tool.pyright.executionEnvironments]]
+root = "python/gres"
+reportPrivateUsage = "none"
+
+# Runtime tests deliberately exercise dynamically typed factories and optional extension modules.
+# The package and the static consumer examples still require complete inferred types.
+[[tool.pyright.executionEnvironments]]
+root = "tests/typing"
+[[tool.pyright.executionEnvironments]]
+root = "tests"
+reportUnknownArgumentType = "none"
+reportUnknownLambdaType = "none"
+reportUnknownMemberType = "none"
+reportUnknownVariableType = "none"
+
+[tool.ruff]
+extend = "../ruff.toml"

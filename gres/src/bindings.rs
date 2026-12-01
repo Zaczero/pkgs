@@ -1,0 +1,753 @@
+//! Lower one textual SQL fragment to PostgreSQL wire slots. Only referenced objects cross into the value list.
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use pyo3::exceptions::{PyIndexError, PyKeyError};
+use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedStr;
+use pyo3::types::{PyByteArray, PyBytes, PyList, PyMapping, PySequence, PyString, PyTuple, PyType};
+
+use crate::failure::Failure;
+use crate::literal::{self, Hole, Rendered};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Style {
+    Named,
+    Numbered,
+    Captured,
+}
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(crate) enum Key<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+/// Sparse mapping from submitted slots to the caller's placeholders. Ordinary ordered
+/// positional bindings require no entries; nested SQL retains its own source keys.
+#[pyclass(frozen, module = "gres._lib")]
+#[derive(Default)]
+pub(crate) struct Origins(Vec<(usize, Origin)>);
+#[derive(Clone, Debug)]
+pub(crate) enum Origin {
+    Name(String),
+    Index(usize),
+}
+impl Origins {
+    fn record(&mut self, slot: usize, key: Key<'_>) {
+        let origin = match key {
+            Key::Index(i) if i == slot => return,
+            Key::Index(i) => Origin::Index(i),
+            Key::Name(name) => Origin::Name(name.to_owned()),
+        };
+        self.0.push((slot, origin));
+    }
+    pub(crate) fn key(origins: Option<&Self>, slot: usize) -> Key<'_> {
+        match origins
+            .and_then(|m| {
+                m.0.binary_search_by_key(&slot, |v| v.0)
+                    .ok()
+                    .and_then(|i| m.0.get(i))
+            })
+            .map(|v| &v.1)
+        {
+            Some(Origin::Name(name)) => Key::Name(name),
+            Some(Origin::Index(i)) => Key::Index(*i),
+            None => Key::Index(slot),
+        }
+    }
+}
+impl Origin {
+    pub(crate) fn as_key(&self) -> Key<'_> {
+        match self {
+            Self::Name(n) => Key::Name(n),
+            Self::Index(i) => Key::Index(*i),
+        }
+    }
+}
+impl Key<'_> {
+    pub(crate) fn owned(self) -> Origin {
+        match self {
+            Self::Name(n) => Origin::Name(n.to_owned()),
+            Self::Index(i) => Origin::Index(i),
+        }
+    }
+    /// Attach the placeholder to a parameter error and lead its message with it, as `$2: …`
+    /// or `$name: …`; every parameter error is labelled exactly once, here.
+    pub(crate) fn label(self, error: &Bound<'_, PyAny>) -> PyResult<()> {
+        let placeholder = match self {
+            Self::Name(name) => {
+                error.setattr("_parameter_name", name)?;
+                format!("${name}")
+            },
+            Self::Index(index) => {
+                let position = index.wrapping_add(1);
+                error.setattr("_parameter_position", position)?;
+                format!("${position}")
+            },
+        };
+        let message = error.getattr("args")?.get_item(0)?.str()?;
+        error.setattr("args", (format!("{placeholder}: {message}"),))
+    }
+}
+fn encoding(msg: &'static str) -> PyErr {
+    Failure::Encoding(msg).python(false, false)
+}
+/// Name the first supplied positional value that no placeholder reads.
+fn unreferenced(py: Python<'_>, index: usize) -> PyResult<PyErr> {
+    let err = encoding("supplied but the SQL does not reference it");
+    let value = err.value(py);
+    value.setattr("_phase", "bind")?;
+    Key::Index(index).label(value)?;
+    Ok(err)
+}
+impl Key<'_> {
+    /// Report the placeholder the caller can fix, not a renumbered protocol slot.
+    fn missing(self, py: Python<'_>) -> PyResult<PyErr> {
+        let err = encoding("the SQL references it but no value was supplied");
+        let value = err.value(py);
+        value.setattr("_phase", "bind")?;
+        self.label(value)?;
+        Ok(err)
+    }
+}
+const fn ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_' || !c.is_ascii()
+}
+const fn ident_char(c: u8) -> bool {
+    ident_start(c) || c.is_ascii_digit()
+}
+fn prefix(bytes: &[u8], pred: impl Fn(u8) -> bool) -> usize {
+    bytes.iter().position(|&c| !pred(c)).unwrap_or(bytes.len())
+}
+
+/// Return the remaining input after a quoted token; a newline continuation inherits escape mode.
+fn quoted(mut s: &[u8], quote: u8, escapes: bool) -> PyResult<&[u8]> {
+    while let Some((&c, rest)) = s.split_first() {
+        s = rest;
+        if c == b'\\' && escapes {
+            s = s.get(1..).unwrap_or_default();
+        } else if c == quote {
+            if let Some(after) = s.strip_prefix(&[quote]) {
+                s = after;
+                continue;
+            }
+            if quote == b'\'' {
+                let mut look = s;
+                let mut newline = false;
+                loop {
+                    let (ws, next) = look.split_at(prefix(look, |b| {
+                        matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x0B)
+                    }));
+                    newline |= ws.iter().any(|c| matches!(c, b'\r' | b'\n'));
+                    look = next;
+                    if let Some(comment) = look.strip_prefix(b"--") {
+                        look = comment
+                            .get(prefix(comment, |c| !matches!(c, b'\r' | b'\n'))..)
+                            .unwrap_or_default();
+                    } else {
+                        break;
+                    }
+                }
+                if newline && let Some(after) = look.strip_prefix(b"'") {
+                    s = after;
+                    continue;
+                }
+            }
+            return Ok(s);
+        }
+    }
+    Err(encoding("unterminated SQL quote"))
+}
+fn block_comment(mut s: &[u8]) -> PyResult<&[u8]> {
+    let mut depth = 1_usize;
+    while let Some((_, rest)) = s.split_first() {
+        if let Some(after) = s.strip_prefix(b"/*") {
+            depth = depth.wrapping_add(1);
+            s = after;
+        } else if let Some(after) = s.strip_prefix(b"*/") {
+            depth = depth.wrapping_sub(1);
+            s = after;
+            if depth == 0 {
+                return Ok(s);
+            }
+        } else {
+            s = rest;
+        }
+    }
+    Err(encoding("unterminated SQL block comment"))
+}
+/// Scan from the last binding boundary. A match borrows both its logical name and source span.
+struct Reference<'a> {
+    before: &'a str,
+    after: &'a str,
+    style: Style,
+    key: Key<'a>,
+}
+fn reference(sql: &str, standard: bool, interpolation: usize) -> PyResult<Option<Reference<'_>>> {
+    let mut s = sql.as_bytes();
+    while let Some((&c, rest)) = s.split_first() {
+        if c == b'-'
+            && let Some(comment) = s.strip_prefix(b"--")
+        {
+            s = comment
+                .split_at(prefix(comment, |b| !matches!(b, b'\r' | b'\n')))
+                .1;
+            continue;
+        }
+        if let Some(comment) = s.strip_prefix(b"/*") {
+            s = block_comment(comment)?;
+            continue;
+        }
+        if matches!(c, b'e' | b'E')
+            && let Some(body) = rest.strip_prefix(b"'")
+        {
+            s = quoted(body, b'\'', true)?;
+            continue;
+        }
+        if matches!(c, b'\'' | b'"') {
+            s = quoted(rest, c, c == b'\'' && !standard)?;
+            continue;
+        }
+        if ident_start(c) {
+            s = rest
+                .split_at(prefix(rest, |b| ident_char(b) || b == b'$'))
+                .1;
+            continue;
+        }
+        if c == 0 {
+            let before = sql.split_at(sql.len().wrapping_sub(s.len())).0;
+            let after = sql.split_at(sql.len().wrapping_sub(rest.len())).1;
+            if before
+                .as_bytes()
+                .last()
+                .into_iter()
+                .chain(rest.first())
+                .any(|&b| ident_char(b) || matches!(b, b'$' | b'\'' | b'"' | 0))
+            {
+                return Err(encoding(
+                    "interpolation must stand for a complete SQL token",
+                ));
+            }
+            return Ok(Some(Reference {
+                before,
+                after,
+                style: Style::Captured,
+                key: Key::Index(interpolation),
+            }));
+        }
+        if c != b'$' {
+            s = rest;
+            continue;
+        }
+        let tag_len = if rest.first().is_some_and(|&b| ident_start(b)) {
+            prefix(rest, ident_char)
+        } else {
+            0
+        };
+        let (tag, tail) = rest.split_at(tag_len);
+        if let Some(body) = tail.strip_prefix(b"$") {
+            let delimiter = sql
+                .get(sql.len().wrapping_sub(s.len())..sql.len().wrapping_sub(body.len()))
+                .expect("UTF-8 dollar delimiter");
+            let body = sql.split_at(sql.len().wrapping_sub(body.len())).1;
+            s = body
+                .split_once(delimiter)
+                .ok_or_else(|| encoding("unterminated SQL dollar quote"))?
+                .1
+                .as_bytes();
+            continue;
+        }
+        let (kind, key, next) = if !tag.is_empty() {
+            (
+                Style::Named,
+                Key::Name(str::from_utf8(tag).expect("complete UTF-8 binding name")),
+                tail,
+            )
+        } else if rest.first().is_some_and(u8::is_ascii_digit) {
+            let (digits, next) = rest.split_at(prefix(rest, |b| b.is_ascii_digit()));
+            if next.first().is_some_and(|&b| ident_start(b) || b == b'$') {
+                return Err(encoding("unexpected identifier after numbered parameter"));
+            }
+            let index = str::from_utf8(digits)
+                .expect("ASCII digits")
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(|| encoding("invalid numbered parameter position"))?;
+            (Style::Numbered, Key::Index(index), next)
+        } else {
+            // PostgreSQL has no bare `$` parameter; one obvious spelling per placeholder.
+            return Err(encoding(
+                "a bare $ is not a SQL parameter; write $1, $2, ... or $name",
+            ));
+        };
+        let before = sql.split_at(sql.len().wrapping_sub(s.len())).0;
+        let after = sql.split_at(sql.len().wrapping_sub(next.len())).1;
+        return Ok(Some(Reference {
+            before,
+            after,
+            style: kind,
+            key,
+        }));
+    }
+    Ok(None)
+}
+
+/// Each visit has its own cursor and interpolation counter; named and numbered aliases belong to the owner.
+struct Frame<'py> {
+    text: PyBackedStr,
+    cursor: usize,
+    params: Option<Bound<'py, PyAny>>,
+    owner: usize,
+    style: Option<Style>,
+    interpolation: usize,
+    captured: bool,
+    type_only: bool,
+    literal: Option<(usize, usize, literal::Input)>,
+}
+impl<'py> Frame<'py> {
+    fn new(
+        text: PyBackedStr,
+        params: Option<Bound<'py, PyAny>>,
+        owner: usize,
+        captured: bool,
+    ) -> PyResult<Self> {
+        if !captured && text.as_bytes().contains(&0) {
+            return Err(encoding("SQL contains NUL"));
+        }
+        Ok(Self {
+            text,
+            cursor: 0,
+            params,
+            owner,
+            style: None,
+            interpolation: 0,
+            captured,
+            type_only: false,
+            literal: None,
+        })
+    }
+}
+/// Positions of a root positional sequence that the SQL references. Short sequences, the
+/// common case, use a bitmask without allocating.
+enum Referenced {
+    Mask { len: usize, seen: u64 },
+    Many(Vec<bool>),
+}
+impl Referenced {
+    fn new(len: usize) -> Self {
+        if len <= 64 {
+            Self::Mask { len, seen: 0 }
+        } else {
+            Self::Many(vec![false; len])
+        }
+    }
+    fn mark(&mut self, index: usize) {
+        match self {
+            Self::Mask { len, seen } if index < *len => *seen |= 1 << index,
+            Self::Mask { .. } => {},
+            Self::Many(seen) => {
+                if let Some(slot) = seen.get_mut(index) {
+                    *slot = true;
+                }
+            },
+        }
+    }
+    fn first_unreferenced(&self) -> Option<usize> {
+        match self {
+            Self::Mask { len, seen } => (0..*len).find(|i| seen & (1 << i) == 0),
+            Self::Many(seen) => seen.iter().position(|s| !s),
+        }
+    }
+}
+#[derive(Default)]
+struct Slots {
+    // The normal $1, $2, ... prefix already names its wire slots. Only reordered
+    // or fragment-shifted positions need entries in the sparse map.
+    ordered: usize,
+    names: HashMap<String, usize>,
+    positions: HashMap<usize, usize>,
+}
+impl Slots {
+    fn get(&self, key: Key<'_>) -> Option<usize> {
+        match key {
+            Key::Name(name) => self.names.get(name),
+            Key::Index(i) if i < self.ordered => return Some(i.wrapping_add(1)),
+            Key::Index(i) => self.positions.get(&i),
+        }
+        .copied()
+    }
+    fn remember(&mut self, key: Key<'_>, slot: usize) {
+        match key {
+            Key::Name(name) => {
+                self.names.insert(name.to_owned(), slot);
+            },
+            Key::Index(i) if i == self.ordered && i.wrapping_add(1) == slot => self.ordered = slot,
+            Key::Index(i) => {
+                self.positions.insert(i, slot);
+            },
+        }
+    }
+}
+/// A repeatable statement has one row of fixed child values and root slots selected by
+/// the same lexer as an ordinary query. No SQL text or child binding is revisited per set.
+#[pyclass(frozen, module = "gres._lib")]
+#[derive(Default)]
+pub(crate) struct BatchSlots {
+    live: Vec<(usize, Py<PyAny>, bool)>,
+    named: bool,
+    fixed: Vec<Py<PyAny>>,
+    captured: bool,
+}
+#[pymethods]
+impl BatchSlots {
+    #[expect(clippy::same_name_method, reason = "PyO3 garbage collector slot")]
+    fn __traverse__(
+        &self,
+        visit: pyo3::class::gc::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::gc::PyTraverseError> {
+        for (_, key, _) in &self.live {
+            visit.call(key)?;
+        }
+        for value in &self.fixed {
+            visit.call(value)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn bind(&self, bundle: &Bound<'_, PyAny>) -> PyResult<Vec<Py<PyAny>>> {
+        let py = bundle.py();
+        let named = is_mapping(bundle);
+        if bundle.is_instance_of::<PyString>()
+            || bundle.is_instance_of::<PyBytes>()
+            || bundle.is_instance_of::<PyByteArray>()
+            || !(named || bundle.is_instance_of::<PySequence>())
+        {
+            return Err(encoding(
+                "expected a mapping or non-text sequence for each parameter set",
+            ));
+        }
+        if self.captured && !bundle.is_empty()? {
+            return Err(encoding(
+                "captured SQL has no externally rebindable parameters",
+            ));
+        }
+        let mut values: Vec<_> = self.fixed.iter().map(|v| v.clone_ref(py)).collect();
+        if !self.live.is_empty() && self.named != named {
+            return Err(encoding(
+                "parameter container does not match SQL placeholder style",
+            ));
+        }
+        if !self.captured && !self.named {
+            let supplied = bundle.len()?;
+            if supplied > self.live.len() {
+                let read: Vec<usize> = self
+                    .live
+                    .iter()
+                    .filter_map(|(_, key, _)| key.bind(py).extract::<usize>().ok())
+                    .collect();
+                let index = (0..supplied)
+                    .find(|i| !read.contains(i))
+                    .unwrap_or(self.live.len());
+                return Err(unreferenced(py, index)?);
+            }
+        }
+        for (index, key, default) in &self.live {
+            match bundle.get_item(key) {
+                Ok(value) => {
+                    *values
+                        .get_mut(*index)
+                        .expect("slot selected during binding") = value.unbind();
+                },
+                Err(err) if missing(&err, py) => {
+                    if !*default {
+                        return Err(self.missing_key(py, key)?);
+                    }
+                },
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(values)
+    }
+}
+impl BatchSlots {
+    /// Width of a tuple prefix that already matches the server slots, without fixed
+    /// or reordered positions. A tuple of any other length takes the checked path.
+    pub(crate) fn positional_width(&self, py: Python<'_>) -> Option<usize> {
+        (!self.captured
+            && !self.named
+            && self.live.len() == self.fixed.len()
+            && self.live.iter().enumerate().all(|(i, (slot, key, _))| {
+                *slot == i && key.extract::<usize>(py).is_ok_and(|k| k == i)
+            }))
+        .then_some(self.fixed.len())
+    }
+    /// With no overrides a prepared call uses the values owned by the original SQL.
+    pub(crate) fn defaults(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        if let Some((_, key, _)) = self.live.iter().find(|(_, _, supplied)| !supplied) {
+            return Err(self.missing_key(py, key)?);
+        }
+        Ok(self.fixed.iter().map(|v| v.clone_ref(py)).collect())
+    }
+    fn missing_key(&self, py: Python<'_>, key: &Py<PyAny>) -> PyResult<PyErr> {
+        let key = if self.named {
+            Key::Name(key.cast_bound::<PyString>(py)?.to_str()?)
+        } else {
+            Key::Index(key.extract(py)?)
+        };
+        key.missing(py)
+    }
+}
+fn missing(err: &PyErr, py: Python<'_>) -> bool {
+    err.is_instance_of::<PyKeyError>(py) || err.is_instance_of::<PyIndexError>(py)
+}
+/// Whether a parameter container binds by name. A tuple or list never does; answering
+/// that from its type flags skips the Python-level `collections.abc.Mapping` check that
+/// PyO3 runs for anything other than a `dict`.
+fn is_mapping(bundle: &Bound<'_, PyAny>) -> bool {
+    !(bundle.is_instance_of::<PyTuple>() || bundle.is_instance_of::<PyList>())
+        && bundle.is_instance_of::<PyMapping>()
+}
+/// Render one graph iteratively. Never hash or compare bound Python values. A fragment has its own
+/// lexical scope; whitespace around inserted SQL prevents partial tokens or trailing comments from
+/// absorbing SQL in its parent. Ordinary strings never take the fragment path.
+pub(crate) fn bind_text<'py>(
+    sql: PyBackedStr,
+    params: Option<&Bound<'py, PyAny>>,
+    standard: bool,
+    query: &Bound<'py, PyType>,
+    identifier: &Bound<'py, PyType>,
+    literal_atom: &Bound<'py, PyType>,
+    template: Option<&Bound<'py, PyType>>,
+    captured: bool,
+    adapt_literals: bool,
+    mut batch: Option<&mut BatchSlots>,
+) -> PyResult<(Rendered, Vec<Py<PyAny>>, Option<Origins>)> {
+    let named = params.is_some_and(is_mapping);
+    if let Some(p) = params
+        && (p.is_instance_of::<PyString>()
+            || p.is_instance_of::<PyBytes>()
+            || p.is_instance_of::<PyByteArray>()
+            || p.is_instance_of::<pyo3::types::PyMemoryView>()
+            || !(named || p.is_instance_of::<PySequence>()))
+    {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "query parameters must be a mapping or a sequence of values; write (value,) for a single parameter",
+        ));
+    }
+    // Every element of a positional sequence must be referenced: an unused trailing value
+    // is almost always a misplaced argument, not an intentional extra.
+    let mut positional = match params {
+        Some(p) if batch.is_none() && !captured && !named => Some(Referenced::new(p.len()?)),
+        _ => None,
+    };
+    let mut frame = Frame::new(sql, params.cloned(), 0, captured)?;
+    let mut parents = Vec::new();
+    let mut rendered = String::with_capacity(frame.text.len());
+    let mut holes = Vec::new();
+    let mut values = Vec::new();
+    let mut owners = HashMap::<usize, (Bound<'py, PyAny>, Slots, Bound<'py, PyAny>)>::new();
+    let mut origins = Origins::default();
+    let mut root_slots = Slots::default();
+    let mut active = std::collections::HashSet::new();
+    loop {
+        let source = frame
+            .text
+            .get(frame.cursor..)
+            .expect("cursor at token boundary");
+        let Some(token) = reference(source, standard, frame.interpolation)? else {
+            if frame.captured && source.as_bytes().contains(&0) {
+                return Err(encoding("interpolation inside SQL quotes or comments"));
+            }
+            rendered.push_str(source);
+            if let Some((at, start, value)) = frame.literal.take() {
+                holes.push(Hole {
+                    at,
+                    destination: literal::Destination::Expression(
+                        rendered.get(start..).expect("type start").to_owned(),
+                    ),
+                    value,
+                });
+            }
+            let Some(parent) = parents.pop() else { break };
+            active.remove(&frame.owner);
+            frame = parent;
+            rendered.push('\n');
+            continue;
+        };
+        frame.cursor = frame.text.len().wrapping_sub(token.after.len());
+        if frame.captured
+            && (token.style != Style::Captured || token.before.as_bytes().contains(&0))
+        {
+            return Err(encoding(
+                "template interpolation must appear in SQL code, without text placeholders",
+            ));
+        }
+        rendered.push_str(token.before);
+        if frame.owner == 0
+            && let (Some(seen), Key::Index(i)) = (positional.as_mut(), token.key)
+        {
+            seen.mark(i);
+        }
+        if frame.style.is_some_and(|style| style != token.style) {
+            return Err(encoding("use one parameter style per SQL fragment"));
+        }
+        let live = batch.is_some() && frame.owner == 0 && !frame.captured;
+        let bundle = frame.params.as_ref();
+        if !live && bundle.is_none() {
+            return Err(token.key.missing(query.py())?);
+        }
+        if frame.style.is_none()
+            && let Some(b) = bundle
+            && (token.style == Style::Named) != is_mapping(b)
+            && !(live && b.is_empty()?)
+        {
+            return Err(encoding(
+                "parameter container does not match SQL placeholder style",
+            ));
+        }
+        frame.style = Some(token.style);
+        let slots = if frame.owner == 0 {
+            &mut root_slots
+        } else {
+            &mut owners.get_mut(&frame.owner).expect("live fragment owner").1
+        };
+        if token.style == Style::Captured {
+            frame.interpolation = frame.interpolation.wrapping_add(1);
+        }
+        if let Some(slot) = slots.get(token.key) {
+            if frame.type_only {
+                return Err(
+                    Failure::Shape("SQL type expression cannot bind a value").python(false, false)
+                );
+            }
+            write!(rendered, "${slot}").expect("String formatting");
+            continue;
+        }
+        let py = query.py();
+        let value = match bundle
+            .filter(|b| !live || (token.style == Style::Named) == is_mapping(b))
+            .map(|b| match token.key {
+                Key::Name(name) => b.get_item(name),
+                Key::Index(i) => b.get_item(i),
+            }) {
+            Some(Ok(v)) => Some(v),
+            Some(Err(e)) if missing(&e, py) => None,
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
+        if !live && value.is_none() {
+            return Err(token.key.missing(py)?);
+        }
+        let default = value.is_some();
+        let value = value.unwrap_or_else(|| py.None().into_bound(py));
+        let mut pending = None;
+        let value = if value.get_type().is(literal_atom) {
+            let payload = value.getattr("value")?;
+            let target = value.getattr("destination")?;
+            if target.is_none() {
+                if let Some(name) = crate::pgvector::carrier_type(&payload) {
+                    if frame.type_only {
+                        return Err(Failure::Shape(
+                            "a type modifier cannot require deferred literal encoding",
+                        )
+                        .python(false, false));
+                    }
+                    rendered.push_str(" (");
+                    holes.push(Hole {
+                        at: rendered.len(),
+                        destination: literal::Destination::Embedding(name),
+                        value: literal::Input::Native(payload.unbind()),
+                    });
+                    rendered.push_str(") ");
+                    continue;
+                }
+                literal::write(&mut rendered, &payload, false)?;
+                continue;
+            }
+            rendered.push_str(" (");
+            let at = rendered.len();
+            if literal::simple(&payload)
+                && (!adapt_literals || frame.type_only || payload.is_none())
+            {
+                literal::write(&mut rendered, &payload, true)?;
+            } else if frame.type_only {
+                return Err(Failure::Shape(
+                    "a type modifier cannot require deferred literal encoding",
+                )
+                .python(false, false));
+            } else {
+                pending = Some((at, literal::Input::admit(payload)?));
+            }
+            rendered.push_str(")::");
+            target
+        } else {
+            value
+        };
+        let is_template = template.is_some_and(|ty| value.get_type().is(ty));
+        if value.is_instance(query)? || is_template {
+            let owner = value.as_ptr().addr();
+            if !active.insert(owner) {
+                return Err(encoding("cyclic SQL fragment"));
+            }
+            let entry = owners.entry(owner);
+            let record = match entry {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let fragment = if is_template {
+                        query.call1((&value,))?
+                    } else {
+                        value.clone()
+                    };
+                    e.insert((value, Slots::default(), fragment))
+                },
+            };
+            let mut child = Frame::new(
+                record.2.getattr("_text")?.extract()?,
+                Some(record.2.getattr("_params")?),
+                owner,
+                record.2.getattr("_captured")?.extract()?,
+            )?;
+            child.type_only = frame.type_only || record.2.getattr("_type_only")?.is_truthy()?;
+            rendered.push(' ');
+            child.literal = pending.map(|(at, value)| (at, rendered.len(), value));
+            parents.push(std::mem::replace(&mut frame, child));
+        } else if value.is_instance(identifier)? {
+            let quoted = identifier
+                .call_method1("_sql", (value,))?
+                .extract::<PyBackedStr>()?;
+            rendered.push(' ');
+            rendered.push_str(&quoted);
+            rendered.push(' ');
+        } else {
+            if frame.type_only {
+                return Err(
+                    Failure::Shape("SQL type expression cannot bind a value").python(false, false)
+                );
+            }
+            if live && let Some(plan) = batch.as_deref_mut() {
+                plan.named = token.style == Style::Named;
+                let key = match token.key {
+                    Key::Name(n) => n.into_pyobject(py)?.into_any().unbind(),
+                    Key::Index(i) => i.into_pyobject(py)?.into_any().unbind(),
+                };
+                plan.live.push((values.len(), key, default && plan.named));
+            }
+            origins.record(values.len(), token.key);
+            values.push(value.unbind());
+            let slot = values.len();
+            slots.remember(token.key, slot);
+            write!(rendered, "${slot}").expect("String formatting");
+        }
+    }
+    if let Some(plan) = batch {
+        plan.fixed = std::mem::take(&mut values);
+        plan.captured = captured;
+    }
+    if let Some(index) = positional.and_then(|seen| seen.first_unreferenced()) {
+        return Err(unreferenced(query.py(), index)?);
+    }
+    Ok((
+        Rendered::new(rendered, holes, adapt_literals),
+        values,
+        (!origins.0.is_empty()).then_some(origins),
+    ))
+}
