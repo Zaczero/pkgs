@@ -84,14 +84,15 @@ impl PySliceIndices {
 impl PySlice {
     /// Constructs a new slice with the given elements.
     pub fn new(py: Python<'_>, start: isize, stop: isize, step: isize) -> Bound<'_, PySlice> {
+        // SAFETY: each integer constructor returns an owned reference or NULL
+        // on error. Keep those references alive across the non-stealing call.
         unsafe {
-            ffi::PySlice_New(
-                ffi::PyLong_FromSsize_t(start),
-                ffi::PyLong_FromSsize_t(stop),
-                ffi::PyLong_FromSsize_t(step),
-            )
-            .assume_owned(py)
-            .cast_into_unchecked()
+            let start = ffi::PyLong_FromSsize_t(start).assume_owned(py);
+            let stop = ffi::PyLong_FromSsize_t(stop).assume_owned(py);
+            let step = ffi::PyLong_FromSsize_t(step).assume_owned(py);
+            ffi::PySlice_New(start.as_ptr(), stop.as_ptr(), step.as_ptr())
+                .assume_owned(py)
+                .cast_into_unchecked()
         }
     }
 
@@ -208,6 +209,22 @@ mod tests {
                 slice.getattr("step").unwrap().extract::<isize>().unwrap(),
                 1
             );
+        });
+    }
+
+    #[test]
+    #[cfg(not(any(PyPy, GraalPy, RustPython, Py_LIMITED_API)))]
+    fn test_py_slice_releases_integer_references() {
+        Python::attach(|py| {
+            let slice = PySlice::new(py, 100_000, 200_000, 300_000);
+            let components = ["start", "stop", "step"].map(|name| slice.getattr(name).unwrap());
+            for component in &components {
+                assert_eq!(component._get_refcnt(), 2);
+            }
+            drop(slice);
+            for component in &components {
+                assert_eq!(component._get_refcnt(), 1);
+            }
         });
     }
 

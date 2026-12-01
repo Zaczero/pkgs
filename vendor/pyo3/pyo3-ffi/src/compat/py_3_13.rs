@@ -85,23 +85,25 @@ compat_function!(
 );
 
 compat_function!(
-    originally_defined_for(Py_3_13);
+    originally_defined_for(all(Py_3_13, not(Py_LIMITED_API)));
 
     #[inline]
     pub unsafe fn PyList_Extend(
         list: *mut crate::PyObject,
         iterable: *mut crate::PyObject,
     ) -> core::ffi::c_int {
-        crate::PyList_SetSlice(list, crate::PY_SSIZE_T_MAX, crate::PY_SSIZE_T_MAX, iterable)
+        // SAFETY: the caller supplies the live list and iterable.
+        unsafe { crate::PyList_SetSlice(list, crate::PY_SSIZE_T_MAX, crate::PY_SSIZE_T_MAX, iterable) }
     }
 );
 
 compat_function!(
-    originally_defined_for(Py_3_13);
+    originally_defined_for(all(Py_3_13, not(Py_LIMITED_API)));
 
     #[inline]
     pub unsafe fn PyList_Clear(list: *mut crate::PyObject) -> core::ffi::c_int {
-        crate::PyList_SetSlice(list, 0, crate::PY_SSIZE_T_MAX, core::ptr::null_mut())
+        // SAFETY: the caller supplies the live list; a NULL replacement deletes the slice.
+        unsafe { crate::PyList_SetSlice(list, 0, crate::PY_SSIZE_T_MAX, core::ptr::null_mut()) }
     }
 );
 

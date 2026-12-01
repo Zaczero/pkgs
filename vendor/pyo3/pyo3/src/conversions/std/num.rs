@@ -485,16 +485,16 @@ pub(crate) fn pylong_visit_digits<R>(
     f(negative, 0, Some(digits))
 }
 
-#[cfg(any(not(Py_LIMITED_API), Py_3_15))]
+#[cfg(any(not(Py_LIMITED_API), Py_3_14))]
 mod fast_128bit_int_conversion {
     use super::*;
 
-    #[cfg(Py_3_14)]
+    #[cfg(any(all(Py_3_14, not(Py_LIMITED_API)), Py_3_15))]
     struct U128DigitIterator {
         inner: u128,
     }
 
-    #[cfg(Py_3_14)]
+    #[cfg(any(all(Py_3_14, not(Py_LIMITED_API)), Py_3_15))]
     impl Iterator for U128DigitIterator {
         type Item = u32;
 
@@ -515,7 +515,7 @@ mod fast_128bit_int_conversion {
         }
     }
 
-    #[cfg(Py_3_14)]
+    #[cfg(any(all(Py_3_14, not(Py_LIMITED_API)), Py_3_15))]
     impl ExactSizeIterator for U128DigitIterator {
         fn len(&self) -> usize {
             let bit_count = u128::BITS - self.inner.leading_zeros();
@@ -535,7 +535,7 @@ mod fast_128bit_int_conversion {
                 const OUTPUT_TYPE: PyStaticExpr = PyInt::TYPE_HINT;
 
                 fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-                    #[cfg(Py_3_14)]
+                    #[cfg(any(all(Py_3_14, not(Py_LIMITED_API)), Py_3_15))]
                     {
                         if is_30bit_layout(py) {
                             let signed = self as i128;
@@ -588,7 +588,7 @@ mod fast_128bit_int_conversion {
 
                 fn extract(ob: Borrowed<'_, '_, PyAny>) -> Result<$rust_type, Self::Error> {
                     let num = nb_index(&ob)?;
-                    #[cfg(Py_3_14)]
+                    #[cfg(any(all(Py_3_14, not(Py_LIMITED_API)), Py_3_15))]
                     {
                         if is_30bit_layout(ob.py()) {
                             let overflow = || {
@@ -643,6 +643,7 @@ mod fast_128bit_int_conversion {
                     let mut buffer = [0u8; core::mem::size_of::<$rust_type>()];
                     #[cfg(not(Py_3_13))]
                     {
+                        // SAFETY: `num` is an int and `buffer` has the stated writable length.
                         crate::err::error_on_negative(ob.py(), unsafe {
                             ffi::_PyLong_AsByteArray(
                                 num.as_ptr() as *mut ffi::PyLongObject,
@@ -661,6 +662,7 @@ mod fast_128bit_int_conversion {
                             flags |= ffi::Py_ASNATIVEBYTES_UNSIGNED_BUFFER
                                 | ffi::Py_ASNATIVEBYTES_REJECT_NEGATIVE;
                         }
+                        // SAFETY: `num` is an int and `buffer` has the stated writable length.
                         let actual_size: usize = unsafe {
                             ffi::PyLong_AsNativeBytes(
                                 num.as_ptr(),
@@ -673,8 +675,21 @@ mod fast_128bit_int_conversion {
                             )
                         }
                         .try_into()
-                        .map_err(|_| PyErr::fetch(ob.py()))?;
-                        if actual_size as usize > buffer.len() {
+                        .map_err(|_| {
+                            let err = PyErr::fetch(ob.py());
+                            #[cfg(all(Py_LIMITED_API, not(Py_3_15)))]
+                            if !$is_signed
+                                && err.is_instance_of::<exceptions::PyValueError>(ob.py())
+                            {
+                                // With these flags ValueError indicates a negative int. Keep
+                                // the exception type used by the legacy Limited API path.
+                                return exceptions::PyOverflowError::new_err(
+                                    "can't convert negative int to unsigned",
+                                );
+                            }
+                            err
+                        })?;
+                        if actual_size > buffer.len() {
                             return Err(crate::exceptions::PyOverflowError::new_err(
                                 "Python int larger than 128 bits",
                             ));
@@ -702,7 +717,7 @@ pub(crate) fn int_from_le_bytes<'py, const IS_SIGNED: bool>(
     }
 }
 
-#[cfg(any(all(Py_3_13, not(Py_LIMITED_API)), Py_3_15))]
+#[cfg(any(all(Py_3_13, not(Py_LIMITED_API)), Py_3_14))]
 pub(crate) fn int_from_ne_bytes<'py, const IS_SIGNED: bool>(
     py: Python<'py>,
     bytes: &[u8],
@@ -712,6 +727,8 @@ pub(crate) fn int_from_ne_bytes<'py, const IS_SIGNED: bool>(
     } else {
         ffi::Py_ASNATIVEBYTES_NATIVE_ENDIAN | ffi::Py_ASNATIVEBYTES_UNSIGNED_BUFFER
     };
+    // SAFETY: `bytes` is readable for the supplied length and the constructor
+    // returns a new int reference or NULL on error.
     unsafe {
         ffi::PyLong_FromNativeBytes(bytes.as_ptr().cast(), bytes.len(), flags)
             .assume_owned(py)
@@ -724,8 +741,8 @@ pub(crate) fn nb_index<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyIn
     unsafe { ffi::PyNumber_Index(obj.as_ptr()).assume_owned_or_err(obj.py()) }.cast_into()
 }
 
-// For ABI3 we implement the conversion manually.
-#[cfg(all(Py_LIMITED_API, not(Py_3_15)))]
+// For Limited API targets before PyLong_AsNativeBytes entered the Stable ABI.
+#[cfg(all(Py_LIMITED_API, not(Py_3_14)))]
 mod slow_128bit_int_conversion {
     use super::*;
     use crate::types::any::PyAnyMethods as _;
@@ -746,6 +763,8 @@ mod slow_128bit_int_conversion {
                     let lower = (self as u64).into_pyobject(py)?;
                     let upper = ((self >> SHIFT) as $half_type).into_pyobject(py)?;
                     let shift = SHIFT.into_pyobject(py)?;
+                    // SAFETY: all operands are live built-in ints and the numeric
+                    // operations return owned int references or NULL on error.
                     unsafe {
                         let shifted =
                             ffi::PyNumber_Lshift(upper.as_ptr(), shift.as_ptr()).assume_owned(py);
@@ -779,16 +798,28 @@ mod slow_128bit_int_conversion {
 
                 fn extract(ob: Borrowed<'_, '_, PyAny>) -> Result<$rust_type, Self::Error> {
                     let py = ob.py();
+                    let num = nb_index(&ob)?;
+                    // CPython 3.9 may return an int subclass from PyNumber_Index.
+                    // Invoke int's own __index__ so __rshift__ cannot affect the result.
+                    let num = if num.is_exact_instance_of::<PyInt>() {
+                        num
+                    } else {
+                        py.get_type::<PyInt>()
+                            .call_method1(crate::intern!(py, "__index__"), (&num,))?
+                            .cast_into()?
+                    };
+                    // SAFETY: both numeric operations take live objects and Rshift
+                    // returns an owned reference or NULL on error.
                     unsafe {
                         let lower = err_if_invalid_value(
                             py,
                             -1 as _,
-                            ffi::PyLong_AsUnsignedLongLongMask(ob.as_ptr()),
+                            ffi::PyLong_AsUnsignedLongLongMask(num.as_ptr()),
                         )? as $rust_type;
                         let shift = SHIFT.into_pyobject(py)?;
                         let shifted = Bound::from_owned_ptr_or_err(
                             py,
-                            ffi::PyNumber_Rshift(ob.as_ptr(), shift.as_ptr()),
+                            ffi::PyNumber_Rshift(num.as_ptr(), shift.as_ptr()),
                         )?;
                         let upper: $half_type = shifted.extract()?;
                         Ok((<$rust_type>::from(upper) << SHIFT) | lower)
@@ -1004,11 +1035,57 @@ mod test_128bit_integers {
     }
 
     #[test]
-    #[cfg(all(Py_3_13, not(Py_LIMITED_API)))]
     fn test_u128_negative() {
         Python::attach(|py| {
             let obj = py.eval(c"-1", None, None).unwrap();
             let err = obj.extract::<u128>().unwrap_err();
+            #[cfg(any(all(Py_3_13, not(Py_LIMITED_API)), Py_3_15))]
+            assert!(err.is_instance_of::<exceptions::PyValueError>(py));
+            #[cfg(not(any(all(Py_3_13, not(Py_LIMITED_API)), Py_3_15)))]
+            assert!(err.is_instance_of::<exceptions::PyOverflowError>(py));
+        })
+    }
+
+    #[test]
+    fn test_128bit_index_protocol() {
+        Python::attach(|py| {
+            let globals = crate::types::PyDict::new(py);
+            py.run(
+                c"class Index:
+    def __init__(self, value):
+        self.value = value
+    def __index__(self):
+        return self.value
+
+class MisleadingInt(int):
+    def __rshift__(self, _):
+        raise AssertionError('int subclass right shift must not run')
+
+class BrokenIndex:
+    def __index__(self):
+        raise ValueError('broken index')",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+
+            for value in [i128::MIN, i128::MAX] {
+                for name in [c"Index", c"MisleadingInt"] {
+                    let obj = py
+                        .eval(name, Some(&globals), None)
+                        .unwrap()
+                        .call1((value,))
+                        .unwrap();
+                    assert_eq!(obj.extract::<i128>().unwrap(), value);
+                }
+            }
+            let unsigned = py.eval(c"Index(2**128 - 1)", Some(&globals), None).unwrap();
+            assert_eq!(unsigned.extract::<u128>().unwrap(), u128::MAX);
+            let overflow = py.eval(c"Index(2**128)", Some(&globals), None).unwrap();
+            let err = overflow.extract::<u128>().unwrap_err();
+            assert!(err.is_instance_of::<exceptions::PyOverflowError>(py));
+            let broken = py.eval(c"BrokenIndex()", Some(&globals), None).unwrap();
+            let err = broken.extract::<u128>().unwrap_err();
             assert!(err.is_instance_of::<exceptions::PyValueError>(py));
         })
     }

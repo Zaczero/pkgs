@@ -56,9 +56,9 @@ extern_libpython! {
         arg3: Py_ssize_t,
         arg4: *mut PyObject,
     ) -> c_int;
-    #[cfg(Py_3_13)]
+    #[cfg(all(Py_3_13, not(Py_LIMITED_API)))]
     pub fn PyList_Extend(list: *mut PyObject, iterable: *mut PyObject) -> c_int;
-    #[cfg(Py_3_13)]
+    #[cfg(all(Py_3_13, not(Py_LIMITED_API)))]
     pub fn PyList_Clear(list: *mut PyObject) -> c_int;
     #[cfg_attr(all(PyPy, not(Py_3_12)), link_name = "PyPyList_Sort")]
     pub fn PyList_Sort(arg1: *mut PyObject) -> c_int;

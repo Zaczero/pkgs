@@ -16,7 +16,9 @@ use crate::{
     PyTuple_GET_SIZE, PyTupleObject,
 };
 #[cfg(not(any(Py_3_12, PyPy)))]
-use crate::{PyThreadState, PyThreadState_GET, PyTuple_Check};
+use crate::{PyThreadState, PyTuple_Check};
+#[cfg(not(any(Py_3_11, PyPy)))]
+use crate::PyThreadState_GET;
 
 // skipped private _PyObject_CallMethodId
 // skipped private _PyStack_AsDict
@@ -122,19 +124,26 @@ extern_libpython! {
     ) -> *mut PyObject;
 }
 
-#[cfg(not(any(Py_3_12, PyPy)))]
+#[cfg(not(any(Py_3_11, PyPy)))]
 #[inline(always)]
 pub unsafe fn PyObject_CallOneArg(func: *mut PyObject, arg: *mut PyObject) -> *mut PyObject {
     assert!(!arg.is_null());
-    let args_array = [core::ptr::null_mut(), arg];
-    let args = args_array.as_ptr().offset(1); // For PY_VECTORCALL_ARGUMENTS_OFFSET
-    let tstate = PyThreadState_GET();
-    let nargsf = 1 | PY_VECTORCALL_ARGUMENTS_OFFSET;
-    _PyObject_VectorcallTstate(tstate, func, args, nargsf, core::ptr::null_mut())
+    let mut args_array = [core::ptr::null_mut(), arg];
+    // SAFETY: the caller supplies the live callable and argument. The offset
+    // flag allows the callee to use the first, writable slot as scratch space.
+    unsafe {
+        _PyObject_VectorcallTstate(
+            PyThreadState_GET(),
+            func,
+            args_array.as_mut_ptr().add(1),
+            1 | PY_VECTORCALL_ARGUMENTS_OFFSET,
+            core::ptr::null_mut(),
+        )
+    }
 }
 
 extern_libpython! {
-    #[cfg(any(Py_3_12, PyPy))]
+    #[cfg(any(Py_3_11, PyPy))]
     #[cfg_attr(PyPy, link_name = "PyPyObject_CallOneArg")]
     pub fn PyObject_CallOneArg(func: *mut PyObject, arg: *mut PyObject) -> *mut PyObject;
 }
@@ -145,12 +154,17 @@ pub unsafe fn PyObject_CallMethodNoArgs(
     self_: *mut PyObject,
     name: *mut PyObject,
 ) -> *mut PyObject {
-    crate::PyObject_VectorcallMethod(
-        name,
-        &self_,
-        1 | PY_VECTORCALL_ARGUMENTS_OFFSET,
-        core::ptr::null_mut(),
-    )
+    let mut args = [self_];
+    // SAFETY: the caller supplies live objects. With the offset flag,
+    // VectorcallMethod may use the writable receiver slot as scratch space.
+    unsafe {
+        crate::PyObject_VectorcallMethod(
+            name,
+            args.as_mut_ptr(),
+            1 | PY_VECTORCALL_ARGUMENTS_OFFSET,
+            core::ptr::null_mut(),
+        )
+    }
 }
 
 #[cfg(not(PyPy))]
@@ -160,14 +174,18 @@ pub unsafe fn PyObject_CallMethodOneArg(
     name: *mut PyObject,
     arg: *mut PyObject,
 ) -> *mut PyObject {
-    let args = [self_, arg];
+    let mut args = [self_, arg];
     assert!(!arg.is_null());
-    crate::PyObject_VectorcallMethod(
-        name,
-        args.as_ptr(),
-        2 | PY_VECTORCALL_ARGUMENTS_OFFSET,
-        core::ptr::null_mut(),
-    )
+    // SAFETY: the caller supplies live objects, and the receiver slot is
+    // writable scratch storage when the offset flag is used.
+    unsafe {
+        crate::PyObject_VectorcallMethod(
+            name,
+            args.as_mut_ptr(),
+            2 | PY_VECTORCALL_ARGUMENTS_OFFSET,
+            core::ptr::null_mut(),
+        )
+    }
 }
 
 extern_libpython! {
