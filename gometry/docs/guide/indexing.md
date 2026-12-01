@@ -1,26 +1,31 @@
 ---
-description: gometry spatial indexing — candidates (bbox prefilter) vs query predicate refinement, nearest with units, and joins for many-to-many work.
+description: Spatial indexing and joins in gometry — bbox candidates vs exact query refinement, nearest neighbors, mutable handles, and many-to-many joins.
 ---
 
 # Spatial indexing & joins
 
-A spatial index narrows a query to features whose bounding boxes could match,
-then applies the requested geometry predicate.
-[`gm.SpatialIndex`][gometry.SpatialIndex] builds an in-memory
-[R-tree](https://en.wikipedia.org/wiki/R-tree) over geometry envelopes. It exposes
-[`crs`][gometry.SpatialIndex.crs] and [`epoch`][gometry.SpatialIndex.epoch] for
-the shared frame of its rows.
+[`gm.SpatialIndex`][gometry.SpatialIndex] builds an in-memory R-tree over
+geometry envelopes in a single shared frame ([`crs`][gometry.SpatialIndex.crs],
+[`epoch`][gometry.SpatialIndex.epoch]). `candidates`, `query`, `nearest`, and
+`join` accept scalars, [`GeometryArray`][gometry.GeometryArray]s, or iterables
+of `Geometry | None` (preserving missing query rows as `None` groups).
 
-`query`, `candidates`, `nearest`, and `join` accept a `GeometryArray` or an
-iterable of `Geometry | None` rows. Missing query rows remain `None` groups
-and keep their original row positions.
+| Workload | Recommended tool |
+| --- | --- |
+| One geometry probed against many candidates | Call the predicate directly — a geometry indexes itself automatically after its first few probes |
+| Many geometries queried repeatedly | Build [`gm.SpatialIndex(values)`][gometry.SpatialIndex], then call [`query(..., predicate=...)`][gometry.SpatialIndex.query] |
+| Bounding-box prefilter only | [`SpatialIndex.candidates`][gometry.SpatialIndex.candidates] |
+| Two collections matched many-to-many | [`gm.join(left, right, predicate=...)`][gometry.join] |
+| Connected components under a spatial predicate | Build a pair graph via `gm.join` / [`SpatialIndex.self_join`][gometry.SpatialIndex.self_join], then run graph components in `scipy.sparse` or NetworkX |
 
 ## Candidates vs query
 
 [`idx.candidates(q)`][gometry.SpatialIndex.candidates] returns bounding-box
-matches. [`idx.query(q, predicate=...)`][gometry.SpatialIndex.query] refines
-them with an exact geometry predicate. Both return source-row handles in
-ascending order; removing rows does not renumber the remaining handles.
+matches; [`idx.query(q, predicate=...)`][gometry.SpatialIndex.query] refines
+candidates with an exact geometry predicate. Both return ascending row handles
+(removing rows never renumbers remaining handles). Scalar queries return a flat
+`int64` NumPy array; array queries return a [`ListArray`][gometry.ListArray] of
+`int64` arrays (`None` for missing query rows; empty row for no matches).
 
 ```python exec="on" source="block" result="text" session="index-candidates"
 import gometry as gm
@@ -34,24 +39,10 @@ geoms = gm.GeometryArray([
 ])
 idx = gm.SpatialIndex(geoms)
 
-cands = idx.candidates(query)                     # bbox prefilter — candidate superset
-hits = idx.query(query, predicate="intersects")   # exact refine — matching rows
-
-assert cands.tolist() == [0, 1, 2]
-assert hits.tolist() == [0, 2]
-
-print("candidates (bbox):", cands.tolist())
-print("exact intersects:", hits.tolist())
-
+cands = idx.candidates(query)
+hits = idx.query(query, predicate="intersects")
+print("candidates (bbox):", cands.tolist(), "| exact intersects:", hits.tolist())
 ```
-
-In this example, geometry **1** is a false
-positive because its diagonal triangle's bounding box overlaps the query while the
-shape does not.
-
-Array queries return one [`ListArray`][gometry.ListArray] row per query row. A missing query appears as
-`None` and is marked in [`ListArray.is_missing`][gometry.ListArray.is_missing]; a present query with no matches
-appears as an empty row. Scalar queries keep their flat `int64` [NumPy](https://numpy.org/) result.
 
 ```python exec="on" html="true" session="index-candidates"
 from _figures import figure
@@ -66,13 +57,7 @@ print(figure(
         'source': [geoms[row] for row in range(len(geoms)) if row not in candidate_rows],
     },
     'The prefilter admits rows 0, 1, 2; refinement keeps rows 0 and 2.',
-    alt=(
-        'The envelopes of rows 0, 1, and 2 overlap the query envelope, so all '
-        'three become candidates. Exact intersects keeps rows 0 and 2 and rejects '
-        'the diagonal triangle in row 1; row 3 never becomes a candidate.'
-    ),
-    # Both rejected rows are 'not a match', for different reasons; naming the
-    # reason is the whole point of drawing them apart.
+    alt='Rows 0, 1, and 2 overlap the query envelope; exact intersects keeps rows 0 and 2 and drops diagonal triangle 1.',
     labels={
         'candidate': 'candidate envelopes',
         'result': 'exact matches',
@@ -80,156 +65,80 @@ print(figure(
         'source': 'never a candidate',
     },
 ))
-
 ```
 
-`candidates` supplies rows for caller-owned refinement or a coarse spatial key.
-`query` performs the exact predicate refinement.
-A positive-infinite candidate expansion admits every live non-empty indexed row
-for a query with bounds.
-
-### Periodic geographic bounds
-
-For a geographic index, the candidate envelope uses the CRS-native longitude
-period and pole. Exact refinement then uses the same frame-aware topology as a
-direct predicate. EPSG:4807 is a public grad-unit example: one turn is 400 grads,
-and its north pole is 100 grads.
+On geographic CRSs, candidate envelopes use the CRS-native longitude period and
+pole, so alternate longitude spellings and antimeridian crossings are matched
+before exact predicate refinement:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-# EPSG:4807 uses grads, so the north pole is 100.
-pole = 100.0
-source = gm.Point(0.0, pole, crs=4807)
-alias = gm.Point(200.0, pole, crs=4807)
+# EPSG:4807 uses grads (north pole = 100, full turn = 400).
+source = gm.Point(0.0, 100.0, crs=4807)
+alias = gm.Point(200.0, 100.0, crs=4807)
 index = gm.SpatialIndex([source])
-
-print("periodic candidates:", index.candidates(alias).tolist())
-print("exact intersects:", index.query(alias, predicate="intersects").tolist())
-assert index.candidates(alias).tolist() == [0]
-assert index.query(alias, predicate="intersects").tolist() == [0]
-
+print("candidates:", index.candidates(alias).tolist(), "| intersects:", index.query(alias, predicate="intersects").tolist())
 ```
 
-The bounding-box search reaches the pole's alternate longitude spelling, and the exact
-predicate confirms that both spellings identify the same geographic point.
+## Predicates and `dwithin`
 
-## Predicates
-
-`query` accepts any of the standard spatial predicates via
-`predicate=`. The default is `"intersects"`.
-
-The operand order is always `predicate(query_geom, indexed_row)`. For example,
-`SpatialIndex(polygons).query(point, predicate="within")` finds polygons where
-`gm.within(point, polygon)` is true; `predicate="contains"` would ask whether
-the point contains each polygon.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-pts = gm.points([21.0, 30.0, 21.5], [52.0, 52.0, 52.1], crs=4326)
-idx = gm.SpatialIndex(pts)
-box = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
-
-for pred in ("intersects", "contains", "contains_properly", "covers"):
-    print(f"{pred:>17}:", idx.query(box, predicate=pred).tolist())
-
-```
-
-The full vocabulary is the same as the [top-level predicates](predicates.md)
-— [`intersects`][gometry.intersects] (the default), [`contains`][gometry.contains], [`contains_properly`][gometry.contains_properly], [`covers`][gometry.covers],
-[`within`][gometry.within], [`covered_by`][gometry.covered_by], [`equals`][gometry.equals], [`touches`][gometry.touches], [`crosses`][gometry.crosses], [`overlaps`][gometry.overlaps], plus the
-metric [`dwithin`][gometry.dwithin]. Only [`disjoint`][gometry.disjoint] is rejected: it matches everything far
-away, which no envelope index can accelerate.
-
-For distance predicates, pass `distance=` and `unit=`:
+`query` accepts every [spatial predicate](predicates.md) except `disjoint`
+(default `'intersects'`), plus `'dwithin'` with `distance=` and `unit=`. Operand
+order is always `predicate(query_geom, indexed_row)` — so
+`SpatialIndex(polygons).query(point, predicate="within")` tests
+`gm.within(point, polygon)`.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
 pts = gm.points([21.0, 21.5, 30.0], [52.0, 52.1, 52.0], crs=4326)
 idx = gm.SpatialIndex(pts)
-probe = gm.Point(21.0, 52.0, crs=4326)
-
-print("within 1 deg:", idx.query(probe, predicate="dwithin", distance=1.0, unit="planar").tolist())
-
+box = gm.box(20.0, 51.0, 22.0, 53.0, crs=4326)
+print("contains:", idx.query(box, predicate="contains").tolist())
+print("dwithin 1 deg:", idx.query(gm.Point(21.0, 52.0, crs=4326), predicate="dwithin", distance=1.0, unit="planar").tolist())
 ```
 
-Distance `unit=` follows the CRS metric rules in [CRS, units & measurement](crs.md).
-The `unit='meters'` override forces SI, and `unit='planar'` uses raw coordinate math.
-`dwithin` accepts a positive-infinite threshold and matches only
-non-empty geometries. On a geographic CRS, `dwithin` raises `CRSError` if the
-accumulated evaluation work limit cannot certify whether a present pair is
-within the radius; it does not report an unresolved pair as `False`. The [CRS
-guide](crs.md#geographic-point-to-segment-accuracy) describes its numerical
-accuracy and failure behavior. Successful array results keep one boolean per input pair, and missing
-rows and present empty geometries remain in their positions as `False`.
+`dwithin` follows [CRS unit rules](crs.md#measurement-and-unit). On geographic
+CRSs, `dwithin` raises `CRSError` if its bounded point-edge search cannot
+certify the threshold rather than returning `False` (see
+[numerical tolerances](../about/internals.md#ellipsoidal-geodesic-domain-and-search-tolerances)).
 
 ## Nearest neighbors
 
-[`idx.nearest`][gometry.SpatialIndex.nearest] finds the `k` closest indexed geometries to a query
-geometry and returns their handles (nearest first). Distance uses the
-same `unit=` rule as `query` / free `dwithin` (CRS-natural by default).
+[`idx.nearest(q, k=1, *, max_distance=None, return_distance=False, exclusive=False, unit=None)`][gometry.SpatialIndex.nearest]
+returns the `k` closest row handles (nearest first), using ellipsoidal geodesics
+for geographic point pairs and closed chart-edge support for geographic shapes
+with sound geodesic lower-bound pruning. Use [`gm.nearest`][gometry.nearest] for
+one-shot queries.
+
+- `return_distance=True` returns `(indices, distances)` (scalar) or
+  `(matches, distances)` (array `ListArray` + aligned `float64` array).
+- `exclusive=True` skips candidates structurally equal to the query.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-stations = gm.points(
-    [21.0, 21.05, 22.0, 19.0],
-    [52.0, 52.02, 53.0, 51.0],
-    crs=4326,
-)
+stations = gm.points([21.0, 21.05, 22.0, 19.0], [52.0, 52.02, 53.0, 51.0], crs=4326)
 idx = gm.SpatialIndex(stations)
-me = gm.Point(21.01, 52.0, crs=4326)
-
-ids = idx.nearest(me, k=2, unit="meters")
-print("nearest 2 indices (closest first):", ids.tolist())
-
+ids, dists = idx.nearest(gm.Point(21.01, 52.0, crs=4326), k=2, return_distance=True, unit="meters")
+print("nearest ids:", ids.tolist(), "| meters:", [round(d) for d in dists])
+print("nearest other to 0:", idx.nearest(stations[0], exclusive=True).tolist())
 ```
-
-For geographic point pairs, nearest queries use ellipsoidal geodesic distance.
-For linework and filled geometries, they minimize that distance over straight
-chart-edge support, using a sound geodesic lower bound to prune candidates.
-Ordering follows the refined distances; the number of evaluations depends on
-the data and query.
-
-- `max_distance=` caps the search radius.
-- `return_distance=True` returns `(indices, distances)` for a scalar query or
-  `(matches, distances)` for an array query; scalar `indices` is a read-only
-  `int64` NumPy array, array `matches` is CSR [`ListArray`][gometry.ListArray], and `distances` is a
-  read-only `float64` NumPy array aligned with the ids.
-- For array queries, missing input rows are `None` groups; present queries with
-  no indexed match are empty groups.
-- `exclusive=True` skips candidates structurally equal to the query and returns the
-  nearest other features:
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-stations = gm.points([21.0, 21.05, 22.0], [52.0, 52.02, 53.0], crs=4326)
-idx = gm.SpatialIndex(stations)
-
-for i, station in enumerate(list(stations)):
-    nearest_other = idx.nearest(station, exclusive=True)[0]
-    print(f"station {i} → nearest other station {nearest_other}")
-
-```
-
-The top-level function [`gm.nearest(geometry, values, k=..., unit=...)`][gometry.nearest] builds an
-index for one-shot queries.
 
 ## Measure candidate selectivity
 
 Compare `len(idx.candidates(q))` with `len(idx.query(q, predicate=...))` to
-measure envelope selectivity; large sparse multipolygons are a common cause of
+check envelope selectivity; large sparse multipolygons are a common source of
 high false-positive ratios.
 
-## Joins: many-to-many done right
+## Spatial joins
 
-[`gm.join`][gometry.join] returns every matching pair across two collections. It
-runs the bbox prefilter and exact refine in Rust and returns a
-`(left, right)` pair of read-only `int64` NumPy columns. Zipping the columns
-produces row pairs.
+[`gm.join(left, right, predicate="intersects", ...)`][gometry.join] runs bbox
+prefilter and exact predicate refinement in Rust and returns a `(left, right)`
+pair of read-only `int64` NumPy arrays (supporting `distance=`/`unit=` for
+`'dwithin'`). Join cost depends on envelope selectivity; heavily overlapping
+envelopes can approach `O(N·M)`.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -239,67 +148,28 @@ areas = gm.GeometryArray([
     gm.box(20.0, 51.0, 22.0, 53.0, crs=4326),
     gm.box(29.0, 51.0, 31.0, 53.0, crs=4326),
 ])
-
 left, right = gm.join(points, areas, predicate="within")
-print("matched (point, area) pairs:", list(zip(left.tolist(), right.tolist(), strict=True)))
-for li, ri in zip(left, right, strict=True):
-    print(f"point {li} within area {ri}")
-
+print("pairs (point, area):", list(zip(left.tolist(), right.tolist(), strict=True)))
 ```
 
-Use `distance=`/`unit=` for `predicate="dwithin"` joins; geographic `dwithin`
-refinement raises `CRSError` if the point-edge search exhausts its budget
-without proving the threshold. Join cost depends on bounding-box selectivity;
-heavily overlapping envelopes can approach O(N·M).
+## Mutation, equality, and pickling
 
-## Insert and remove
-
-An index is mutable, and its integer handles identify live rows. Lookup and
-removal accept non-negative integer-index handles and reject `bool`.
-`idx.get(handle, default)` returns `default` for an unknown or removed handle;
-negative and non-index inputs raise. Membership checks return `False` for
-non-index probes.
-
-[`insert`][gometry.SpatialIndex.insert] appends a geometry in the index's frame,
-and [`remove`][gometry.SpatialIndex.remove] removes a row by
-handle. Queries include inserted rows and exclude removed ones without
-renumbering the remaining handles.
-
-Batch insertion rejects empty geometries and GeometryArrays containing missing
-rows. It validates the complete input and frame before changing the index, so
-input-validation errors leave its rows and frame unchanged.
+`SpatialIndex` is mutable and unhashable, keyed by stable integer handles.
+[`insert`][gometry.SpatialIndex.insert] appends a geometry (or dense batch,
+validated atomically before mutation; empty or missing rows are rejected),
+[`remove(handle)`][gometry.SpatialIndex.remove] deletes a live handle without
+renumbering others, and `idx.get(handle, default)` looks up a handle safely.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-pts = gm.points([21.0, 30.0], [52.0, 52.0], crs=4326)
-idx = gm.SpatialIndex(pts)
-print("bulk rows:", len(idx))
-handle = idx.insert(gm.Point(21.5, 52.1, crs=4326))
-print("after insert:", len(idx), "| handle:", handle)
-print("nearest:", idx.nearest(gm.Point(21.0, 52.0, crs=4326), k=2, unit="planar").tolist())
-idx.remove(handle)
-print("after remove handle", handle, "→ nearest still works:",
-      idx.nearest(gm.Point(21.0, 52.0, crs=4326), k=2, unit="planar").tolist())
-
+idx = gm.SpatialIndex(gm.points([21.0, 30.0], [52.0, 52.0], crs=4326))
+h = idx.insert(gm.Point(21.5, 52.1, crs=4326))
+print("len after insert:", len(idx), "| handle:", h)
+idx.remove(h)
+print("len after remove:", len(idx), "| nearest:", idx.nearest(gm.Point(21.0, 52.0, crs=4326), unit="planar").tolist())
 ```
 
-### Equality and serialization
-
-`SpatialIndex` compares like a mapping: equality uses its live handle-to-geometry
-contents, including after removals. It is mutable and unhashable.
-
-Pickling preserves live handles and prior insertions and removals, rebuilding
-the search structure on load. For portable storage, keep the source geometries
-as [WKB or EWKB](../ecosystem/text-formats.md) and construct a new index.
-
-## See also
-
-- [Predicates](predicates.md) — the exact relationships [`query`][gometry.SpatialIndex.query] refines with.
-- [Discrete grids](grids.md) — cell coverages as another candidate layer.
-- [Arrays & performance](arrays.md) — array query → [`ListArray`][gometry.ListArray], vectorized refine.
-- [API: SpatialIndex][gometry.SpatialIndex] ·
-  [SpatialIndex.candidates][gometry.SpatialIndex.candidates] ·
-  [SpatialIndex.query][gometry.SpatialIndex.query] ·
-  [SpatialIndex.nearest][gometry.SpatialIndex.nearest] ·
-  [join][gometry.join]
+Equality compares live handle-to-geometry mappings. Pickling preserves live
+handles and geometries and rebuilds the tree on load; for portable storage,
+store source geometries as WKB/GeoParquet and rebuild the index.

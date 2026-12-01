@@ -28,7 +28,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
 
 === "GeometryArray"
 
-    ```python
+    ```python title="partial: notebook cell"
     import gometry as gm
 
     arr = gm.GeometryArray([
@@ -54,7 +54,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
 
 === "Features"
 
-    ```python
+    ```python title="partial: notebook cell"
     import gometry as gm
 
     features = gm.from_geojson('''
@@ -84,7 +84,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
 
 === "CellArray"
 
-    ```python
+    ```python title="partial: notebook cell"
     import gometry as gm
 
     station = gm.Point(2.2945, 48.8584, crs=4326)
@@ -102,7 +102,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
 
 === "CRS & SpatialIndex"
 
-    ```python
+    ```python title="partial: notebook cell"
     import gometry as gm
 
     crs = gm.CRS(4326)

@@ -1,64 +1,50 @@
 ---
-description: "A task-oriented map of gometry's user guide: construct, measure, query, aggregate, repair, exchange, and choose operations."
+description: "Task-oriented map of gometry's user guide: geometry, CRS, geographic topology, predicates, constructive ops, indexing, grids, validation, arrays, and features."
 ---
 
 # User guide
 
-For signatures and return types, use the [API reference](../api/index.md).
+For signatures and return types, see the [API reference](../api/index.md).
 
-## Create, inspect, and measure
-
-<span id="construct-and-inspect"></span>
-<span id="measure-and-transform"></span>
+## Geometry and coordinate frames
 
 - [Geometry & dimensions](geometry.md) — construct the seven
-  [`Geometry`][gometry.Geometry] families, inspect
-  [`Coordinates`][gometry.Coordinates], and work with XY/XYZ/XYM/XYZM values.
-
-- [CRS, units & measurement](crs.md) — declare or transform a
-  [`CRS`][gometry.CRS] frame with [`with_crs`][gometry.Geometry.with_crs] and
-  [`to_crs`][gometry.Geometry.to_crs], choose the metric, and handle
-  antimeridian and epoch rules.
+  [`Geometry`][gometry.Geometry] types, inspect [`Coordinates`][gometry.Coordinates],
+  use linear referencing, and track XY/XYZ/XYM/XYZM layouts.
+- [CRS, units & measurement](crs.md) — declare or transform a [`CRS`][gometry.CRS]
+  with [`with_crs`][gometry.Geometry.with_crs] and [`to_crs`][gometry.Geometry.to_crs],
+  control measurement units, manage coordinate epochs, and configure PROJ grids.
+- [Geographic topology & antimeridian](geographic.md) — periodic longitude
+  aliases, polar rings, antimeridian splitting, geographic boxes, and polygon
+  boundaries.
 
 ## Query and transform
 
-<span id="test-relationships-and-build-outputs"></span>
-<span id="index-join-or-aggregate-on-a-grid"></span>
-<span id="choose-between-similar-operations"></span>
-
-- [Spatial predicates](predicates.md) — choose boundary-aware relationships such
-  as [`contains`][gometry.contains], [`covers`][gometry.covers], and
-  [`within`][gometry.within].
+- [Spatial predicates](predicates.md) — boundary semantics for
+  [`contains`][gometry.contains], [`covers`][gometry.covers],
+  [`within`][gometry.within], equality variants, and DE-9IM.
 - [Constructive operations](constructive.md) — [`buffer`][gometry.Geometry.buffer],
-  overlay, [`simplify`][gometry.Geometry.simplify], [`split`][gometry.split],
-  and derive new geometry.
+  overlays, [`simplify`][gometry.Geometry.simplify], hulls, circles,
+  tessellations, and polygonal `coverage_*` operations.
+- [Spatial indexing & joins](indexing.md) — bbox
+  [`candidates`][gometry.SpatialIndex.candidates] vs. exact
+  [`query`][gometry.SpatialIndex.query], [`nearest`][gometry.SpatialIndex.nearest],
+  and many-to-many [`join`][gometry.join].
+- [Grids & geocodes](grids.md) — H3, S2, geohash, and XYZ tile
+  [`CellArray`][gometry.CellArray] keys, `cell_rule`, cell-set algebra,
+  space-filling curves, and point geocodes.
 
-- [Spatial indexing & joins](indexing.md) — retrieve bbox candidates with
-  [`SpatialIndex`][gometry.SpatialIndex], refine with an exact predicate, find
-  [`nearest`][gometry.nearest] features, or run many-to-many
-  [`join`][gometry.join] queries.
-- [Grids & geocodes](grids.md) — assign H3/S2/geohash/tile keys in a
-  [`CellArray`][gometry.CellArray], select a `cell_rule`, aggregate by cell,
-  then refine against source geometry.
-- [Choosing the right tool](choosing.md) — compare predicates, prepare versus
-  index versus join, clipping, vertex cleanup, and polygonal coverages.
+## Data pipelines and reliability
 
-## Work with datasets
-
-<span id="validate-and-repair"></span>
-<span id="process-batches-and-exchange-data"></span>
-
-- [Validation & repair](validation.md) — inspect invalid geometry with
-  [`validate`][gometry.Geometry.validate], repair it with
-  [`make_valid`][gometry.Geometry.make_valid], and choose a precision or cleanup
-  operation.
-
-- [Arrays & performance](arrays.md) — use packed
-  [`GeometryArray`][gometry.GeometryArray] columns, pairwise broadcasting,
-  ragged [`ListArray`][gometry.ListArray] results, and bulk ingestion.
-- [Features & attributes](features.md) — keep geometries, properties, and IDs
-  aligned in [`Features`][gometry.Features] snapshots while selecting and
-  updating rows.
-- [Ecosystem & interoperability](../ecosystem/index.md) — choose
-  [NumPy](https://numpy.org/), [GeoArrow](https://geoarrow.org/), dataframe, or
-  text/binary interchange boundaries.
+- [Arrays & performance](arrays.md) — packed [`GeometryArray`][gometry.GeometryArray]
+  columns, broadcasting, missing rows, [`ListArray`][gometry.ListArray], and
+  bulk ingest.
+- [Features & attributes](features.md) — immutable [`Features`][gometry.Features]
+  snapshots with aligned geometries, properties, and IDs.
+- [Validation & repair](validation.md) — [`validate`][gometry.Geometry.validate],
+  [`make_valid`][gometry.Geometry.make_valid], [`require`][gometry.require], and
+  coordinate cleanup (`quantize`, `snap_to_grid`, `remove_repeated_points`).
+- [Errors & exceptions](errors.md) — exception hierarchy, structured attributes,
+  and troubleshooting.
+- [Ecosystem & interoperability](../ecosystem/index.md) — NumPy, GeoArrow,
+  GeoParquet, DataFrames, text/binary formats, MVT, and visualization.

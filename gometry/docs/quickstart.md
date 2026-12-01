@@ -5,57 +5,37 @@ description: Find blocks within 500 meters of a station, then cover the area wit
 # Quickstart
 
 Find which blocks intersect a station's 500-meter radius, then cover the area
-with [H3](https://h3geo.org/) cells. We'll use three fictional blocks near the Eiffel Tower.
-Requires **CPython 3.11 or newer**; see the [installation requirements](installation.md#requirements)
-for supported runtimes and platforms.
+with [H3](https://h3geo.org/) cells. Requires **CPython 3.11 or newer** — see
+[Installation](installation.md) to install `gometry` (`uv add gometry` or
+`pip install gometry`).
 
-## Install
+## 1. Create a station
 
-=== "uv"
-
-    ```bash
-    uv add gometry
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install gometry
-    ```
-
-## 1. A station
-
-Create a [`Point`][gometry.Point] in WGS 84 (EPSG:4326):
+Create a [`Point`][gometry.Point] in WGS 84 (`EPSG:4326`):
 
 ```python exec="on" source="block" result="text" session="catchment"
 import gometry as gm
 
-station = gm.Point(
-    2.2945,
-    48.8584,
-    crs=4326,
-)
+station = gm.Point(2.2945, 48.8584, crs=4326)
 print(station)
-
 ```
 
-## 2. A proximity radius
+## 2. Buffer by 500 meters
 
-On a [geographic CRS](guide/crs.md), [`buffer(500)`][gometry.Geometry.buffer] uses a local-projection radial
-distance of 500 meters rather than 500 degrees; `unit='planar'` instead uses
-native angular units as Cartesian coordinates:
+On a [geographic CRS](guide/crs.md), [`buffer(500)`][gometry.Geometry.buffer]
+uses a local-projection radial distance of 500 meters rather than 500 degrees
+(`unit='planar'` selects native angular coordinates instead):
 
 ```python exec="on" source="block" result="text" session="catchment"
 service_area = station.buffer(500)
-print('service area m²:', round(service_area.area))
-
+print("service area m²:", round(service_area.area))
 ```
 
-## 3. Ingest named tutorial blocks
+## 3. Load GeoJSON features
 
-[`gm.from_geojson(...)`][gometry.from_geojson] parses a GeoJSON feature collection into a [`Features`][gometry.Features]
-result with geometries in a [`GeometryArray`][gometry.GeometryArray] and parallel
-properties as ordinary Python mappings.
+[`gm.from_geojson(...)`][gometry.from_geojson] parses a GeoJSON
+FeatureCollection into an immutable [`Features`][gometry.Features] snapshot with
+aligned geometries and properties:
 
 ```python exec="on" source="block" result="text" session="catchment"
 payload = '''
@@ -70,22 +50,20 @@ payload = '''
 '''
 features = gm.from_geojson(payload, crs=4326)
 blocks, properties = features.geometries, features.properties
-names = [row['name'] for row in properties]
-print(len(blocks), 'tutorial blocks loaded:', names)
-
+names = [row["name"] for row in properties]
+print(len(blocks), "blocks loaded:", names)
 ```
 
 ```python exec="on" html="true" session="catchment"
 from _figures import figure
 print(figure(
     {'source': blocks, 'query': service_area, 'anchor': station},
-    'The station, its 500 m service area, and the three tutorial blocks.',
-    alt='A station anchors a 500 m service area drawn over the three tutorial blocks it will be tested against.',
+    'The station, its 500 m service area, and the three blocks.',
+    alt='A station anchors a 500 m service area drawn over three nearby polygon blocks.',
 ))
-
 ```
 
-## 4. Which blocks are in reach?
+## 4. Query with `SpatialIndex`
 
 Build a [`SpatialIndex`][gometry.SpatialIndex] over the blocks and query with
 `predicate='intersects'`. [`query`][gometry.SpatialIndex.query] runs a
@@ -94,11 +72,8 @@ bounding-box prefilter followed by exact refinement (use
 
 ```python exec="on" source="block" result="text" session="catchment"
 idx = gm.SpatialIndex(blocks)
-reachable = idx.query(service_area, predicate='intersects')
-print('rows intersecting the radius:', reachable.tolist())
-matched_names = [names[i] for i in reachable]
-print('matched names:', matched_names)
-
+reachable = idx.query(service_area, predicate="intersects")
+print("rows intersecting:", reachable.tolist(), "| matched:", [names[i] for i in reachable])
 ```
 
 ```python exec="on" html="true" session="catchment"
@@ -111,39 +86,29 @@ print(figure(
         'anchor': station,
     },
     'Two blocks intersect the service area; the third is out of range.',
-    alt='The query returns the two blocks that intersect the service area and excludes the out-of-range block.',
+    alt='The query returns the two intersecting blocks and excludes the out-of-range block.',
 ))
-
 ```
 
-## 5. Bucket the service area into grid cells
+## 5. Cover the service area with H3 cells
 
-[`gm.h3_cover`][gometry.h3_cover] returns H3 cells for joining tiled datasets or binning at global
-scale; exact membership uses the source geometry with [`gm.covers`][gometry.covers]:
+[`gm.h3_cover`][gometry.h3_cover] returns H3 candidate keys for joining or
+binning; exact membership still uses the source geometry with
+[`gm.covers`][gometry.covers]:
 
 ```python exec="on" source="block" result="text" session="catchment"
 cells = gm.h3_cover(service_area, resolution=10)
-print('H3 cells:', len(cells))
-print('source covers the station:', gm.covers(service_area, station))
-
+print("H3 cells:", len(cells), "| source covers station:", gm.covers(service_area, station))
 ```
 
 ```python exec="on" html="true" session="catchment"
 print(figure(
     {'candidate': cells.polygon, 'source': service_area, 'anchor': station},
     'H3 cells cover the service area; the geometry still decides membership.',
-    alt='H3 cells are join keys that can extend beyond the source service area, so the source geometry decides exact membership.',
+    alt='H3 cells extend past the source service area, so exact membership uses the source geometry.',
 ))
-
 ```
 
-## Where to go next
-
-| If you want to... | Read |
-| --- | --- |
-| understand the planar / geodesic / grid models | [The mental model](mental-model.md) |
-| explore task-oriented guides | [User guide](guide/index.md) |
-| see why metrics follow the CRS | [CRS, units & measurement](guide/crs.md) |
-| tune joins and candidate/refine pipelines | [Spatial indexing & joins](guide/indexing.md) |
-| migrate from Shapely, pyproj, h3-py, or s2sphere | [Migrating to gometry](migrating/index.md) |
-| look up any callable | [API reference](api/index.md) |
+Next: read [The mental model](mental-model.md), browse the
+[User guide](guide/index.md), or look up symbols in the
+[API reference](api/index.md).

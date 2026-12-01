@@ -11,6 +11,8 @@ hooks:
   - ../tools/docs/check_frontmatter.py
   - ../tools/docs/export_markdown.py
   - ../tools/docs/build_browser.py
+  - ../tools/docs/inline_code.py
+  - ../tools/docs/typography.py
 
 theme:
   name: material
@@ -64,7 +66,7 @@ extra_css:
   - stylesheets/extra.css
 
 extra_javascript:
-  - assets/shared/accessibility.js
+  - assets/shared/common.js
   - assets/shared/python-examples.js
 
 extra:
@@ -170,9 +172,9 @@ nav:
       - Migration cheatsheet: migrating/cheatsheet.md
   - Guide:
     - Guide overview: guide/index.md
-    - Choosing the right tool: guide/choosing.md
     - Geometry & dimensions: guide/geometry.md
     - CRS, units & measurement: guide/crs.md
+    - Geographic topology & antimeridian: guide/geographic.md
     - Arrays & performance: guide/arrays.md
     - Features & attributes: guide/features.md
     - Spatial predicates: guide/predicates.md

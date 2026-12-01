@@ -1,156 +1,125 @@
 ---
-description: How gometry names operations and represents geometry, arrays, units, and errors.
+description: Naming rules, input/output shapes, Python protocols, equality, and exception hierarchy in gometry.
 ---
 
-# API conventions {#design-principles}
+# API conventions
 
-gometry uses a few naming conventions so you can predict how an unfamiliar
-operation works.
+gometry follows a consistent set of naming, typing, and protocol rules across
+every geometry, CRS, grid, and index operation.
 
-## Calls and results {#api-design-rules}
+## Naming and call shape
 
-### Properties, methods, and functions {#1-place-work-on-the-value-or-relationship-it-describes}
+- **Properties, methods, and free functions** — facts are properties
+  (`geom.area`, `geom.bounds`), unary operations are methods (`geom.buffer(1)`,
+  `geom.to_crs(3857)`), and binary relationships are free functions
+  (`gm.intersects(a, b)`, `gm.distance(a, b)`). Measurement overrides use free
+  functions ([`gm.area`][gometry.area], [`gm.length`][gometry.length]) with
+  `unit=`.
+- **Immutable updates and conversions** — `with_<field>` returns a modified copy
+  without moving coordinates ([`with_crs`][gometry.Geometry.with_crs],
+  [`with_epoch`][gometry.Geometry.with_epoch]); `to_<format>` serializes or
+  transforms ([`to_crs`][gometry.Geometry.to_crs], `to_wkb`); `from_<format>`
+  parses. [`force_2d`][gometry.Geometry.force_2d] and
+  [`force_3d`][gometry.Geometry.force_3d] change coordinate dimensions.
+- **Whole-collection `_all` functions** — array methods run row by row
+  (`arr.polygonize()`), while `_all` free functions pool an entire sequence
+  ([`union_all`][gometry.union_all], [`polygonize_all`][gometry.polygonize_all]).
+- **Constructors and grids** — classes construct scalars ([`Point`][gometry.Point],
+  [`LineString`][gometry.LineString]); plural functions build packed arrays
+  ([`points`][gometry.points], [`line_strings`][gometry.line_strings]). Grid
+  functions use `h3_`, `s2_`, `geohash_`, and `tile_` prefixes with domain
+  depth names (`resolution`, `level`, `precision`, `zoom`).
+- **Typed output options** — keywords such as
+  [`CRS.to_projjson(as_dict=True)`][gometry.CRS.to_projjson] select alternate
+  representations under one name and narrow the static return type.
 
-Facts are properties, unary operations are methods, and binary relationships
-are free functions:
+## Scalar, array, and ragged outputs
+
+Operations accept one value or a sequence under one name (for example,
+[`from_wkt`][gometry.from_wkt]). Binary operations broadcast a scalar against an
+array or pair equal-length arrays row by row; unequal array lengths raise
+[`GeometryError`][gometry.GeometryError].
+
+- Dense numeric results are read-only [NumPy](https://numpy.org/) `ndarray`s.
+- Geometry batches are [`GeometryArray`][gometry.GeometryArray].
+- Variable-length per-row results are [`ListArray`][gometry.ListArray] (a missing
+  row is `None`; a present row with no matches is an empty group).
+- Text and diagnostics return Python `list`s when no dense shape fits.
+
+Type annotations preserve geometry kind, nullability, and scalar vs. array
+outputs (for example, `Point.buffer` returns `Polygon`; buffering a nullable
+array preserves `None` rows). See [Arrays & performance](../guide/arrays.md).
+
+## Python protocols
+
+Geometries and arrays implement standard Python protocols: `a & b` / `a | b` /
+`a - b` / `a ^ b` overlays, `str(geom)` / `f"{geom:.2f}"` / `f"{geom:x}"`
+formatting, `bool(geom)` (falsy when empty), structural `match`/`case` patterns,
+hashing, and sequence indexing/slicing/iteration.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-point = gm.Point(1, 2)
-print(point.area)
-print(point.buffer(1).geometry_type)
-print(gm.distance(point, gm.Point(4, 6)))
+geom = gm.from_wkt("POINT (1.20517 5)")
+print(str(geom), "|", f"{geom:.2f}", "|", bool(gm.from_wkt("POINT EMPTY")))
+
+match geom:
+    case gm.Point(x, y):
+        print("matched point:", x, y)
+
+arr = gm.GeometryArray([gm.Point(0, 0), gm.Point(3, 4)])
+print(gm.Point(3, 4) in arr, arr.index(gm.Point(3, 4)))
 ```
 
-Without a CRS, distances and buffers use raw coordinate units.
+## Equality and comparison
 
-<a id="copy-returning-replacements"></a>
+Choose the comparison that matches your intent:
 
-### Immutable values and conversions {#2-name-operations-by-their-effect-on-immutable-values}
+- [`equals`][gometry.equals]: topologically identical point sets (ignores vertex
+  order and Z/M).
+- [`equals_exact`][gometry.equals_exact]: same coordinate sequence within a
+  tolerance, in compatible frames.
+- [`equals_identical`][gometry.equals_identical]: exact coordinates, Z/M, CRS,
+  and epoch. Scalar `==` and `hash()` use this value equality.
 
-`with_<field>` returns a changed copy, `to_<format>` serializes, and
-`from_<format>` parses. [`with_crs`][gometry.Geometry.with_crs] assigns metadata;
-[`to_crs`][gometry.Geometry.to_crs] transforms coordinates.
-[`force_2d`][gometry.Geometry.force_2d] and
-[`force_3d`][gometry.Geometry.force_3d] change coordinate dimensions.
+`GeometryArray == GeometryArray` compares whole arrays and returns one `bool`;
+use `equals_identical(left, right)` for an elementwise boolean mask. For
+[`CRS`][gometry.CRS], `==` compares stored definitions; use
+[`CRS.same_as`][gometry.CRS.same_as] for operational equivalence.
 
-### Whole-collection operations {#3-use-_all-for-pooled-many-to-one-operations}
+## Error hierarchy
 
-[`union_all`][gometry.union_all] combines an entire sequence.
-Array methods operate row by row: `arr.polygonize()` polygonizes each row,
-while [`polygonize_all(arr)`][gometry.polygonize_all] pools their linework
-into one graph.
+Invalid geometry, parameter, CRS, and parse errors inherit from
+[`GeometryError`][gometry.GeometryError] (a `ValueError` subclass):
+[`InvalidGeometryError`][gometry.InvalidGeometryError],
+[`CRSError`][gometry.CRSError] (with
+[`CRSMismatchError`][gometry.CRSMismatchError] and
+[`TransformError`][gometry.TransformError]), and
+[`ParseError`][gometry.ParseError].
 
-### Ragged results {#4-return-groups-when-each-input-row-can-produce-a-different-number-of-results}
+Three domain exceptions inherit directly from standard built-ins instead of
+`GeometryError`:
 
-[`ListArray`][gometry.ListArray] preserves the association between source rows
-and ragged results. A missing row is `None`; a present row with no results is an
-empty group.
+- [`GeometryTypeError`][gometry.GeometryTypeError] subclasses `TypeError` (wrong
+  geometry kind for the operation).
+- [`RepresentabilityError`][gometry.RepresentabilityError] subclasses
+  `OverflowError` (exact geometric output cannot be represented in binary64).
+- [`ResourceLimitError`][gometry.ResourceLimitError] subclasses `RuntimeError`
+  (configured output or computation budget exhausted).
 
-### Output options {#5-select-an-operations-representation-or-added-output-with-a-typed-keyword}
+Ordinary Python protocol errors keep their built-in types (`TypeError`,
+`IndexError`, `StopIteration`). See [Errors & exceptions](../guide/errors.md).
 
-Options such as [`CRS.to_projjson(as_dict=True)`][gometry.CRS.to_projjson]
-keep related outputs under one name. Type annotations narrow the result
-when you choose an option explicitly.
+## Z/M, overlay linework, and interchange
 
-<a id="scalar-and-vectorized-forms"></a>
-
-### Scalar and array inputs {#6-keep-supported-input-forms-under-one-operation-name}
-
-For example, [`from_wkt`][gometry.from_wkt] accepts one string or a sequence.
-Binary operations broadcast a scalar against an array, or pair equal-length
-arrays row by row. Unequal array lengths are an error.
-
-### Type annotations {#7-preserve-known-facts-in-public-types}
-
-Annotations track geometry kind, missing values, and scalar versus array
-results. A point's buffer is a polygon; buffering an array with missing
-rows preserves those missing rows.
-
-<a id="crs-and-candidate-boundaries"></a>
-
-### Candidates and exact matches {#8-prefer-one-obvious-way-with-exceptions-for-distinct-capabilities}
-
-[`SpatialIndex.candidates`][gometry.SpatialIndex.candidates] returns bounding-box
-matches; [`query`][gometry.SpatialIndex.query] refines them with an exact
-predicate. Grid covers likewise select cells, not exact geometry membership.
-Use a predicate on the source geometry when membership matters.
-
-### Python protocols {#9-treat-python-and-ecosystem-protocols-as-public-api}
-
-Geometry values support `a & b`, `str(geom)`, formatting, pattern matching,
-hashing, and equality. Arrays support indexing, slicing, and iteration.
-[`NumPy`](../ecosystem/numpy.md), [Arrow](../ecosystem/arrow.md), and
-[dataframe adapters](../ecosystem/dataframes.md) provide bulk interchange.
-
-## Constructors and grid names {#api-structure-and-domain-conventions}
-
-Classes construct individual values; plural functions construct arrays:
-[`Point`][gometry.Point] and [`points`][gometry.points],
-[`LineString`][gometry.LineString] and [`line_strings`][gometry.line_strings].
-
-Grid functions use `h3_`, `s2_`, `geohash_`, and `tile_` prefixes.
-Their granularity parameters retain the familiar domain names:
-`resolution`, `level`, `precision`, and `zoom`, respectively.
-
-## Equality and comparison {#canonical-entry-points}
-
-For comparisons, choose the meaning you need:
-
-- [`equals`][gometry.equals]: the same occupied point set.
-- [`equals_exact`][gometry.equals_exact]: coordinates within a tolerance,
-  in compatible frames.
-- [`equals_identical`][gometry.equals_identical]: the same coordinates, CRS,
-  and epoch. Python `==` uses this value equality.
-
-`GeometryArray == GeometryArray` compares whole arrays and returns one bool.
-Use `equals_identical(left, right)` for elementwise comparison.
-For CRS values, `==` compares stored definitions;
-[`CRS.same_as`][gometry.CRS.same_as] tests operational equivalence.
-
-## NumPy-native bulk outputs
-
-Dense numeric results are read-only [NumPy](https://numpy.org/) arrays, geometry
-results are [`GeometryArray`][gometry.GeometryArray], and ragged results are
-[`ListArray`][gometry.ListArray]. Text and diagnostics use lists where no dense
-shape fits. See [Arrays & performance](../guide/arrays.md).
-
-## Errors {#errors-as-api}
-
-Geometry errors derive from [`GeometryError`][gometry.GeometryError], itself
-a `ValueError`. More specific exceptions let you distinguish malformed input,
-CRS conflicts, transformation failures, invalid geometry, wrong geometry kinds
-([`GeometryTypeError`][gometry.GeometryTypeError]), unrepresentable binary64
-output ([`RepresentabilityError`][gometry.RepresentabilityError]), and budget
-refusals ([`ResourceLimitError`][gometry.ResourceLimitError]).
-Ordinary Python protocol errors retain their built-in types.
-See [Errors & exceptions](../guide/errors.md).
-
-## Z and M layouts
-
-XY, XYZ, XYM, and XYZM are supported. Whether an operation preserves, computes,
-or drops Z/M depends on the operation; see
-[Geometry & dimensions](../guide/geometry.md#zm-under-operations).
-Interchange formats also differ: WKT/WKB preserve M but not coordinate epochs,
-whereas GeoArrow can preserve both. [Text & binary formats](../ecosystem/text-formats.md)
-explains the choices.
-
-## Overlay linework and point-set presentation
-
-Overlay joins linework through degree-two nodes and splits at genuine
-junctions. A line clipped by a covering polygon therefore remains one line.
-[`line_merge`][gometry.Geometry.line_merge] applies the same rule to
-independent linework.
-
-## The Arrow / GeoArrow boundary
-
-Homogeneous geometry arrays use GeoArrow-compatible coordinate buffers.
-Mixed types, collections, or layouts without a native representation use WKB
-fallback. Dataframes and databases remain separate from the geometry engine;
-see [Arrow & storage](../ecosystem/arrow.md).
-
-<a id="reliability-and-supply-chain-posture"></a>
-
-For parsing and resource limits, see [Security & untrusted input](../about/security.md).
-Bundled-component notices are covered by [License](../about/license.md).
+- **Z and M layouts** — XY, XYZ, XYM, and XYZM are supported; per-operation
+  propagation is summarized in
+  [Geometry & dimensions](../guide/geometry.md#zm-under-operations).
+- **Overlay linework** — overlays merge degree-two nodes and split only at true
+  junctions (matching [`line_merge`][gometry.Geometry.line_merge]), so clipping
+  a line with a covering polygon leaves one continuous line.
+- **Interchange boundaries** — homogeneous arrays export native
+  [GeoArrow](https://geoarrow.org/) coordinate buffers, while mixed types fall
+  back to WKB. See [Arrow & storage](../ecosystem/arrow.md),
+  [Text & binary formats](../ecosystem/text-formats.md), and
+  [Security & untrusted input](../about/security.md).

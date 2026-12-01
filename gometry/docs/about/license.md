@@ -2,20 +2,16 @@
 description: gometry licensing, bundled CRS resources, and third-party notices.
 ---
 
-# License & notices {#license}
+# License & notices
 
-gometry is distributed under the **Apache-2.0 OR MIT** dual license. You
-may use it under the terms of either license, at your option.
-
-The release package includes the complete `LICENSE-APACHE.md` and
-`LICENSE-MIT.md` texts. Keep the applicable license text and notices when you
-redistribute gometry or an artifact that bundles it.
+gometry is dual-licensed under the Apache License 2.0 or the MIT License, at
+your option. Both license texts are included in the distribution as
+`LICENSE-APACHE.md` and `LICENSE-MIT.md`.
 
 ## Third-party notices
 
-The authoritative third-party inventory is `LICENSE-THIRD-PARTY.md`, shipped in
-release packages with the license texts. It records the exact components,
-versions, and license notices present in each release artifact.
+Bundled dependencies retain their own licenses. The gometry distribution
+includes their notices in `LICENSE-THIRD-PARTY.md`.
 
 ## Bundled CRS resources
 

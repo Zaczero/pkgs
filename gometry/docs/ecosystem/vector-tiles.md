@@ -5,7 +5,7 @@ description: Prepare, encode and decode Mapbox Vector Tiles with immutable featu
 # Mapbox Vector Tiles
 
 [Mapbox Vector Tiles](https://github.com/mapbox/vector-tile-spec) (MVT) contain
-tile-local geometry and scalar attributes for rendering. Gometry prepares
+tile-local geometry and scalar attributes for rendering. gometry prepares
 [`Features`][gometry.Features] snapshots for a tile, encodes MVT bytes with
 [`gm.to_mvt`][gometry.to_mvt], and decodes selected layers and properties with
 [`gm.from_mvt`][gometry.from_mvt]. The caller owns tile storage and transport.
@@ -25,7 +25,7 @@ payload = gm.to_mvt(features, layer='places', tile=tile)
 print('encoded bytes:', len(payload))
 ```
 
-XYZ [`Tile`][gometry.Tile] addresses use Web Mercator. Gometry transforms
+XYZ [`Tile`][gometry.Tile] addresses use Web Mercator. gometry transforms
 CRS-aware input, clips it to a buffered work region, and constructs an integer
 grid. `extent` controls grid resolution and `buffer` is measured in grid units;
 their defaults are 4096 and 64. The default `tolerance=0` preserves grid detail.
@@ -163,7 +163,7 @@ uncompressed tile bytes.
 Install the external [PMTiles](https://github.com/protomaps/PMTiles) archive
 package with `uv add pmtiles`, then stream addressed tiles into its writer:
 
-```python
+```python title="partial: requires pmtiles"
 import gzip
 
 import gometry as gm

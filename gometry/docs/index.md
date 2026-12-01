@@ -9,8 +9,6 @@ hide:
 
 <img src="assets/logo.svg" alt="gometry" class="hero-logo">
 
-<a id="one-engine-one-mental-model"></a>
-
 # Geospatial computing for Python
 
 Geometry, geodesy, coordinate systems, grids, and spatial indexing, built in
@@ -93,9 +91,6 @@ for name, coordinates in landmarks.items():
 ## Why gometry
 
 <div class="rationale" markdown>
-
-<span id="the-crs-is-the-single-knob"></span>
-<span id="batched-without-hidden-loops"></span>
 
 ### Explicit CRS and exact queries
 

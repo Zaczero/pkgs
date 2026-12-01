@@ -1,64 +1,54 @@
 ---
-description: "Gometry's operation-led model: declare, transform, refine; choose a metric frame; use planar topology; and partition with spatial keys."
+description: "gometry's three spatial models — CRS-driven measurement, coordinate-plane topology, and discrete grid keys — plus declare, transform, and refine."
 ---
 
 # The mental model
 
-A geometry carries its frame, so an operation's metric follows from the data
-rather than from the operation name. Start every workflow by declaring what the
-coordinates mean, transforming them only when their numbers must change, and
-refining coarse spatial candidates before treating them as geometry answers.
+A geometry carries its coordinate frame (CRS + optional coordinate epoch), so
+measurement units follow from the data rather than from separate function names.
 
 ## Declare, transform, refine
 
-[`with_crs`][gometry.Geometry.with_crs] **declares** or relabels CRS metadata; its
-numeric coordinates do not move. [`to_crs`][gometry.Geometry.to_crs] **transforms**
-X/Y, so the same locations are represented by different numbers in another CRS.
-A cover or index candidate **narrows the search**; it is not an exact geometry
-answer. Retain the source geometry and use an exact predicate to refine those
-candidates into exact matches.
+Three rules govern every pipeline:
 
-```python exec="on" source="block" result="text"
-import gometry as gm
+1. **Declare** with [`with_crs`][gometry.Geometry.with_crs] — attaches or
+   relabels CRS metadata without moving numeric coordinates.
+2. **Transform** with [`to_crs`][gometry.Geometry.to_crs] — reprojects
+   coordinates into another CRS through PROJ.
+3. **Refine** spatial candidates — a [`SpatialIndex.candidates`][gometry.SpatialIndex.candidates]
+   bbox lookup or a grid cover narrows the search; it is not an exact geometry
+   answer. Keep the source geometry and refine candidates with an exact
+   predicate ([`SpatialIndex.query`][gometry.SpatialIndex.query],
+   [`gm.covers`][gometry.covers], [`gm.intersects`][gometry.intersects]).
 
-raw = gm.Point(21.0, 52.0)
-declared = raw.with_crs(4326)
-projected = declared.to_crs(3857)
+See [`with_crs` vs `to_crs`](guide/crs.md#with_crs-vs-to_crs),
+[Candidates vs query](guide/indexing.md#candidates-vs-query), and
+[Exact membership with the source geometry](guide/grids.md#exact-membership-with-the-source-geometry).
 
-print("with_crs coordinates:", list(declared.coords))
-print("with_crs CRS:", declared.crs)
-print("to_crs coordinates:", [round(value) for value in projected.coords[0]])
-print("to_crs CRS:", projected.crs)
+## Three spatial models
 
-```
+gometry separates measurement, topology, and spatial partitioning instead of
+forcing one Earth model onto every operation:
 
-For Z/M and epoch behavior, see [with_crs vs to_crs](guide/crs.md#set-crs-vs-to-crs).
-For a bbox prefilter, see [index candidates versus query](guide/indexing.md#candidates-vs-query);
-for a cell selection, see [exact source membership after a grid cover](guide/grids.md#exact-membership-with-the-source-geometry).
-
-## Three operation families
-
-gometry does not use one Earth model for every operation:
-
-- **Measure in the geometry's frame** — by default, geographic area, length, and
-  LRS use ellipsoidal arclength or area on straight longitude/latitude chart
-  edges; point-to-point distance follows geodesics. `unit='planar'` explicitly
-  selects Cartesian measurement in stored coordinates. Projected and CRS-free
-  geometries use planar measurement in their respective units. See
+- **CRS-driven measurement** — on a geographic CRS, shape area, length, and
+  linear referencing integrate along straight longitude/latitude chart edges on
+  the CRS ellipsoid, while point-to-point distance follows ellipsoidal
+  geodesics. Projected CRSs use native linear units, CRS-free geometries use raw
+  coordinate units, and `unit='planar'` forces Cartesian coordinate math. See
   [CRS, units & measurement](guide/crs.md).
-- **Reason with coordinate-plane X/Y topology** — predicates, overlays, and
-  constructive topology use planar coordinates. In a geographic CRS, topology
-  first resolves longitude aliases and seam and pole equivalence in the
-  CRS-native frame; seam-crossing inputs are split into chart pieces. This is
-  not a geodesic operation. See [spatial predicates](guide/predicates.md)
-  and [constructive operations](guide/constructive.md).
-- **Partition with spatial keys** — [H3](https://h3geo.org/),
-  [S2](https://s2geometry.io/), geohash, and tiles select cells for
-  grouping, joining, and candidate filtering. S2 cell selection and hierarchy
-  are seam-free, while boolean predicates and overlays stay in gometry's
-  planar-chart model rather than spherical great-circle topology (as in
-  [Spherely](https://spherely.readthedocs.io/)/s2geometry). Exact source
-  membership remains predicate-owned. See [grids & geocodes](guide/grids.md#the-spherical-model).
+- **Coordinate-plane X/Y topology** — predicates, overlays, validation, and
+  constructive topology operate on X/Y coordinates. In a geographic CRS,
+  topology first resolves CRS-native longitude periods, seams, and poles
+  (splitting seam-crossing inputs into straight chart pieces rather than
+  geodesic arcs). See [Geographic topology & antimeridian](guide/geographic.md).
+- **Discrete grid keys** — [H3](https://h3geo.org/),
+  [S2](https://s2geometry.io/), geohash, and XYZ tiles assign typed
+  [`CellArray`][gometry.CellArray] keys for grouping, joins, and prefiltering.
+  S2 cell selection and hierarchy are spherical and seam-free, while boolean
+  predicates and overlays stay in gometry's planar-chart model rather than
+  spherical great-circle topology (as in
+  [Spherely](https://spherely.readthedocs.io/)). See
+  [Grids & geocodes](guide/grids.md).
 
 ```python exec="on" html="true"
 from _figures import panels
@@ -92,7 +82,7 @@ print(panels(
             'Discrete grid keys cover the source region with candidate H3 cells that extend past its edges and require predicate refinement.',
         ),
     ],
-    caption='One geographic region viewed through gometry’s three operation families: ellipsoidal measurement, planar chart topology, and discrete grid keys.',
+    caption='One geographic region viewed through gometry’s three spatial models: ellipsoidal measurement, planar chart topology, and discrete grid keys.',
     alt='Three side-by-side panels compare ellipsoidal measurement of area and geodesic distance, planar chart polygon intersection, and candidate H3 grid cells covering the same geographic region.',
     labels={
         'source': 'source region',
@@ -104,53 +94,5 @@ print(panels(
 ))
 ```
 
-## Geometries are Python values
-
-Geometries and arrays implement Python value protocols for formatting, truth
-testing, structural matching, sequence operations, and bitwise overlays:
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-geom = gm.from_wkt("POINT (1.20517 5)")
-print(str(geom))
-print(f"{geom:.2f}")
-print(bool(gm.from_wkt("POINT EMPTY")))
-
-match geom:
-    case gm.Point(x, y):
-        print("matched point at", x, y)
-
-arr = gm.GeometryArray([gm.Point(0, 0), gm.Point(3, 4)])
-match arr:
-    case [gm.Point(), gm.Point() as far]:
-        print("two points; the far one is", far.to_wkt())
-print(gm.Point(3, 4) in arr, arr.index(gm.Point(3, 4)))
-
-a, b = gm.box(0, 0, 2, 2), gm.box(1, 1, 3, 3)
-print((a & b).area, (a | b).area)
-
-```
-
-Equality is **value** equality (same CRS, epoch, and exact coordinates), and hash
-agrees with it. Geometries and arrays can key dictionaries and live in sets. For
-protocol and interchange detail, see [Geometry & dimensions](guide/geometry.md),
-[Arrays & performance](guide/arrays.md), and [Text & binary formats](ecosystem/text-formats.md).
-
-## The shape of the API
-
-Facts are properties, unary operations are methods, and binary relationships are
-free functions. Measurement overrides use the free [`area`][gometry.area] and [`length`][gometry.length] functions
-with `unit=`. [API conventions](api/conventions.md) covers names, return types,
-and Python protocols.
-
-## Where to go next
-
-- [User guide](guide/index.md) — choose a task-oriented route.
-- [Arrays & performance](guide/arrays.md) and [Geometry](guide/geometry.md) —
-  vectorized methods and constructors.
-- [NumPy interop](ecosystem/numpy.md) and [DataFrames](ecosystem/dataframes.md) —
-  ndarray handoffs and explicit typed DataFrame conversions.
-- [Spatial indexing & joins](guide/indexing.md) — candidate/refine queries and joins.
-- [CRS, units & measurement](guide/crs.md) — CRS-based metric and projection rules.
-- [Discrete grids](guide/grids.md) — S2 spherical cells and grid covers.
+For naming rules, Python protocols, equality, and error types, see
+[API conventions](api/conventions.md).

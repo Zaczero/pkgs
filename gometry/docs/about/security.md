@@ -91,8 +91,6 @@ Treat [`make_valid`][gometry.Geometry.make_valid], overlay, validation, and exac
 expensive work after a successful parse.
 Python thread timeouts are not hard isolation.
 
-<a id="no-panic-invariant"></a>
-
 ## Never unpickle untrusted data
 
 [`pickle`](https://docs.python.org/3/library/pickle.html) is for trusted Python object persistence only. It can execute Python code

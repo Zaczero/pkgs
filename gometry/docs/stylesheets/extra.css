@@ -150,9 +150,6 @@
   max-width: none;
   margin: 0;
 }
-.md-typeset .gometry-panels > .gometry-legend {
-  margin: 0.35rem 0 0;
-}
 .md-typeset .gometry-panels__caption {
   margin: 0.35rem 0 0;
   color: var(--md-default-fg-color--light);
@@ -278,10 +275,14 @@
   stroke-width: 2px;
 }
 
-/* Inline-flex items so the roles flow and wrap like a caption line rather than
-   stacking one per row. */
-.md-typeset .gometry-legend {
-  display: block;
+/* Flow keys like a caption when they fit, but let each label reflow within
+   its panel. Keep the swatch on the first line so a long name can use the
+   full width of the next line before breaking inside a word. */
+.md-typeset ul.gometry-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.15rem 1rem;
   margin: 0.35rem 0 0;
   padding: 0;
   list-style: none;
@@ -289,17 +290,17 @@
   font-size: 0.72rem;
   color: var(--md-default-fg-color--light);
 }
-.md-typeset .gometry-legend li {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-  margin: 0 0.5rem 0.15rem;
+.md-typeset ul.gometry-legend > li {
+  display: flow-root;
+  margin: 0;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
 }
-/* The swatch is a drawing carrying its own intrinsic size, painted by the role
-   rules above. Nothing about the encoding is restated here, so no key can end
-   up heavier or differently dashed than the figure it is read against. */
+/* The swatch keeps its intrinsic size and uses the drawing's role styles. */
 .md-typeset .gometry-key {
-  flex: 0 0 auto;
+  float: inline-start;
+  margin-block-start: 0.3em;
+  margin-inline-end: 0.3rem;
 }
 
 @media (forced-colors: active) {

@@ -52,8 +52,6 @@ needed.
 | `geopandas` | vectorized `GeoSeries` / `GeoDataFrame` conversion for [GeoPandas](https://geopandas.org/) via [`to_geopandas`][gometry.to_geopandas] and [`Features.to_geopandas`][gometry.Features.to_geopandas] |
 | `viz` | interactive [lonboard](https://developmentseed.org/lonboard/) maps via [`gm.explore`][gometry.explore] (geometries, features, cells) and `GeometryArray._repr_html_`; built-in SVG/HTML notebook previews need no extras |
 
-<span id="the-arrow-extra"></span>
-
 For example, add PyArrow support with:
 
 === "uv"
@@ -70,8 +68,6 @@ For example, add PyArrow support with:
 
 Geometry objects also expose Arrow PyCapsules without PyArrow installed.
 [Arrow & storage](ecosystem/arrow.md) covers both interfaces.
-
-<span id="verify-your-install"></span>
 
 ## Verify and start coding
 

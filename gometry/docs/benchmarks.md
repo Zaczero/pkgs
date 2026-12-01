@@ -20,7 +20,7 @@ geometry, coordinate transforms, grids, and
 such as [Spherely](https://spherely.readthedocs.io/) solve a different geometry
 model and are not paired against planar-chart or ellipsoidal workloads here.
 
-## API comparisons {#all-measured-comparisons}
+## API comparisons
 
 --8<-- "benches/results/current/summary.md:comparisons"
 
@@ -33,14 +33,12 @@ compared with a Python/[NumPy](https://numpy.org/) quadrature reference.
 
 ## Scaling
 
-<span id="scaling-curves"></span>
-
 Call time as input or output size grows. Shaded bands show the range across
 paired process blocks.
 
 <!-- benchmark-scaling -->
 
-## Methodology {#what-the-run-measures}
+## Methodology
 
 Each workload uses six to twelve paired measurements after warm-up, alternating
 which library runs first. Outputs are checked for equivalent rows, types,
