@@ -4,8 +4,6 @@ This reference describes the `pyo3stubs` configuration fields, CLI gates, and re
 
 Your configuration file exposes `config() -> StubConfig` or a `CONFIG` value. It runs as ordinary Python code, so load only trusted files. `stub_path` must name an existing file and `src_root` an existing directory.
 
-The `reference` command requires LibCST.
-
 Build and install your extension in the environment running the checks. See the [quickstart](README.md#first-check) for setup.
 
 ## Configuration records
@@ -249,8 +247,6 @@ A `dict[str, str]` mapping each allowlisted or deliberately divergent name to it
 `render_stub_with_docs(cfg: 'StubConfig') -> 'str'`
 
 Return the stub source with runtime docstrings injected; does not write.
-
-- Runtime dependency: LibCST.
 
 ## Gates
 

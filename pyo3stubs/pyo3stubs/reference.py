@@ -168,8 +168,6 @@ def _other_exports() -> list[str]:
                 '',
                 _markdown_text(summary),
                 '',
-                '- Runtime dependency: LibCST.',
-                '',
             ))
     return lines
 
@@ -208,8 +206,6 @@ def render_reference() -> str:
         'Your configuration file exposes `config() -> StubConfig` or a `CONFIG` '
         'value. It runs as ordinary Python code, so load only trusted files. '
         '`stub_path` must name an existing file and `src_root` an existing directory.',
-        '',
-        'The `reference` command requires LibCST.',
         '',
         'Build and install your extension in the environment running the checks. '
         'See the [quickstart](README.md#first-check) for setup.',

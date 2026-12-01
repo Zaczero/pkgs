@@ -5,7 +5,7 @@ that prose has to contain, which is the half that rots silently:
 
 * every callable signature parameter appears in ``Parameters``;
 * no documented parameter has left the signature (stale docs fail);
-* a ``Returns`` section exists for callables and annotated data descriptors;
+* a ``Returns`` section exists for callables that return a value;
 * a ``default X`` stated in prose matches the runtime default.
 
 Sections are parsed format-agnostically — numpydoc (``Parameters`` over a
@@ -1667,6 +1667,23 @@ def raises_contract_errors(
     return errors
 
 
+def _returns_none_only(subject: DocSubject) -> bool:
+    """Return True when every declared signature explicitly annotates ``-> None``."""
+    if not subject.declarations:
+        return False
+    for node in subject.declarations:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        if node.returns is None:
+            return False
+        if not (
+            (isinstance(node.returns, ast.Constant) and node.returns.value is None)
+            or (isinstance(node.returns, ast.Name) and node.returns.id == 'None')
+        ):
+            return False
+    return True
+
+
 def check_doc_subject(
     subject: DocSubject,
     *,
@@ -1683,8 +1700,10 @@ def check_doc_subject(
             forms,
         )
         errors.extend(resolution.errors)
-    if subject.kind in {'callable', 'property', 'constructor'} and not return_entries(
-        parsed
+    if (
+        subject.kind == 'callable'
+        and not _returns_none_only(subject)
+        and not return_entries(parsed)
     ):
         errors.append(
             f'{subject.qualname}: no Returns section — document what it gives back'

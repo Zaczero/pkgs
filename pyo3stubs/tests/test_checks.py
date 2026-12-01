@@ -795,7 +795,7 @@ def test_doc_structure_checks_runtime_style_before_exemptions(
 
 
 @pytest.mark.usefixtures('rust_parser')
-def test_doc_structure_requires_returns_for_annotated_descriptor(
+def test_doc_structure_allows_concise_descriptor_without_returns(
     tmp_path, monkeypatch, pristine_stub
 ):
     from inspect import getattr_static
@@ -805,11 +805,13 @@ def test_doc_structure_requires_returns_for_annotated_descriptor(
     descriptor = getattr_static(lib.Sealed, 'maybe')
     monkeypatch.setattr(type(descriptor), '__doc__', 'Optional payload.')
     errors = doc_structure(make_config(tmp_path, stub_text=pristine_stub))
-    assert any('Sealed.maybe: no Returns section' in e for e in errors)
+    assert not any('Sealed.maybe: no Returns section' in e for e in errors)
 
 
 @pytest.mark.usefixtures('rust_parser')
 def test_doc_structure_keeps_a_property_only_module_in_its_subjects(tmp_path):
+    from pyo3stubs.doc_structure import collect_errors
+
     stub = '''\
 class Shape:
     """A shape."""
@@ -825,9 +827,9 @@ class Shape:
     )
 
     assert doc_contract(cfg) == []
-    assert any(
-        'Shape.area: no Returns section' in error for error in doc_structure(cfg)
-    )
+    findings = collect_errors(cfg)
+    assert findings.examined == 2
+    assert list(findings) == []
 
 
 @pytest.mark.usefixtures('rust_parser')

@@ -13,11 +13,11 @@ CPython 3.11+.
 
 ## Installation
 
-Add to your PyO3 project's development dependencies (typically alongside
-[maturin](https://www.maturin.rs/) and [pytest](https://docs.pytest.org/)):
+Install from this repository alongside [maturin](https://www.maturin.rs/) and
+[pytest](https://docs.pytest.org/):
 
 ```bash
-uv add --dev pyo3stubs maturin pytest
+uv pip install ./pyo3stubs
 ```
 
 ## First check
