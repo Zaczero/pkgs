@@ -161,10 +161,6 @@ impl PyGeometryArray {
     /// kwargs : mapping, optional
     ///     Additional options forwarded to ``pyarrow.parquet.write_table``.
     ///
-    /// Returns
-    /// -------
-    /// None
-    ///
     /// Raises
     /// ------
     /// GeometryError

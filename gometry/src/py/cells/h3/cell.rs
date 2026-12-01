@@ -138,8 +138,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> cell.center_child(resolution=8).token
     /// '8828308281fffff'
     #[expect(
@@ -182,8 +181,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> cell.child_at(0, 8).token
     /// '8828308281fffff'
     #[expect(
@@ -315,8 +313,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> len(cell.grid_disk(1))
     /// 7
     #[pyo3(signature = (k, *, max_cells = Some(1_000_000)), text_signature = "($self, k, *, max_cells=1000000)")]
@@ -362,8 +359,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> len(cell.grid_ring(1))
     /// 6
     #[pyo3(signature = (k, *, max_cells = Some(1_000_000)), text_signature = "($self, k, *, max_cells=1000000)")]
@@ -407,8 +403,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> neighbor = list(cell.neighbors)[0]
     /// >>> assert neighbor is not None
     /// >>> cell.is_neighbor(neighbor)
@@ -447,8 +442,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> cell.local_ij(cell)
     /// (160, 88)
     #[expect(
@@ -487,8 +481,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> cell.cell_from_local_ij(160, 88).token
     /// '872830828ffffff'
     #[expect(
@@ -543,8 +536,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> child = cell.children(resolution=8)[0]
     /// >>> assert child is not None
     /// >>> child.child_position(7)
@@ -579,8 +571,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> neighbor = list(cell.neighbors)[0]
     /// >>> assert neighbor is not None
     /// >>> cell.grid_distance(neighbor)
@@ -620,8 +611,7 @@ impl PyH3Cell {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> nbr = list(cell.neighbors)[0]
     /// >>> assert nbr is not None
     /// >>> len(cell.grid_path(nbr))
@@ -686,34 +676,29 @@ grid_cell_common_pymethods! {
         descendant_count_doc: "The exact descendant count (H3 pentagons have slightly fewer than hexagons).",
         parse_error_doc: "If an id or token is not a valid cell.",
         example_parent: r">>> import gometry as gm
->>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
->>> assert cell is not None
+>>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
 >>> cell.parent(resolution=6).token
 '86283082fffffff'
 ",
         example_children: r">>> import gometry as gm
->>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
->>> assert cell is not None
+>>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
 >>> len(cell.children(resolution=8))
 7
 ",
         example_children_count: r">>> import gometry as gm
->>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
->>> assert cell is not None
+>>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
 >>> cell.children_count(resolution=8)
 7
 ",
         example_contains: r">>> import gometry as gm
->>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
->>> assert cell is not None
+>>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
 >>> child = cell.children(resolution=8)[0]
 >>> assert child is not None
 >>> cell.contains(child)
 True
 ",
         example_intersects: r">>> import gometry as gm
->>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
->>> assert cell is not None
+>>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
 >>> parent = cell.parent(resolution=6)
 >>> assert parent is not None
 >>> cell.intersects(parent)

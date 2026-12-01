@@ -13,7 +13,8 @@ use crate::{
 method_doc! {
     doc_buffer;
     pre: r"Buffer a geometry by ``distance``, returning the offset region (measured for
-the CRS).
+the CRS). Buffer boundaries are synthesized in XY; Z/M ordinates are not
+fabricated.
 
 On a geographic CRS, stored source-chart edges are refined when their projected
 curves cannot be certified within the local-frame input budget before the planar
@@ -77,9 +78,6 @@ side : {'both', 'left', 'right'}, default 'both'
     ``quadrant_segments``, and ``miter_limit``. The distance must be
     non-negative.
 
-    Buffer boundaries are synthesized and therefore returned in XY; Z/M are
-    not fabricated.
-
 ", unit_parameter_doc!());
     tail: r"
 Raises
@@ -89,7 +87,7 @@ InvalidGeometryError
     derived coordinate.
 GeometryError
     If ``distance``/``quadrant_segments``/style parameters are invalid, or
-    ``unit=meters`` is requested for a CRS-free geometry.
+    ``unit='meters'`` is requested for a CRS-free geometry.
 ResourceLimitError
     If generated output exceeds its budget.
 GeometryTypeError
@@ -124,7 +122,7 @@ Parameters
 distance : float
     Offset; sign selects the side. CRS-aware: geodesic meters on a geographic
     CRS, native linear units on a projected CRS, raw coordinate units when
-    CRS-free. The result is the RAW parallel
+    CRS-free. The result is the raw parallel
     curve: where the input folds back within ``distance`` the curve can
     self-intersect; ``buffer(side=...)`` gives the trimmed area instead. Must
     be finite.
@@ -141,7 +139,7 @@ distance : float or sequence of float
     Offset; sign selects the side. CRS-aware: geodesic meters on a geographic
     CRS, native linear units on a projected CRS, raw coordinate units when
     CRS-free — a scalar applies to every
-    geometry, or pass one value per geometry. The result is the RAW
+    geometry, or pass one value per geometry. The result is the raw
     parallel curve: where the input folds back within ``distance`` the
     curve can self-intersect; ``buffer(side=...)`` gives the trimmed area
     instead. Every distance must be finite.
@@ -524,7 +522,8 @@ GeometryArray
 ");
     post: concat!(
         unit_parameter_doc!(),
-        r"    The override applies only to ``max_length``; ``fraction`` has no unit
+        r"
+    The override applies only to ``max_length``; ``fraction`` has no unit
     and cannot be combined with ``unit``. ``path`` cannot be combined with
     ``unit``; geographic route distances are meters."
     );

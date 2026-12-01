@@ -129,7 +129,7 @@ def _check_optional_adapter_hints(errors: list[str]) -> None:
             'gometry._geopandas',
             'from_geopandas',
             {
-                'geoseries_or_gdf': (
+                'data': (
                     'GeoSeries | GeoDataFrame',
                     gpd.GeoSeries | gpd.GeoDataFrame,
                 ),

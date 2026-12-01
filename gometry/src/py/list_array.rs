@@ -731,7 +731,7 @@ impl ListArray {
     /// Raises
     /// ------
     /// OverflowError
-    ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
+    ///     If the reported size exceeds Python's platform integer range.
     fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<isize> {
         python_sizeof(slf.py(), slf.as_any(), slf.borrow().logical_heap_bytes())
     }

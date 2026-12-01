@@ -146,11 +146,6 @@ class TileBounds:
         epoch : float or None, default None
             Coordinate epoch associated with the frame.
 
-        Returns
-        -------
-        TileBounds
-            The immutable tile rectangle and its coordinate frame.
-
         Raises
         ------
         CRSError
@@ -174,35 +169,17 @@ class TileBounds:
 
     @property
     def bounds(self) -> tuple[float, float, float, float]:
-        """The frame rectangle.
-
-        Returns
-        -------
-        tuple of float
-            Bounds as ``(minx, miny, maxx, maxy)``.
-        """
+        """The frame rectangle as ``(minx, miny, maxx, maxy)``."""
         return self._bounds
 
     @property
     def crs(self) -> CRS | None:
-        """The coordinate reference system.
-
-        Returns
-        -------
-        CRS or None
-            The coordinate reference system, if present.
-        """
+        """The coordinate reference system, or ``None`` if unreferenced."""
         return self._crs
 
     @property
     def epoch(self) -> float | None:
-        """The coordinate epoch.
-
-        Returns
-        -------
-        float or None
-            The coordinate epoch, if present.
-        """
+        """The coordinate epoch, or ``None`` if unset."""
         return self._epoch
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -253,11 +230,6 @@ class MVTLayer:
         extent : int, default 4096
             Positive integer width and height of the tile grid.
 
-        Returns
-        -------
-        MVTLayer
-            The immutable local layer.
-
         Raises
         ------
         TypeError
@@ -292,35 +264,17 @@ class MVTLayer:
 
     @property
     def features(self) -> _MVTFeatures:
-        """The layer's feature snapshot.
-
-        Returns
-        -------
-        Features
-            Local geometry, sparse properties and optional IDs.
-        """
+        """The layer's local geometry, sparse properties, and optional IDs."""
         return self._features
 
     @property
     def extent(self) -> int:
-        """The tile-grid extent.
-
-        Returns
-        -------
-        int
-            Integer width and height of the grid.
-        """
+        """Integer width and height of the tile grid."""
         return self._extent
 
     @property
     def version(self) -> int:
-        """The MVT wire version.
-
-        Returns
-        -------
-        int
-            The version number, always 2.
-        """
+        """The MVT wire version number (always ``2``)."""
         return 2
 
     @overload

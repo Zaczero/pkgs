@@ -961,11 +961,9 @@ impl PyGeometryArray {
         Ok(bytes.into_pyint(py))
     }
 
-    /// `sys.getsizeof` support: Python's allocation base plus this array's logical
-    /// Rust-side heap — coordinate payload, CSR offsets, row maps, missing
-    /// mask, cache owners and their already-materialized contents, spilled CRS
-    /// frame text, and any already-materialized prepared-geometry / frame
-    /// sidecars.
+    /// ``sys.getsizeof`` support: Python's allocation base plus this array's
+    /// native heap — coordinate payload, offsets, row maps, missing mask,
+    /// materialized caches, CRS metadata, and prepared-geometry sidecars.
     /// Lazy cache slots that have not been populated do not inflate the total.
     /// Shared backing buffers use the logical view estimate, not the whole
     /// shared parent allocation.
@@ -973,7 +971,7 @@ impl PyGeometryArray {
     /// Raises
     /// ------
     /// OverflowError
-    ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
+    ///     If the reported size exceeds Python's platform integer range.
     pub fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<isize> {
         python_sizeof(slf.py(), slf.as_any(), slf.borrow().heap_bytes())
     }

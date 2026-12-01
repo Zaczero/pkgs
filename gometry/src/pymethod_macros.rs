@@ -1,15 +1,19 @@
 macro_rules! unit_parameter_doc {
     () => {
         r"unit : {'planar', 'meters'}, default None
-    ``None`` (the default) follows the CRS: geographic shape area and length
-    use ellipsoidal chart-edge measures while point distances use geodesics;
-    projected measurements use native linear units, and CRS-free measurements
-    use raw coordinate units (area results square the corresponding unit).
-    ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-    in their native angular units. ``'meters'`` uses the CRS-aware metric and
-    requires a CRS.
-
-"
+    ``None`` (the default) follows the CRS: geographic operations use
+    ellipsoidal meters, projected operations use native linear units, and
+    CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+    coordinate space (angular units on geographic inputs). ``'meters'`` forces
+    meters and requires a CRS."
+    };
+    (area) => {
+        r"unit : {'planar', 'meters'}, default None
+    ``None`` (the default) follows the CRS: geographic areas use ellipsoidal
+    square meters, projected areas use squared native linear units, and
+    CRS-free areas use squared raw coordinate units. ``'planar'`` uses
+    Cartesian coordinate space (squared angular units on geographic inputs).
+    ``'meters'`` forces square meters and requires a CRS."
     };
 }
 
@@ -61,7 +65,7 @@ macro_rules! row_iter_pymethods {
             /// Raises
             /// ------
             /// OverflowError
-            ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
+            ///     If the reported size exceeds Python's platform integer range.
             fn __sizeof__(slf: &pyo3::Bound<'_, Self>) -> pyo3::PyResult<isize> {
                 crate::py::sizeof::python_sizeof(
                     slf.py(),

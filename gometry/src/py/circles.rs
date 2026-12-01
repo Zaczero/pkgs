@@ -140,11 +140,6 @@ pub(crate) struct PyCircle {
 #[pymethods]
 impl PyCircle {
     /// Whether the circle has no points. A zero-radius circle is not empty.
-    ///
-    /// Returns
-    /// -------
-    /// bool
-    ///     True for an empty circle; false for a solved disk or source point.
     #[getter]
     fn is_empty(&self) -> bool {
         self.disk.is_empty()
@@ -167,11 +162,7 @@ impl PyCircle {
 
     /// Circle center in the input CRS, retaining its coordinate epoch.
     /// Computed centers are XY; selected zero-radius source points retain Z/M.
-    ///
-    /// Returns
-    /// -------
-    /// Point
-    ///     Center in the source CRS and epoch. Empty circles return POINT EMPTY.
+    /// Empty circles return ``POINT EMPTY``.
     #[getter]
     fn center(&self, py: Python<'_>) -> PyResult<Typed> {
         Ok(Typed(PyGeometry::with_frame(
@@ -181,33 +172,18 @@ impl PyCircle {
     }
 
     /// Radius in the selected metric units; NaN for an empty circle.
-    ///
-    /// Returns
-    /// -------
-    /// float
-    ///     Radius in the selected units; NaN for an empty circle.
     #[getter]
     fn radius(&self, py: Python<'_>) -> PyResult<f64> {
         Ok(py.detach(|| self.disk.radius())?)
     }
 
-    /// ``meters`` for SI radii, or ``planar`` for native coordinate units.
-    ///
-    /// Returns
-    /// -------
-    /// str
-    ///     Effective radius units.
+    /// ``'meters'`` for SI radii, or ``'planar'`` for native coordinate units.
     #[getter]
     fn unit(&self) -> &'static str {
         self.disk.unit()
     }
 
-    /// Working CRS, or None when no CRS-based working frame is used.
-    ///
-    /// Returns
-    /// -------
-    /// str or None
-    ///     Working CRS, or None when no CRS-based working frame is used.
+    /// Working CRS, or ``None`` when no CRS-based working frame is used.
     #[getter]
     fn working_crs(&self) -> Option<&str> {
         self.disk.working_crs()

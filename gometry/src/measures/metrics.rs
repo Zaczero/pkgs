@@ -30,7 +30,7 @@ pub(crate) fn bounds_array(py: Python<'_>, values: &PyGeometryArray) -> PyResult
 /// geom : Geometry, GeometryArray, or iterable of geometry-like values or None
 ///     Input geometry, array, or iterable materialized as a row-preserving
 ///     array. Missing rows return ``nan``.
-#[doc = unit_parameter_doc!()]
+#[doc = unit_parameter_doc!(area)]
 ///
 /// Returns
 /// -------
@@ -46,7 +46,7 @@ pub(crate) fn bounds_array(py: Python<'_>, values: &PyGeometryArray) -> PyResult
 ///
 /// See Also
 /// --------
-/// area : CRS-natural property form.
+/// Geometry.area : CRS-natural property form.
 /// length : Length/perimeter with the same ``unit`` override.
 ///
 /// Examples
@@ -117,19 +117,11 @@ fn measure_natural_or_override(
 /// For geographic geometries, length and perimeter are measured along edges
 /// straight in longitude/latitude on the CRS ellipsoid.
 ///
-/// Geographic polygon perimeter removes chart-cut copies only: within one
-/// ring, antiparallel coincident arcs at different longitude lifts cancel;
-/// on the canonical seam meridian, opposite-interior copies cancel across all
-/// rings, including a ring with itself. Same-side seam duplicates, off-seam
-/// same-lift retraces, and every other stored overlap remain in the perimeter.
-/// This seam convention is tied to the canonical seam: rotating the longitude
-/// origin can change which arcs are seam cuts.
-///
-/// Arc identity uses exact canonical longitudes and admitted latitudes; no
-/// tolerance is applied. Between the two seam spellings, the longitude step is
-/// degenerate; differing latitudes still trace a meridian arc. An explicit
-/// one-period edge between non-seam longitudes follows the full circle. Planar
-/// and projected perimeter rules are unchanged.
+/// For geographic polygons, artificial cut edges along the antimeridian seam
+/// cancel out of the perimeter when opposite sides of the cut meet across the
+/// seam (or when a single ring traces the same meridian in opposite directions
+/// at wrapped longitudes). Genuine overlapping edges away from the seam remain
+/// in the perimeter.
 ///
 /// Parameters
 /// ----------
@@ -152,7 +144,7 @@ fn measure_natural_or_override(
 ///
 /// See Also
 /// --------
-/// length : CRS-natural property form.
+/// Geometry.length : CRS-natural property form.
 /// area : Area with the same ``unit`` override.
 ///
 /// Examples
@@ -202,7 +194,7 @@ pub(crate) fn length(
 ///
 /// See Also
 /// --------
-/// length_3d : CRS-natural property form.
+/// Geometry.length_3d : CRS-natural property form.
 /// length : The 2D sibling, with the same ``unit`` override.
 /// distance_3d : Pairwise 3D distance under the same metric.
 ///

@@ -407,9 +407,9 @@ class GeometryError(ValueError):
     code: str | None
     """Stable machine-readable reason code when the error has one (else ``None``)."""
     param: str | None
-    """The offending parameter's name, for value-lane errors (else ``None``)."""
+    """The offending parameter name for invalid-value errors (else ``None``)."""
     value: float | None
-    """The offending numeric value, for value-lane errors (else ``None``)."""
+    """The offending numeric value for invalid-value errors (else ``None``)."""
 
 class InvalidGeometryError(GeometryError):
     """A geometry violates a structural or numeric rule."""
@@ -427,8 +427,9 @@ class InvalidGeometryError(GeometryError):
     location: tuple[float, float] | None
     """Coordinate witness for the validity issue (else ``None``).
 
-    For quotient-topology issues, the location is a canonical coordinate of the
-    issue's contact set, chosen deterministically by minimum latitude then longitude.
+    For geographic topology issues, the location is a canonical coordinate of
+    the contact point or overlap, chosen deterministically by minimum latitude
+    then longitude.
     """
 
 class GeometryTypeError(TypeError):
@@ -511,7 +512,7 @@ class CoordinatesIterator:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def __iter__(self) -> Self:
         """Implement iter(self)."""
@@ -592,7 +593,7 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         """
     def __sizeof__(self) -> int:
         """``sys.getsizeof`` support: Python's allocation base plus the logical
-        Rust-side coordinate heap retained by this view (ordinate payload and
+        native coordinate heap retained by this view (ordinate payload and
         structural row metadata for array-backed views). Shared backing buffers
         are estimated from the visible view, not the full parent allocation.
         Parent geometry/array sidecars (prepared caches, coverage membership,
@@ -601,7 +602,7 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def __repr__(self) -> str:
         """Return the bounded representation of this coordinate view."""
@@ -884,7 +885,7 @@ class Geometry:
         """
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — geometries are immutable
-        values, so a copy IS the original (like ``tuple``).
+        values, so a copy is the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -1072,7 +1073,7 @@ class Geometry:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     @property
     def nbytes(self) -> int:
@@ -1803,10 +1804,6 @@ class Geometry:
         kwargs : mapping, optional
             Additional options forwarded to ``pyarrow.parquet.write_table``.
 
-        Returns
-        -------
-        None
-
         Raises
         ------
         GeometryError
@@ -1906,15 +1903,11 @@ class Geometry:
             Replace existing M ordinates instead of raising.
 
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -1976,15 +1969,11 @@ class Geometry:
             interpreted for the CRS (see ``unit``).
             Omitted selects a scale-aware tolerance from the geometry's extent.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -2020,15 +2009,11 @@ class Geometry:
         Parameters
         ----------
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -2403,14 +2388,11 @@ class Geometry:
             the selected metric. Changing ``unit`` can change the cut points. Invalid
             with ``basis='m'``.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -2457,7 +2439,8 @@ class Geometry:
         unit: DistanceUnit | None = None,
     ) -> Polygon | MultiPolygon:
         """Buffer a geometry by ``distance``, returning the offset region (measured for
-        the CRS).
+        the CRS). Buffer boundaries are synthesized in XY; Z/M ordinates are not
+        fabricated.
 
         On a geographic CRS, stored source-chart edges are refined when their projected
         curves cannot be certified within the local-frame input budget before the planar
@@ -2498,19 +2481,12 @@ class Geometry:
             ``quadrant_segments``, and ``miter_limit``. The distance must be
             non-negative.
 
-            Buffer boundaries are synthesized and therefore returned in XY; Z/M are
-            not fabricated.
-
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -2525,7 +2501,7 @@ class Geometry:
             derived coordinate.
         GeometryError
             If ``distance``/``quadrant_segments``/style parameters are invalid, or
-            ``unit=meters`` is requested for a CRS-free geometry.
+            ``unit='meters'`` is requested for a CRS-free geometry.
         ResourceLimitError
             If generated output exceeds its budget.
         GeometryTypeError
@@ -2779,14 +2755,11 @@ class Geometry:
             Invalid with ``basis='m'``.
 
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -2910,15 +2883,11 @@ class Geometry:
         Parameters
         ----------
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -3031,14 +3000,11 @@ class Geometry:
             Invalid with ``basis='m'``.
 
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -3122,15 +3088,11 @@ class Geometry:
             Positive absolute bound on the planar global-inradius gap, in the selected
             units. Omitted selects a scale-aware tolerance from the working geometry.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -3201,15 +3163,11 @@ class Geometry:
         Parameters
         ----------
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -3253,15 +3211,11 @@ class Geometry:
         Parameters
         ----------
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -3293,7 +3247,7 @@ class Geometry:
         unit: DistanceUnit | None = None,
     ) -> Point | LineString | Polygon:
         """Compute the concave hull of the geometry. CRS-aware via local projection
-        (approximate) and does NOT auto-split antimeridian-crossing geographic input;
+        (approximate) and does not auto-split antimeridian-crossing geographic input;
         call ``split_antimeridian`` first. Uses gometry's chi-shape kernel: Delaunay
         boundary triangles are peeled from longest edge to shortest. The geometric XY
         hull is independent of input point order. Hull vertices are copies of input
@@ -3317,15 +3271,11 @@ class Geometry:
             projection, while the output vertices are emitted from the original input
             coordinates.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -3551,14 +3501,11 @@ class Geometry:
             and requires a geographic CRS. ``fraction`` is measured along the selected
             route.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             The override applies only to ``max_length``; ``fraction`` has no unit
             and cannot be combined with ``unit``. ``path`` cannot be combined with
             ``unit``; geographic route distances are meters.
@@ -3733,7 +3680,7 @@ class Geometry:
         distance : float
             Offset; sign selects the side. CRS-aware: geodesic meters on a geographic
             CRS, native linear units on a projected CRS, raw coordinate units when
-            CRS-free. The result is the RAW parallel
+            CRS-free. The result is the raw parallel
             curve: where the input folds back within ``distance`` the curve can
             self-intersect; ``buffer(side=...)`` gives the trimmed area instead. Must
             be finite.
@@ -3750,15 +3697,11 @@ class Geometry:
             multiples of ``distance``, before it is clipped flat.
 
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -3859,7 +3802,7 @@ class Geometry:
 
         An integer ``seed`` reproduces
         the same points for the same input and measure. Array rows draw distinct streams derived
-        from ``seed`` and the row index, and a scalar geometry IS row 0 — so
+        from ``seed`` and the row index, and a scalar geometry is row 0 — so
         ``arr.sample_points(n, seed=s)[0]`` and
         ``arr[0].sample_points(n, seed=s)`` agree.
 
@@ -4242,14 +4185,14 @@ class Geometry:
 
     def validate(self) -> ValidationReport:
         """Structured validity report in the geometry's coordinate frame.
-        Geographic validity reads exact quotient topology, so period aliases and seam
-        cuts do not depend on their stored longitude spelling. An out-of-domain
-        latitude is reported as ``latitude_out_of_range``; geographic operations that
-        require coordinate admission still raise.
+        Geographic validity evaluates exact geographic topology, so period aliases
+        and seam cuts do not depend on their stored longitude spelling. An
+        out-of-domain latitude is reported as ``latitude_out_of_range``; geographic
+        operations that require coordinate admission still raise.
 
-        For quotient-topology issues, the
-        location is a canonical coordinate of the issue's contact set, chosen
-        deterministically by minimum latitude then longitude.
+        For geographic topology issues, the location is a canonical coordinate of
+        the contact point or overlap, chosen deterministically by minimum latitude
+        then longitude.
 
         Projected and CRS-free geometry uses ordinary
         planar OGC validity. A nonempty LineString with fewer than two distinct XY
@@ -4662,15 +4605,11 @@ class Point(Geometry):
             Route model. Geodesic forms omit ``path``; rhumb forms require
             ``path='rhumb'`` and a geographic CRS.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             ``path='rhumb'`` uses meters and does not accept a unit override.
 
         Returns
@@ -6323,7 +6262,7 @@ class GeometryPartsIterator(Generic[_GeometryT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
 
     def __iter__(self) -> Self:
@@ -6359,7 +6298,7 @@ class GeometryParts(Sequence[_GeometryT_co], Generic[_GeometryT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def __repr__(self) -> str:
         """Return the bounded representation of this parts view."""
@@ -6467,7 +6406,7 @@ class GeometryArrayIterator(Generic[_GeometryT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
 
     def __iter__(self) -> Self:
@@ -6651,15 +6590,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Route model. Geodesic forms omit ``path``; rhumb forms require
             ``path='rhumb'`` and a geographic CRS.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             ``path='rhumb'`` uses meters and does not accept a unit override.
 
         Returns
@@ -6701,7 +6636,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """Return the bounded representation of this geometry array."""
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — a GeometryArray is an
-        immutable value, so a copy IS the original (like ``tuple``).
+        immutable value, so a copy is the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -7129,11 +7064,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         iterator of Geometry or None
         """
     def __sizeof__(self) -> int:
-        """`sys.getsizeof` support: Python's allocation base plus this array's logical
-        Rust-side heap — coordinate payload, CSR offsets, row maps, missing
-        mask, cache owners and their already-materialized contents, spilled CRS
-        frame text, and any already-materialized prepared-geometry / frame
-        sidecars.
+        """``sys.getsizeof`` support: Python's allocation base plus this array's
+        native heap — coordinate payload, offsets, row maps, missing mask,
+        materialized caches, CRS metadata, and prepared-geometry sidecars.
         Lazy cache slots that have not been populated do not inflate the total.
         Shared backing buffers use the logical view estimate, not the whole
         shared parent allocation.
@@ -7141,7 +7074,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def index(self, value: object, start: int = 0, stop: int | None = None) -> int:
         """First index of a structurally equal element in `[start, stop)`
@@ -7963,10 +7896,6 @@ class GeometryArray(Sequence[_GeometryT_co]):
         kwargs : mapping, optional
             Additional options forwarded to ``pyarrow.parquet.write_table``.
 
-        Returns
-        -------
-        None
-
         Raises
         ------
         GeometryError
@@ -8508,15 +8437,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Replace existing M ordinates instead of raising.
 
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -8587,15 +8512,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             one value per geometry.
             Omitted selects a scale-aware tolerance independently for each geometry.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -8638,15 +8559,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Parameters
         ----------
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -9121,14 +9038,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             the selected metric. Changing ``unit`` can change the cut points. Invalid
             with ``basis='m'``.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -9236,7 +9150,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Polygon | MultiPolygon | None]:
         """Buffer a geometry by ``distance``, returning the offset region (measured for
-        the CRS).
+        the CRS). Buffer boundaries are synthesized in XY; Z/M ordinates are not
+        fabricated.
 
         On a geographic CRS, stored source-chart edges are refined when their projected
         curves cannot be certified within the local-frame input budget before the planar
@@ -9278,19 +9193,12 @@ class GeometryArray(Sequence[_GeometryT_co]):
             ``quadrant_segments``, and ``miter_limit``. The distance must be
             non-negative.
 
-            Buffer boundaries are synthesized and therefore returned in XY; Z/M are
-            not fabricated.
-
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -9305,7 +9213,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
             derived coordinate.
         GeometryError
             If ``distance``/``quadrant_segments``/style parameters are invalid, or
-            ``unit=meters`` is requested for a CRS-free geometry.
+            ``unit='meters'`` is requested for a CRS-free geometry.
         ResourceLimitError
             If generated output exceeds its budget.
         GeometryTypeError
@@ -9648,14 +9556,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Invalid with ``basis='m'``.
 
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -9787,15 +9692,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Parameters
         ----------
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -9959,14 +9860,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Invalid with ``basis='m'``.
 
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             Available only with ``basis='distance'``; invalid with
             ``basis='m'``.
 
@@ -10058,15 +9956,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Positive absolute bound on the planar global-inradius gap, either shared
             or one value per row. Omitted selects a scale-aware tolerance per row.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -10145,15 +10039,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Parameters
         ----------
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -10198,15 +10088,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Parameters
         ----------
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -10247,7 +10133,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         unit: DistanceUnit | None = None,
     ) -> GeometryArray[Point | LineString | Polygon | None]:
         """Compute the concave hull of the geometry. CRS-aware via local projection
-        (approximate) and does NOT auto-split antimeridian-crossing geographic input;
+        (approximate) and does not auto-split antimeridian-crossing geographic input;
         call ``split_antimeridian`` first. Uses gometry's chi-shape kernel: Delaunay
         boundary triangles are peeled from longest edge to shortest. The geometric XY
         hull is independent of input point order. Hull vertices are copies of input
@@ -10273,15 +10159,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             coordinates — a scalar applies to every geometry, or pass one value per
             geometry.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -10525,14 +10407,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             and requires a geographic CRS. ``fraction`` is measured along the selected
             route.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
             The override applies only to ``max_length``; ``fraction`` has no unit
             and cannot be combined with ``unit``. ``path`` cannot be combined with
             ``unit``; geographic route distances are meters.
@@ -10858,7 +10737,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Offset; sign selects the side. CRS-aware: geodesic meters on a geographic
             CRS, native linear units on a projected CRS, raw coordinate units when
             CRS-free — a scalar applies to every
-            geometry, or pass one value per geometry. The result is the RAW
+            geometry, or pass one value per geometry. The result is the raw
             parallel curve: where the input folds back within ``distance`` the
             curve can self-intersect; ``buffer(side=...)`` gives the trimmed area
             instead. Every distance must be finite.
@@ -10875,15 +10754,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
             multiples of ``distance``, before it is clipped flat.
 
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -11008,7 +10883,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         An integer ``seed`` reproduces
         the same points for the same input and measure. Array rows draw distinct streams derived
-        from ``seed`` and the row index, and a scalar geometry IS row 0 — so
+        from ``seed`` and the row index, and a scalar geometry is row 0 — so
         ``arr.sample_points(n, seed=s)[0]`` and
         ``arr[0].sample_points(n, seed=s)`` agree.
 
@@ -11593,14 +11468,14 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def validate(self: GeometryArray[Geometry | None]) -> list[ValidationReport | None]:
         """Structured validity report in the geometry's coordinate frame.
-        Geographic validity reads exact quotient topology, so period aliases and seam
-        cuts do not depend on their stored longitude spelling. An out-of-domain
-        latitude is reported as ``latitude_out_of_range``; geographic operations that
-        require coordinate admission still raise.
+        Geographic validity evaluates exact geographic topology, so period aliases
+        and seam cuts do not depend on their stored longitude spelling. An
+        out-of-domain latitude is reported as ``latitude_out_of_range``; geographic
+        operations that require coordinate admission still raise.
 
-        For quotient-topology issues, the
-        location is a canonical coordinate of the issue's contact set, chosen
-        deterministically by minimum latitude then longitude.
+        For geographic topology issues, the location is a canonical coordinate of
+        the contact point or overlap, chosen deterministically by minimum latitude
+        then longitude.
 
         Projected and CRS-free geometry uses ordinary
         planar OGC validity. A nonempty LineString with fewer than two distinct XY
@@ -11876,39 +11751,17 @@ class Circle:
     def center(self) -> Point:
         """Circle center in the input CRS, retaining its coordinate epoch.
         Computed centers are XY; selected zero-radius source points retain Z/M.
-
-        Returns
-        -------
-        Point
-            Center in the source CRS and epoch. Empty circles return POINT EMPTY.
+        Empty circles return ``POINT EMPTY``.
         """
     @property
     def radius(self) -> float:
-        """Radius in the selected metric units; NaN for an empty circle.
-
-        Returns
-        -------
-        float
-            Radius in the selected units; NaN for an empty circle.
-        """
+        """Radius in the selected metric units; NaN for an empty circle."""
     @property
     def unit(self) -> Literal['meters', 'planar']:
-        """``meters`` for SI radii, or ``planar`` for native coordinate units.
-
-        Returns
-        -------
-        str
-            Effective radius units.
-        """
+        """``'meters'`` for SI radii, or ``'planar'`` for native coordinate units."""
     @property
     def working_crs(self) -> str | None:
-        """Working CRS, or None when no CRS-based working frame is used.
-
-        Returns
-        -------
-        str or None
-            Working CRS, or None when no CRS-based working frame is used.
-        """
+        """Working CRS, or ``None`` when no CRS-based working frame is used."""
     def to_polygon(self, *, quadrant_segments: int = 16) -> Polygon | Point:
         """Realize the retained disk as a polygon, or a Point for a degenerate disk.
 
@@ -11943,13 +11796,7 @@ class Circle:
         """
     @property
     def is_empty(self) -> bool:
-        """Whether the circle has no points. A zero-radius circle is not empty.
-
-        Returns
-        -------
-        bool
-            True for an empty circle; false for a solved disk or source point.
-        """
+        """Whether the circle has no points. A zero-radius circle is not empty."""
     def __bool__(self) -> bool: ...
     def __repr__(self) -> str: ...
     def __reduce__(
@@ -12271,7 +12118,7 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def __class_getitem__(cls, key: Any) -> types.GenericAlias:
         """See PEP 585"""
@@ -12417,7 +12264,7 @@ class ListArrayIterator(Iterator[_GroupRowT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
 
 class _GroupsValuesProjection(Protocol):
@@ -12452,7 +12299,7 @@ class SpatialIndexIterator(Iterator[int]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
 
 @final
@@ -12523,15 +12370,15 @@ class SpatialIndex(Mapping[int, Geometry]):
         [0]
         """
     def __sizeof__(self) -> int:
-        """`sys.getsizeof` support: Python's allocation base plus the retained Rust-side
-        index payload — packed or boxed row geometry coordinates, the immutable
-        STR tree, overflow STR runs, and frame metadata. Shared buffers are
-        reported as this index's logical retained footprint.
+        """``sys.getsizeof`` support: Python's allocation base plus the retained
+        native index payload — row geometry coordinates, the immutable STR
+        tree, overflow runs, and frame metadata. Shared buffers are reported as
+        this index's logical retained footprint.
 
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def __repr__(self) -> str:
         """Return the bounded representation of this spatial index."""
@@ -12751,15 +12598,11 @@ class SpatialIndex(Mapping[int, Geometry]):
             non-negative. Missing query rows remain missing result groups;
             present empty query rows produce empty result groups.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -12837,15 +12680,11 @@ class SpatialIndex(Mapping[int, Geometry]):
             CRS-natural units. Finite non-negative values and positive infinity
             are accepted; missing query rows produce no pairs.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -12908,15 +12747,11 @@ class SpatialIndex(Mapping[int, Geometry]):
             accepted; other values must be finite and non-negative. Empty
             geometries never produce a pair.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -12996,15 +12831,11 @@ class SpatialIndex(Mapping[int, Geometry]):
             non-negative expansions and positive infinity are accepted;
             infinity admits every live non-empty row for a query with bounds.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
 
         Returns
         -------
@@ -13188,15 +13019,11 @@ class SpatialIndex(Mapping[int, Geometry]):
             a scalar query, ``(matches, distances)`` for an array query. The
             distance-returning form requires ``return_distance=True``.
         unit : {'planar', 'meters'}, default None
-            ``None`` (the default) follows the CRS: geographic shape area and length
-            use ellipsoidal chart-edge measures while point distances use geodesics;
-            projected measurements use native linear units, and CRS-free measurements
-            use raw coordinate units (area results square the corresponding unit).
-            ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-            in their native angular units. ``'meters'`` uses the CRS-aware metric and
-            requires a CRS.
-
-
+            ``None`` (the default) follows the CRS: geographic operations use
+            ellipsoidal meters, projected operations use native linear units, and
+            CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+            coordinate space (angular units on geographic inputs). ``'meters'`` forces
+            meters and requires a CRS.
         exclusive : bool, default False
             Skip an indexed geometry equal to the query (self-matches in
             joins over the indexed set itself).
@@ -13329,11 +13156,10 @@ class CRS:
     hashable and can be used as mapping keys.
     """
     def __sizeof__(self) -> int:
-        """``sys.getsizeof`` support: Python's allocation base plus owned Rust-side CRS text
-        retained by this object. This includes the stored CRS definition when it
-        spills out of `SmolStr` inline storage and any heap strings/vectors in
-        the lazily cached `CrsInfo`. Opaque PROJ process-global caches are not
-        owned by the Python object and are not counted.
+        """``sys.getsizeof`` support: Python's allocation base plus owned CRS
+        definition text and cached metadata retained by this object.
+        Process-global PROJ caches are not owned by the Python object and are
+        not counted.
         """
     def __str__(self) -> str:
         """Return the stored CRS definition."""
@@ -13341,7 +13167,7 @@ class CRS:
         """Return the constructor-style CRS representation."""
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — a CRS is an immutable
-        value, so a copy IS the original (like ``tuple``).
+        value, so a copy is the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -13379,10 +13205,6 @@ class CRS:
 
         For a compound CRS this is ``True`` when **any component** is
         geographic (not root-kind only) — e.g. ``EPSG:9707`` (WGS 84 + height).
-
-        Returns
-        -------
-        bool
         """
     @property
     def is_projected(self) -> bool:
@@ -13390,10 +13212,6 @@ class CRS:
 
         For a compound CRS this is ``True`` when **any component** is
         projected (not root-kind only).
-
-        Returns
-        -------
-        bool
         """
     @property
     def is_vertical(self) -> bool:
@@ -13401,10 +13219,6 @@ class CRS:
 
         For a compound CRS this is ``True`` when **any component** is
         vertical (not root-kind only).
-
-        Returns
-        -------
-        bool
         """
     @property
     def is_geocentric(self) -> bool:
@@ -13412,167 +13226,70 @@ class CRS:
 
         For a compound CRS this is ``True`` when **any component** is
         geocentric (not root-kind only).
-
-        Returns
-        -------
-        bool
         """
     @property
     def is_compound(self) -> bool:
-        """Whether this CRS is compound (horizontal + vertical).
-
-        Returns
-        -------
-        bool
-        """
+        """Whether this CRS is compound (horizontal + vertical)."""
     @property
     def is_engineering(self) -> bool:
-        """Whether this CRS is engineering (local/non-geodetic).
-
-        Returns
-        -------
-        bool
-        """
+        """Whether this CRS is engineering (local/non-geodetic)."""
     @property
     def is_bound(self) -> bool:
-        """Whether this CRS is a bound CRS (carries a datum transform).
-
-        Returns
-        -------
-        bool
-        """
+        """Whether this CRS is a bound CRS (carries a datum transform)."""
     @property
     def is_deprecated(self) -> bool:
-        """Whether this CRS is flagged deprecated by its authority.
-
-        Returns
-        -------
-        bool
-        """
+        """Whether this CRS is flagged deprecated by its authority."""
     @property
     def is_derived(self) -> bool:
-        """Whether this CRS is derived from a base CRS.
-
-        Returns
-        -------
-        bool
-        """
+        """Whether this CRS is derived from a base CRS."""
     @property
     def kind(self) -> CrsKind:
         """CRS kind as a snake_case token (``"geographic_2d"``, ``"geographic_3d"``,
         ``"projected"``, ``"geocentric"``, ``"vertical"``, ``"compound"``,
         ``"bound"``, ``"other"``, ...).
-
-        Returns
-        -------
-        str
         """
     @property
     def name(self) -> str | None:
-        """Human-readable CRS name, if known.
-
-        Returns
-        -------
-        str or None
-        """
+        """Human-readable CRS name, if known."""
     @property
     def authority(self) -> str | None:
-        """Registry authority (e.g. ``"EPSG"``), if identified.
-
-        Returns
-        -------
-        str or None
-        """
+        """Registry authority (e.g. ``"EPSG"``), if identified."""
     @property
     def code(self) -> str | None:
-        """Authority code (e.g. ``"4326"``), if identified.
-
-        Returns
-        -------
-        str or None
-        """
+        """Authority code (e.g. ``"4326"``), if identified."""
     @property
     def definition(self) -> str:
-        """Stored definition string for this CRS.
-
-        Returns
-        -------
-        str
-        """
+        """Stored definition string for this CRS."""
     @property
     def axis_order(self) -> list[str]:
         """Axis roles in CRS order (lowercase, e.g. ``["lat", "lon"]`` for a
         lat/lon CRS; tokens ``"lat"``/``"lon"``/``"x"``/``"y"``/``"z"``/
         ``"height"``/``"other"``). For the raw PROJ abbreviations use ``axes``.
-
-        Returns
-        -------
-        list of str
         """
     @property
     def celestial_body(self) -> str | None:
-        """Name of the celestial body (usually ``"Earth"``), if known.
-
-        Returns
-        -------
-        str or None
-        """
+        """Name of the celestial body (usually ``"Earth"``), if known."""
     @property
     def axes(self) -> list[CrsAxisInfo]:
-        """Coordinate-system axes as a list of dicts.
-
-        Returns
-        -------
-        list of CrsAxisInfo
-        """
+        """Coordinate-system axes as a list of dicts."""
     @property
     def area_of_use(self) -> CrsAreaOfUse | None:
-        """Area of use as a ``{west, south, east, north, name}`` dict, or ``None``.
-
-        Returns
-        -------
-        CrsAreaOfUse or None
-        """
+        """Area of use as a ``{west, south, east, north, name}`` dict, or ``None``."""
     @property
     def ellipsoid(self) -> CrsEllipsoidInfo | None:
-        """Reference ellipsoid as a dict, or ``None``.
-
-        Returns
-        -------
-        CrsEllipsoidInfo or None
-        """
+        """Reference ellipsoid as a dict, or ``None``."""
     @property
     def datum(self) -> CrsDatumInfo | None:
-        """Geodetic datum as a dict, or ``None``.
-
-        Returns
-        -------
-        CrsDatumInfo or None
-        """
+        """Geodetic datum as a dict, or ``None``."""
     @property
     def prime_meridian(self) -> CrsPrimeMeridianInfo | None:
-        """Prime meridian as a dict, or ``None``.
-
-        Returns
-        -------
-        CrsPrimeMeridianInfo or None
-        """
+        """Prime meridian as a dict, or ``None``."""
     @property
     def geodetic_crs(self) -> CrsAuthorityObject | None:
-        """Underlying geodetic CRS as an authority-object dict, or ``None``.
-
-        Returns
-        -------
-        CrsAuthorityObject or None
-        """
+        """Underlying geodetic CRS as an authority-object dict, or ``None``."""
     @property
     def info(self) -> CrsInfo:
-        """Full raw PROJ description as a dict (escape hatch).
-
-        Returns
-        -------
-        CrsInfo
-        """
+        """Full raw PROJ description as a dict (escape hatch)."""
     def to_epsg(self, *, min_confidence: int = 70) -> int | None:
         """EPSG integer code, or ``None`` if it cannot be determined.
 
@@ -14246,7 +13963,7 @@ class CellArrayIterator(Generic[_CellT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
 
     def __iter__(self) -> Self:
@@ -14315,7 +14032,7 @@ class CellArray(Sequence[_CellT_co]):
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def __repr__(self) -> str:
         """Return the bounded representation of this cell array."""
@@ -14329,7 +14046,7 @@ class CellArray(Sequence[_CellT_co]):
         """Pickle support: public identities plus a mask (0=present, 1=missing)."""
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — a CellArray is an immutable
-        value, so a copy IS the original (like ``tuple``).
+        value, so a copy is the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -14437,9 +14154,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> gm.CellArray([cell, neighbor]).contains(cell).tolist()
@@ -14489,9 +14204,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> gm.CellArray([cell, neighbor]).intersects(cell).tolist()
@@ -14512,9 +14225,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> unique, counts = gm.CellArray([cell, cell]).value_counts()
         >>> counts.tolist()
         [2]
@@ -14534,9 +14245,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> codes, unique = gm.CellArray([cell, neighbor]).factorize()
@@ -14635,9 +14344,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cells = gm.CellArray([cell, neighbor])
@@ -14664,9 +14371,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cells = gm.CellArray([cell, neighbor])
@@ -14721,9 +14426,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> children = gm.CellArray([cell]).children(8)[0]
         >>> assert children is not None
         >>> len(children)
@@ -14754,9 +14457,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cells = gm.CellArray([cell, neighbor])
@@ -14788,9 +14489,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> len(gm.CellArray([cell]).uncompact(8))
         7
         """
@@ -14921,7 +14620,7 @@ class CellArray(Sequence[_CellT_co]):
         """Dissolve this cell set into one WGS 84 longitude/latitude outline.
         Missing rows are skipped; this is a set operation over present cells.
         A seam-crossing outline preserves support on both sides of ±180° rather
-        than filling through the map's middle; its chart-cut edge is not part of
+        than filling through the map's middle; the seam cut is not part of
         the represented cell boundary.
 
         Returns
@@ -14931,9 +14630,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> gm.CellArray([cell]).to_polygon().geometry_type
         'Polygon'
         """
@@ -15197,9 +14894,7 @@ class CellArray(Sequence[_CellT_co]):
         Examples
         --------
         >>> import gometry as gm
-        >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-        >>> cell = gm.h3_cover(p, resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> type(gm.CellArray([cell]).to_numpy()).__name__
         'ndarray'
         """
@@ -15266,7 +14961,7 @@ class H3VertexArrayIterator:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def __iter__(self) -> Self:
         """Implement iter(self)."""
@@ -15357,17 +15052,7 @@ class H3VertexArray(Sequence[H3Vertex]):
         """
     @property
     def nbytes(self) -> int:
-        """Logical id payload in bytes (``len * 8``).
-
-        Returns
-        -------
-        int
-
-        Raises
-        ------
-        ValueError
-            If ``value`` is not found in ``[start, stop)``.
-        """
+        """Logical id payload in bytes (``len * 8``)."""
     def to_numpy(self) -> npt.NDArray[np.uint64]:
         """Return a read-only ``uint64`` ndarray view of the id column.
 
@@ -15381,8 +15066,7 @@ class H3VertexArray(Sequence[H3Vertex]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> edges = cell.edges
         >>> type(edges.to_numpy()).__name__
         'ndarray'
@@ -15437,8 +15121,7 @@ class H3VertexArray(Sequence[H3Vertex]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> edges = cell.edges
         >>> unique, counts = edges.value_counts()
         >>> counts.tolist()
@@ -15457,8 +15140,7 @@ class H3VertexArray(Sequence[H3Vertex]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> edges = cell.edges
         >>> codes, unique = edges.factorize()
         >>> len(codes) == len(edges)
@@ -15496,11 +15178,6 @@ class H3VertexArray(Sequence[H3Vertex]):
         Returns
         -------
         int
-
-        Raises
-        ------
-        ValueError
-            If ``value`` is not found in ``[start, stop)``.
         """
     def __sizeof__(self) -> int: ...
     def __repr__(self) -> str: ...
@@ -15599,7 +15276,7 @@ class H3EdgeArrayIterator:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def __iter__(self) -> Self:
         """Implement iter(self)."""
@@ -15707,8 +15384,7 @@ class H3EdgeArray(Sequence[H3Edge]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> edges = cell.edges
         >>> edges.reverse()[0].token
         '1672830829ffffff'
@@ -15733,17 +15409,7 @@ class H3EdgeArray(Sequence[H3Edge]):
         """
     @property
     def nbytes(self) -> int:
-        """Logical id payload in bytes (``len * 8``).
-
-        Returns
-        -------
-        int
-
-        Raises
-        ------
-        ValueError
-            If ``value`` is not found in ``[start, stop)``.
-        """
+        """Logical id payload in bytes (``len * 8``)."""
     def to_numpy(self) -> npt.NDArray[np.uint64]:
         """Return a read-only ``uint64`` ndarray view of the id column.
 
@@ -15757,8 +15423,7 @@ class H3EdgeArray(Sequence[H3Edge]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> edges = cell.edges
         >>> type(edges.to_numpy()).__name__
         'ndarray'
@@ -15813,8 +15478,7 @@ class H3EdgeArray(Sequence[H3Edge]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> edges = cell.edges
         >>> unique, counts = edges.value_counts()
         >>> counts.tolist()
@@ -15833,8 +15497,7 @@ class H3EdgeArray(Sequence[H3Edge]):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> edges = cell.edges
         >>> codes, unique = edges.factorize()
         >>> len(codes) == len(edges)
@@ -15872,11 +15535,6 @@ class H3EdgeArray(Sequence[H3Edge]):
         Returns
         -------
         int
-
-        Raises
-        ------
-        ValueError
-            If ``value`` is not found in ``[start, stop)``.
         """
     def __sizeof__(self) -> int: ...
     def __repr__(self) -> str: ...
@@ -16029,7 +15687,7 @@ class _Cell:
         """
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — cells are immutable
-        values, so a copy IS the original (like ``tuple``).
+        values, so a copy is the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -16165,7 +15823,7 @@ class H3Vertex:
     __match_args__: Final = ('id',)
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — vertices are immutable
-        values, so a copy IS the original (like ``tuple``).
+        values, so a copy is the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -16259,8 +15917,7 @@ class H3Edge:
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> edge = cell.edge(neighbor)
@@ -16317,7 +15974,7 @@ class H3Edge:
     __match_args__: Final = ('id',)
     def __copy__(self) -> Self:
         """``copy.copy`` returns the object itself — edges are immutable values,
-        so a copy IS the original (like ``tuple``).
+        so a copy is the original (like ``tuple``).
         """
     def __deepcopy__(self, memo: object) -> Self:
         """``copy.deepcopy`` returns the object itself: every field is immutable
@@ -16408,8 +16065,7 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, crs=4326), precision=6)[0]
-        >>> assert cell is not None
+        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
         >>> cell.parent().token
         '9q8yy'
         """
@@ -16437,8 +16093,7 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, crs=4326), precision=6)[0]
-        >>> assert cell is not None
+        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
         >>> len(cell.children())
         32
         """
@@ -16465,8 +16120,7 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, crs=4326), precision=6)[0]
-        >>> assert cell is not None
+        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
         >>> cell.children_count()
         32
         """
@@ -16493,8 +16147,7 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, crs=4326), precision=6)[0]
-        >>> assert cell is not None
+        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
         >>> cell.contains(cell)
         True
         """
@@ -16521,8 +16174,7 @@ class GeohashCell(_Cell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.geohash_cover(gm.Point(-122.4194, 37.7749, crs=4326), precision=6)[0]
-        >>> assert cell is not None
+        >>> cell = gm.GeohashCell(-122.4194, 37.7749, precision=6)
         >>> cell.intersects(cell.parent())
         True
         """
@@ -16617,8 +16269,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> cell.parent(resolution=6).token
         '86283082fffffff'
         """
@@ -16646,8 +16297,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> len(cell.children(resolution=8))
         7
         """
@@ -16682,8 +16332,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cell.is_neighbor(neighbor)
@@ -16713,8 +16362,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> cell.local_ij(cell)
         (160, 88)
         """
@@ -16742,8 +16390,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> cell.cell_from_local_ij(160, 88).token
         '872830828ffffff'
         """
@@ -16771,8 +16418,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> child = cell.children(resolution=8)[0]
         >>> assert child is not None
         >>> child.child_position(7)
@@ -16809,8 +16455,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> cell.children_count(resolution=8)
         7
         """
@@ -16836,8 +16481,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> cell.center_child(resolution=8).token
         '8828308281fffff'
         """
@@ -16870,8 +16514,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> cell.child_at(0, 8).token
         '8828308281fffff'
         """
@@ -16951,8 +16594,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> len(cell.grid_disk(1))
         7
         """
@@ -16982,8 +16624,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> len(cell.grid_ring(1))
         6
         """
@@ -17009,8 +16650,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> neighbor = list(cell.neighbors)[0]
         >>> assert neighbor is not None
         >>> cell.grid_distance(neighbor)
@@ -17044,8 +16684,7 @@ class H3Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-        >>> assert cell is not None
+        >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
         >>> nbr = list(cell.neighbors)[0]
         >>> assert nbr is not None
         >>> len(cell.grid_path(nbr))
@@ -17133,8 +16772,7 @@ class S2Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, crs=4326), level=12)[0]
-        >>> assert cell is not None
+        >>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
         >>> cell.parent(10).token
         '808581'
         """
@@ -17162,8 +16800,7 @@ class S2Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, crs=4326), level=12)[0]
-        >>> assert cell is not None
+        >>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
         >>> len(cell.children(13))
         4
         """
@@ -17190,8 +16827,7 @@ class S2Cell(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, crs=4326), level=12)[0]
-        >>> assert cell is not None
+        >>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
         >>> cell.children_count(13)
         4
         """
@@ -17217,12 +16853,7 @@ class Tile(_NumericCell):
 
     @property
     def zoom(self) -> int:
-        """Zoom level of this tile (``0``-``29``).
-
-        Returns
-        -------
-        int
-        """
+        """Zoom level of this tile (``0``-``29``)."""
     @overload
     def __new__(cls, value: Tile | _IntScalarInput | str, /) -> Tile: ...
     @overload
@@ -17266,10 +16897,6 @@ class Tile(_NumericCell):
             inferred from a positional pair, so lon/lat can't be misread as
             tile coordinates.
 
-        Returns
-        -------
-        Tile
-
         Raises
         ------
         ParseError
@@ -17310,8 +16937,7 @@ class Tile(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, crs=4326), zoom=10)[0]
-        >>> assert cell is not None
+        >>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
         >>> parent = cell.parent()
         >>> assert parent is not None
         >>> str(parent)
@@ -17341,8 +16967,7 @@ class Tile(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, crs=4326), zoom=10)[0]
-        >>> assert cell is not None
+        >>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
         >>> len(cell.children())
         4
         """
@@ -17369,35 +16994,19 @@ class Tile(_NumericCell):
         Examples
         --------
         >>> import gometry as gm
-        >>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, crs=4326), zoom=10)[0]
-        >>> assert cell is not None
+        >>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
         >>> cell.children_count()
         4
         """
     @property
     def x(self) -> int:
-        """Tile column (west to east).
-
-        Returns
-        -------
-        int
-        """
+        """Tile column (west to east)."""
     @property
     def y(self) -> int:
-        """Tile row (north to south).
-
-        Returns
-        -------
-        int
-        """
+        """Tile row (north to south)."""
     @property
     def morton(self) -> int:
-        """The Morton (Z-order) index of ``x``/``y`` within this zoom.
-
-        Returns
-        -------
-        int
-        """
+        """The Morton (Z-order) index of ``x``/``y`` within this zoom."""
 
 @final
 class ValidationReport:
@@ -17408,7 +17017,6 @@ class ValidationReport:
     pinpoints it, ``report.path`` addresses the offending part, and
     ``report.code``/``report.detail`` provide stable machine-readable and
     human-readable issue data.
-    Validation reports describe invalid geometries and their reasons.
     """
     def __new__(cls, _nonconstructible: Never, /) -> Self:
         """Validation reports are returned by ``geom.validate()``."""
@@ -17423,7 +17031,7 @@ class ValidationReport:
         Raises
         ------
         OverflowError
-            If the reported size exceeds Python's ``Py_ssize_t`` range.
+            If the reported size exceeds Python's platform integer range.
         """
     def __repr__(self) -> str:
         """Return the bounded representation of this validation report."""
@@ -17444,56 +17052,27 @@ class ValidationReport:
         """True if self else False"""
     @property
     def is_valid(self) -> bool:
-        """Whether the geometry is valid (also the report's truth value).
-
-        Returns
-        -------
-        bool
-        """
+        """Whether the geometry is valid (also the report's truth value)."""
     @property
     def reason(self) -> str | None:
-        """Human-readable reason for the first validity problem, or ``None``.
-
-        Returns
-        -------
-        str or None
-        """
+        """Human-readable reason for the first validity problem, or ``None``."""
     @property
     def code(self) -> str | None:
-        """Stable machine-readable validity code, or ``None`` for a valid report.
-
-        Returns
-        -------
-        str or None
-        """
+        """Stable machine-readable validity code, or ``None`` for a valid report."""
     @property
     def detail(self) -> str | None:
-        """Detail for the first validity issue, or ``None`` for a valid report.
-
-        Returns
-        -------
-        str or None
-        """
+        """Detail for the first validity issue, or ``None`` for a valid report."""
     @property
     def location(self) -> tuple[float, float] | None:
         """``(x, y)`` location of the first problem, when known.
 
-        For quotient-topology issues, the location is a canonical coordinate of
-        the issue's contact set, chosen deterministically by minimum latitude
-        then longitude.
-
-        Returns
-        -------
-        tuple or None
+        For geographic topology issues, the location is a canonical coordinate
+        of the contact point or overlap, chosen deterministically by minimum
+        latitude then longitude.
         """
     @property
     def path(self) -> str | None:
-        """Structural path to the first problem (e.g. ``'$.shell'``), when known.
-
-        Returns
-        -------
-        str or None
-        """
+        """Structural path to the first problem (e.g. ``'$.shell'``), when known."""
 
 @overload
 def box(
@@ -17987,15 +17566,11 @@ def area(
         Input geometry, array, or iterable materialized as a row-preserving
         array. Missing rows return ``nan``.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic areas use ellipsoidal
+        square meters, projected areas use squared native linear units, and
+        CRS-free areas use squared raw coordinate units. ``'planar'`` uses
+        Cartesian coordinate space (squared angular units on geographic inputs).
+        ``'meters'`` forces square meters and requires a CRS.
 
     Returns
     -------
@@ -18011,7 +17586,7 @@ def area(
 
     See Also
     --------
-    area : CRS-natural property form.
+    Geometry.area : CRS-natural property form.
     length : Length/perimeter with the same ``unit`` override.
 
     Examples
@@ -18045,19 +17620,11 @@ def length(
     For geographic geometries, length and perimeter are measured along edges
     straight in longitude/latitude on the CRS ellipsoid.
 
-    Geographic polygon perimeter removes chart-cut copies only: within one
-    ring, antiparallel coincident arcs at different longitude lifts cancel;
-    on the canonical seam meridian, opposite-interior copies cancel across all
-    rings, including a ring with itself. Same-side seam duplicates, off-seam
-    same-lift retraces, and every other stored overlap remain in the perimeter.
-    This seam convention is tied to the canonical seam: rotating the longitude
-    origin can change which arcs are seam cuts.
-
-    Arc identity uses exact canonical longitudes and admitted latitudes; no
-    tolerance is applied. Between the two seam spellings, the longitude step is
-    degenerate; differing latitudes still trace a meridian arc. An explicit
-    one-period edge between non-seam longitudes follows the full circle. Planar
-    and projected perimeter rules are unchanged.
+    For geographic polygons, artificial cut edges along the antimeridian seam
+    cancel out of the perimeter when opposite sides of the cut meet across the
+    seam (or when a single ring traces the same meridian in opposite directions
+    at wrapped longitudes). Genuine overlapping edges away from the seam remain
+    in the perimeter.
 
     Parameters
     ----------
@@ -18065,15 +17632,11 @@ def length(
         Input geometry, array, or iterable materialized as a row-preserving
         array. Missing rows return ``nan``.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
 
     Returns
     -------
@@ -18089,7 +17652,7 @@ def length(
 
     See Also
     --------
-    length : CRS-natural property form.
+    Geometry.length : CRS-natural property form.
     area : Area with the same ``unit`` override.
 
     Examples
@@ -18123,15 +17686,11 @@ def length_3d(
         Input geometry, array, or iterable materialized as a row-preserving
         array. Missing rows return ``nan``.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
         Geographic CRSs are not supported by 3D Euclidean metrics.
 
     Returns
@@ -18150,7 +17709,7 @@ def length_3d(
 
     See Also
     --------
-    length_3d : CRS-natural property form.
+    Geometry.length_3d : CRS-natural property form.
     length : The 2D sibling, with the same ``unit`` override.
     distance_3d : Pairwise 3D distance under the same metric.
 
@@ -18551,15 +18110,11 @@ def point_between(
     path : {'geodesic', 'rhumb'}, default 'geodesic'
         Route model. Rhumb paths require a geographic CRS and use meters.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
         ``path='rhumb'`` uses meters and does not accept a unit override.
 
     Returns
@@ -19705,15 +19260,11 @@ def distance(
         Route for point operands. Omit for geodesic distance; rhumb distance
         requires ``path='rhumb'`` and a geographic CRS and uses meters.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
 
     Returns
     -------
@@ -19795,15 +19346,11 @@ def distance_3d(
         Scalar and sequence operands broadcast pairwise; sequences must have
         equal length and compatible CRS/epoch frames.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
 
     Returns
     -------
@@ -19892,15 +19439,11 @@ def hausdorff_distance(
         ``1e-9``. Omit it for geographic Hausdorff, which uses a fixed
         radius-scaled algorithmic gap rather than a caller-requested bound.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
 
     Returns
     -------
@@ -19990,15 +19533,11 @@ def frechet_distance(
         tightening the discrete vertex metric toward the continuous
         one. Omitted measures vertices only.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
 
     Returns
     -------
@@ -20115,15 +19654,11 @@ def nearest_points(
         equal length and compatible CRS/epoch frames. Unpack order is point on
         ``left``, then on ``right``.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
 
     Returns
     -------
@@ -20218,8 +19753,8 @@ def shortest_line(
     point-to-point separation uses ellipsoidal geodesics. Shape edges are
     straight in the CRS-native periodic longitude/latitude chart: admitted
     ordinary edges use their shortest periodic step, while an explicitly stored
-    full-period circle edge retains its full turn. See the [CRS guide's
-    polar-ring and full-turn-edge rules](../guide/crs.md#polar-rings-and-full-turn-edges).
+    full-period circle edge retains its full turn. See the [geographic
+    topology guide's polar-ring and full-turn-edge rules](../guide/geographic.md#polar-rings-and-full-turn-edges).
     Filled polygon interiors participate.
 
     The returned line follows the chart-edge model. With the CRS-aware
@@ -20242,15 +19777,11 @@ def shortest_line(
         Scalar and sequence operands broadcast pairwise; sequences must have
         equal length and compatible CRS/epoch frames.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
 
     Returns
     -------
@@ -20438,15 +19969,11 @@ def dwithin(
         applies to every pair; with an array operand, an iterable supplies one
         threshold per result row. Positive infinity is accepted.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
 
     Returns
     -------
@@ -20651,15 +20178,11 @@ def nearest(
         array query. The distance-returning form requires
         ``return_distance=True``.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
     exclusive : bool, default False
         If ``True``, skip candidates structurally equal to the query geometry
         (same exact coordinates) — "the nearest *other* feature".
@@ -20738,15 +20261,11 @@ def join(
         non-negative values and positive infinity are accepted; missing or
         empty rows produce no pairs.
     unit : {'planar', 'meters'}, default None
-        ``None`` (the default) follows the CRS: geographic shape area and length
-        use ellipsoidal chart-edge measures while point distances use geodesics;
-        projected measurements use native linear units, and CRS-free measurements
-        use raw coordinate units (area results square the corresponding unit).
-        ``'planar'`` uses Cartesian coordinate space, with geographic coordinates
-        in their native angular units. ``'meters'`` uses the CRS-aware metric and
-        requires a CRS.
-
-
+        ``None`` (the default) follows the CRS: geographic operations use
+        ellipsoidal meters, projected operations use native linear units, and
+        CRS-free operations use raw coordinate units. ``'planar'`` uses Cartesian
+        coordinate space (angular units on geographic inputs). ``'meters'`` forces
+        meters and requires a CRS.
 
     Returns
     -------
@@ -22951,11 +22470,11 @@ def require(
         with ``crs``. EWKT/EWKB embedded SRID conflicts use this error too.
     InvalidGeometryError
         If the geometry is invalid, or its axes differ from ``axes``.
-        Geographic validity uses exact quotient topology, so longitude aliases
-        and seam cuts do not depend on stored spelling. Out-of-domain latitude
-        is invalid. For quotient-topology issues, the location is a canonical
-        coordinate of the issue's contact set, chosen deterministically by
-        minimum latitude then longitude.
+        Geographic validity evaluates exact geographic topology, so longitude
+        aliases and seam cuts do not depend on stored spelling. Out-of-domain
+        latitude is invalid. For geographic topology issues, the location is a
+        canonical coordinate of the contact point or overlap, chosen
+        deterministically by minimum latitude then longitude.
         Projected and CRS-free geometry remains planar.
 
     See Also
@@ -22977,7 +22496,7 @@ def crs_engine() -> CrsEngineInfo:
     -------
     dict
         Engine metadata. ``paths`` is the effective per-context grid search
-        path configured through :func:`crs_configure`.
+        path configured through ``crs_configure``.
 
     Examples
     --------
@@ -23793,7 +23312,7 @@ def crs_apply(
     tuple
         The transformed columns — ``(x, y)``, ``(x, y, z)``, ``(x, y, t)``
         when T is supplied without Z, or ``(x, y, z, t)``. Scalars in, scalars
-        out; lane inputs return
+        out; sequence or array inputs return
         read-only ``float64`` ``numpy.ndarray`` columns (``np.asarray(column)``
         reads the values directly, ``list(column)`` materializes them).
 
@@ -24341,10 +23860,11 @@ def geohash_cover(
     Raises
     ------
     GeometryError
-        If the geometry, precision, ``cell_rule``, or ``max_cells`` is invalid,
-        or if the returned coverage would exceed ``max_cells``.
+        If the geometry, precision, ``cell_rule``, or ``max_cells`` is invalid.
     InvalidGeometryError
         If the geometry is empty.
+    ResourceLimitError
+        If the returned coverage would exceed ``max_cells``.
 
     Examples
     --------
@@ -24514,11 +24034,12 @@ def tile_cover(
     Raises
     ------
     GeometryError
-        If the geometry, zoom, ``cell_rule``, or ``max_cells`` is invalid, or
-        if the returned coverage would exceed ``max_cells``.
+        If the geometry, zoom, ``cell_rule``, or ``max_cells`` is invalid.
     InvalidGeometryError
         If the geometry is empty or any non-polar latitude is outside the square
         Web Mercator tile grid (±85.05112878 degrees).
+    ResourceLimitError
+        If the returned coverage would exceed ``max_cells``.
 
     Examples
     --------
@@ -24587,9 +24108,9 @@ def tile_cells(
     Examples
     --------
     >>> import gometry as gm
-    >>> tile = gm.Tile(lon=-105.939, lat=35.687, zoom=9)
-    >>> (tile.zoom, tile.x, tile.y)
-    (9, 105, 201)
+    >>> tiles = gm.tile_cells([-105.939, -122.419], [35.687, 37.775], zoom=9)
+    >>> (len(tiles), tiles.token[0])
+    (2, '023103003')
     """
 
 def tile_bounding_cell(
@@ -25125,10 +24646,11 @@ def h3_cover(
     Raises
     ------
     GeometryError
-        If the geometry, depth, or a coverage parameter is invalid, or if
-        the covering would exceed ``max_cells``.
+        If the geometry, resolution, or a coverage parameter is invalid.
     InvalidGeometryError
         If the geometry is empty or coordinates leave the lon/lat domain.
+    ResourceLimitError
+        If the covering would exceed ``max_cells``.
 
     See Also
     --------
@@ -25139,10 +24661,8 @@ def h3_cover(
     >>> import gometry as gm
     >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
     >>> cov = gm.h3_cover(p, resolution=7)
-    >>> cell = cov[0]
-    >>> assert cell is not None
-    >>> (len(cov), cell.token)
-    (1, '872830828ffffff')
+    >>> (len(cov), cov.token)
+    (1, ['872830828ffffff'])
     """
 
 @overload
@@ -25198,9 +24718,7 @@ def h3_cells(
     --------
     >>> import gometry as gm
     >>> cells = gm.h3_cells([-122.4, -122.3], [37.8, 37.7], resolution=7)
-    >>> cell = cells[0]
-    >>> assert cell is not None
-    >>> (len(cells), cell.token)
+    >>> (len(cells), cells.token[0])
     (2, '87283080cffffff')
     """
 
@@ -25371,11 +24889,12 @@ def s2_cover(
     Raises
     ------
     GeometryError
-        If the geometry, level, or a coverage parameter is invalid, if fixed
-        and non-default adaptive controls are combined, or if the cover exceeds
-        ``max_cells``.
+        If the geometry, level, or a coverage parameter is invalid, or if fixed
+        and non-default adaptive controls are combined.
     InvalidGeometryError
         If a scalar geometry is empty or coordinates leave the lon/lat domain.
+    ResourceLimitError
+        If the cover exceeds ``max_cells``.
 
     See Also
     --------
@@ -25386,10 +24905,8 @@ def s2_cover(
     >>> import gometry as gm
     >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
     >>> cov = gm.s2_cover(p, level=12)
-    >>> cell = cov[0]
-    >>> assert cell is not None
-    >>> (len(cov), cell.token)
-    (1, '8085809')
+    >>> (len(cov), cov.token)
+    (1, ['8085809'])
     """
 
 @overload

@@ -7,18 +7,15 @@ longitude/latitude edges on the CRS ellipsoid; point-to-point distances use
 ellipsoidal geodesics. Projected measures use native linear units by default,
 and ``unit='meters'`` forces SI when you need it.
 
-The top-level namespace holds geometry classes (`Point`, `Polygon`, `box`,
-...), binary predicates and overlays (`gm.intersects`, `gm.union`, ...),
-`gm.distance(a, b)`, measure overrides (`gm.area` / `gm.length`, with optional
-`unit=`), and unary work on `Geometry` / `GeometryArray` (`geom.area`,
-`geom.buffer`, `geom.to_crs`, ...).
-Specialized functions use searchable family prefixes: ``crs_*`` for coordinate
-reference systems; ``h3_*``, ``s2_*``, ``geohash_*``, and ``tile_*`` for grids;
-and codec-specific ``pluscode_*`` / ``osm_shortlink_*`` names for point codes.
-Facts are properties, unary geometry work lives on ``Geometry``/``GeometryArray``,
-binary relationships are free functions, and grid factories return
-``CellArray``/``ListArray``; source geometry remains caller-owned, and exact
-membership uses free predicates.
+The top-level namespace holds geometry classes (``Point``, ``Polygon``,
+``box``, ...), binary predicates and overlays (``gm.intersects``, ``gm.union``,
+...), ``gm.distance(a, b)``, and measure overrides (``gm.area`` / ``gm.length``,
+with optional ``unit=``). Facts are properties, and unary operations live on
+``Geometry`` and ``GeometryArray`` (``geom.area``, ``geom.buffer``,
+``geom.to_crs``, ...). Specialized families use searchable prefixes: ``crs_*``
+for coordinate reference systems; ``h3_*``, ``s2_*``, ``geohash_*``, and
+``tile_*`` for grids (returning ``CellArray`` / ``ListArray``); and
+``pluscode_*`` / ``osm_shortlink_*`` for point codes.
 
 Examples
 --------

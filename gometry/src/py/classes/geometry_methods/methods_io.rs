@@ -136,10 +136,6 @@ impl PyGeometry {
     /// kwargs : mapping, optional
     ///     Additional options forwarded to ``pyarrow.parquet.write_table``.
     ///
-    /// Returns
-    /// -------
-    /// None
-    ///
     /// Raises
     /// ------
     /// GeometryError
@@ -393,7 +389,7 @@ impl PyGeometry {
     /// Raises
     /// ------
     /// OverflowError
-    ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
+    ///     If the reported size exceeds Python's platform integer range.
     pub fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<isize> {
         python_sizeof(
             slf.py(),

@@ -61,9 +61,7 @@ pub(super) fn parse_h3_grid_k(value: &Bound<'_, PyAny>) -> PyResult<u32> {
 /// --------
 /// >>> import gometry as gm
 /// >>> cells = gm.h3_cells([-122.4, -122.3], [37.8, 37.7], resolution=7)
-/// >>> cell = cells[0]
-/// >>> assert cell is not None
-/// >>> (len(cells), cell.token)
+/// >>> (len(cells), cells.token[0])
 /// (2, '87283080cffffff')
 #[pyfunction]
 #[pyo3(
@@ -299,10 +297,11 @@ pub(in crate::py::cells) fn h3_cell_index(cell: &Bound<'_, PyAny>) -> PyResult<C
 /// Raises
 /// ------
 /// GeometryError
-///     If the geometry, depth, or a coverage parameter is invalid, or if
-///     the covering would exceed ``max_cells``.
+///     If the geometry, resolution, or a coverage parameter is invalid.
 /// InvalidGeometryError
 ///     If the geometry is empty or coordinates leave the lon/lat domain.
+/// ResourceLimitError
+///     If the covering would exceed ``max_cells``.
 ///
 /// See Also
 /// --------
@@ -313,10 +312,8 @@ pub(in crate::py::cells) fn h3_cell_index(cell: &Bound<'_, PyAny>) -> PyResult<C
 /// >>> import gometry as gm
 /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
 /// >>> cov = gm.h3_cover(p, resolution=7)
-/// >>> cell = cov[0]
-/// >>> assert cell is not None
-/// >>> (len(cov), cell.token)
-/// (1, '872830828ffffff')
+/// >>> (len(cov), cov.token)
+/// (1, ['872830828ffffff'])
 #[pyfunction]
 #[pyo3(
     signature = (geom, resolution, *, cell_rule = CellRule::Overlap, max_cells = crate::grid::GRID_MAX_CELLS),

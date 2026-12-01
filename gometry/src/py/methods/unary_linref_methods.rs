@@ -97,7 +97,8 @@ normalized : bool, default False
     under the selected metric. Changing ``unit`` can change their positions.
     Invalid with ``basis='m'``.
 
-", unit_parameter_doc!(), r"    Available only with ``basis='distance'``; invalid with
+", unit_parameter_doc!(), r"
+    Available only with ``basis='distance'``; invalid with
     ``basis='m'``.");
     tail: r"
 Raises
@@ -158,7 +159,8 @@ normalized : bool, default False
     Interpret distance-basis positions as fractions of the route length under
     the selected metric. Changing ``unit`` can change the cut points. Invalid
     with ``basis='m'``.
-", unit_parameter_doc!(), r"    Available only with ``basis='distance'``; invalid with
+", unit_parameter_doc!(), r"
+    Available only with ``basis='distance'``; invalid with
     ``basis='m'``.");
     scalar: r"
 
@@ -306,7 +308,8 @@ normalized : bool, default False
     Changing ``unit`` can change the nearest projection and returned fraction.
     Invalid with ``basis='m'``.
 
-", unit_parameter_doc!(), r"    Available only with ``basis='distance'``; invalid with
+", unit_parameter_doc!(), r"
+    Available only with ``basis='distance'``; invalid with
     ``basis='m'``.");
     scalar: r"
 

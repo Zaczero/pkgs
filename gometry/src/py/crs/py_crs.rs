@@ -218,11 +218,10 @@ impl PyCrs {
 
 #[pymethods]
 impl PyCrs {
-    /// ``sys.getsizeof`` support: Python's allocation base plus owned Rust-side CRS text
-    /// retained by this object. This includes the stored CRS definition when it
-    /// spills out of `SmolStr` inline storage and any heap strings/vectors in
-    /// the lazily cached `CrsInfo`. Opaque PROJ process-global caches are not
-    /// owned by the Python object and are not counted.
+    /// ``sys.getsizeof`` support: Python's allocation base plus owned CRS
+    /// definition text and cached metadata retained by this object.
+    /// Process-global PROJ caches are not owned by the Python object and are
+    /// not counted.
     fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<isize> {
         python_sizeof(slf.py(), slf.as_any(), slf.borrow().retained_heap_bytes())
     }

@@ -48,8 +48,8 @@ fn shortest_line_array_output(
 /// point-to-point separation uses ellipsoidal geodesics. Shape edges are
 /// straight in the CRS-native periodic longitude/latitude chart: admitted
 /// ordinary edges use their shortest periodic step, while an explicitly stored
-/// full-period circle edge retains its full turn. See the [CRS guide's
-/// polar-ring and full-turn-edge rules](../guide/crs.md#polar-rings-and-full-turn-edges).
+/// full-period circle edge retains its full turn. See the [geographic
+/// topology guide's polar-ring and full-turn-edge rules](../guide/geographic.md#polar-rings-and-full-turn-edges).
 /// Filled polygon interiors participate.
 ///
 /// The returned line follows the chart-edge model. With the CRS-aware

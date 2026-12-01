@@ -7,7 +7,7 @@ use crate::py::crs::{
 /// -------
 /// dict
 ///     Engine metadata. ``paths`` is the effective per-context grid search
-///     path configured through :func:`crs_configure`.
+///     path configured through ``crs_configure``.
 ///
 /// Examples
 /// --------

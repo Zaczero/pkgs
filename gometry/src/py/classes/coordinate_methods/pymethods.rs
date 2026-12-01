@@ -43,7 +43,7 @@ impl PyCoordinates {
     }
 
     /// ``sys.getsizeof`` support: Python's allocation base plus the logical
-    /// Rust-side coordinate heap retained by this view (ordinate payload and
+    /// native coordinate heap retained by this view (ordinate payload and
     /// structural row metadata for array-backed views). Shared backing buffers
     /// are estimated from the visible view, not the full parent allocation.
     /// Parent geometry/array sidecars (prepared caches, coverage membership,
@@ -52,7 +52,7 @@ impl PyCoordinates {
     /// Raises
     /// ------
     /// OverflowError
-    ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
+    ///     If the reported size exceeds Python's platform integer range.
     pub fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<isize> {
         python_sizeof(
             slf.py(),

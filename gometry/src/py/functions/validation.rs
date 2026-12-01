@@ -61,11 +61,11 @@ use crate::{
 ///     with ``crs``. EWKT/EWKB embedded SRID conflicts use this error too.
 /// InvalidGeometryError
 ///     If the geometry is invalid, or its axes differ from ``axes``.
-///     Geographic validity uses exact quotient topology, so longitude aliases
-///     and seam cuts do not depend on stored spelling. Out-of-domain latitude
-///     is invalid. For quotient-topology issues, the location is a canonical
-///     coordinate of the issue's contact set, chosen deterministically by
-///     minimum latitude then longitude.
+///     Geographic validity evaluates exact geographic topology, so longitude
+///     aliases and seam cuts do not depend on stored spelling. Out-of-domain
+///     latitude is invalid. For geographic topology issues, the location is a
+///     canonical coordinate of the contact point or overlap, chosen
+///     deterministically by minimum latitude then longitude.
 ///     Projected and CRS-free geometry remains planar.
 ///
 /// See Also
@@ -397,7 +397,6 @@ fn parse_require_input(geom: &Bound<'_, PyAny>, fallback: Option<&Crs>) -> PyRes
 /// pinpoints it, ``report.path`` addresses the offending part, and
 /// ``report.code``/``report.detail`` provide stable machine-readable and
 /// human-readable issue data.
-/// Validation reports describe invalid geometries and their reasons.
 #[pyclass(name = "ValidationReport", module = "gometry", frozen, immutable_type)]
 #[derive(Clone, Debug)]
 pub struct PyValidationReport {
@@ -446,40 +445,24 @@ impl PyValidationReport {
     }
 
     /// Whether the geometry is valid (also the report's truth value).
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     pub const fn is_valid(&self) -> bool {
         self.issue.is_none()
     }
 
     /// Human-readable reason for the first validity problem, or ``None``.
-    ///
-    /// Returns
-    /// -------
-    /// str or None
     #[getter]
     pub fn reason(&self) -> Option<String> {
         self.issue.as_ref().map(|issue| issue.detail.clone())
     }
 
     /// Stable machine-readable validity code, or ``None`` for a valid report.
-    ///
-    /// Returns
-    /// -------
-    /// str or None
     #[getter]
     pub fn code(&self) -> Option<&'static str> {
         self.issue.as_ref().map(|issue| issue.code)
     }
 
     /// Detail for the first validity issue, or ``None`` for a valid report.
-    ///
-    /// Returns
-    /// -------
-    /// str or None
     #[getter]
     pub fn detail(&self) -> Option<String> {
         self.issue.as_ref().map(|issue| issue.detail.clone())
@@ -487,13 +470,9 @@ impl PyValidationReport {
 
     /// ``(x, y)`` location of the first problem, when known.
     ///
-    /// For quotient-topology issues, the location is a canonical coordinate of
-    /// the issue's contact set, chosen deterministically by minimum latitude
-    /// then longitude.
-    ///
-    /// Returns
-    /// -------
-    /// tuple or None
+    /// For geographic topology issues, the location is a canonical coordinate
+    /// of the contact point or overlap, chosen deterministically by minimum
+    /// latitude then longitude.
     #[getter]
     pub fn location(&self) -> Option<(f64, f64)> {
         self.issue
@@ -503,10 +482,6 @@ impl PyValidationReport {
     }
 
     /// Structural path to the first problem (e.g. ``'$.shell'``), when known.
-    ///
-    /// Returns
-    /// -------
-    /// str or None
     #[getter]
     pub fn path(&self) -> Option<String> {
         self.issue.as_ref().and_then(|issue| issue.path.clone())
@@ -518,7 +493,7 @@ impl PyValidationReport {
     /// Raises
     /// ------
     /// OverflowError
-    ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
+    ///     If the reported size exceeds Python's platform integer range.
     pub fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<isize> {
         python_sizeof(slf.py(), slf.as_any(), slf.borrow().heap_bytes())
     }

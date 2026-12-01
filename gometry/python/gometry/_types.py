@@ -7,10 +7,9 @@ and is imported here eagerly for precise ``ndarray`` spellings
 (``BoolArray`` / ``Float64Array``).
 
 Do not redeclare these types elsewhere. Public users receive them through
-precise signatures rather than a separate annotation catalog. Public
-re-exports from this module are the cross-grid protocols ``Cell`` and
-plus the structured result records ``Extremes``, ``Features``,
-and ``PolygonizeResult``.
+precise signatures rather than a separate annotation catalog. Public re-exports from this module are the cross-grid protocol ``Cell``,
+the single-feature record ``Feature``, and the structured result records
+``Extremes``, ``Features``, and ``PolygonizeResult``.
 """
 
 # Features must remain explicitly unhashable; mypy needs a narrow assignment
@@ -2006,7 +2005,8 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
     ) -> PolarsDataFrame:
         """Export aligned geometries, properties, and IDs as a Polars DataFrame.
 
-        Geometry columns are encoded as binary WKB/EWKB via :func:`to_polars`.
+        Geometry columns are encoded as binary WKB/EWKB via
+        ``GeometryArray.to_polars``.
 
         Parameters
         ----------
@@ -2138,11 +2138,6 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             Geometry encoding.
         **kwargs
             Additional options passed to the Parquet writer.
-
-        Returns
-        -------
-        None
-            The output is written to the supplied destination.
 
         Raises
         ------

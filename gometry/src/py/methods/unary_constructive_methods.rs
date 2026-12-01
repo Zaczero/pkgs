@@ -154,7 +154,7 @@ Examples
 method_doc! {
     doc_concave_hull;
     pre: r"Compute the concave hull of the geometry. CRS-aware via local projection
-(approximate) and does NOT auto-split antimeridian-crossing geographic input;
+(approximate) and does not auto-split antimeridian-crossing geographic input;
 call ``split_antimeridian`` first. Uses gometry's chi-shape kernel: Delaunay
 boundary triangles are peeled from longest edge to shortest. The geometric XY
 hull is independent of input point order. Hull vertices are copies of input
@@ -958,7 +958,7 @@ linework falls back to vertices, like centroid.
 
 An integer ``seed`` reproduces
 the same points for the same input and measure. Array rows draw distinct streams derived
-from ``seed`` and the row index, and a scalar geometry IS row 0 — so
+from ``seed`` and the row index, and a scalar geometry is row 0 — so
 ``arr.sample_points(n, seed=s)[0]`` and
 ``arr[0].sample_points(n, seed=s)`` agree.
 

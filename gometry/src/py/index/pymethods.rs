@@ -440,15 +440,15 @@ impl PySpatialIndex {
         )
     }
 
-    /// `sys.getsizeof` support: Python's allocation base plus the retained Rust-side
-    /// index payload — packed or boxed row geometry coordinates, the immutable
-    /// STR tree, overflow STR runs, and frame metadata. Shared buffers are
-    /// reported as this index's logical retained footprint.
+    /// ``sys.getsizeof`` support: Python's allocation base plus the retained
+    /// native index payload — row geometry coordinates, the immutable STR
+    /// tree, overflow runs, and frame metadata. Shared buffers are reported as
+    /// this index's logical retained footprint.
     ///
     /// Raises
     /// ------
     /// OverflowError
-    ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
+    ///     If the reported size exceeds Python's platform integer range.
     pub(crate) fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<isize> {
         let index = slf.borrow();
         let native = &*index;

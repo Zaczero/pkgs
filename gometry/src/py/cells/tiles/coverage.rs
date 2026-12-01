@@ -63,11 +63,12 @@ impl RectCoverSpec for TileCoverSpec {
 /// Raises
 /// ------
 /// GeometryError
-///     If the geometry, zoom, ``cell_rule``, or ``max_cells`` is invalid, or
-///     if the returned coverage would exceed ``max_cells``.
+///     If the geometry, zoom, ``cell_rule``, or ``max_cells`` is invalid.
 /// InvalidGeometryError
 ///     If the geometry is empty or any non-polar latitude is outside the square
 ///     Web Mercator tile grid (±85.05112878 degrees).
+/// ResourceLimitError
+///     If the returned coverage would exceed ``max_cells``.
 ///
 /// Examples
 /// --------

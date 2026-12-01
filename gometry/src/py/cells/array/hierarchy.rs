@@ -377,9 +377,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> children = gm.CellArray([cell]).children(8)[0]
     /// >>> assert children is not None
     /// >>> len(children)
@@ -464,9 +462,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> neighbor = list(cell.neighbors)[0]
     /// >>> assert neighbor is not None
     /// >>> cells = gm.CellArray([cell, neighbor])
@@ -534,9 +530,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> neighbor = list(cell.neighbors)[0]
     /// >>> assert neighbor is not None
     /// >>> cells = gm.CellArray([cell, neighbor])
@@ -723,9 +717,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> neighbor = list(cell.neighbors)[0]
     /// >>> assert neighbor is not None
     /// >>> gm.CellArray([cell, neighbor]).contains(cell).tolist()
@@ -758,9 +750,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> neighbor = list(cell.neighbors)[0]
     /// >>> assert neighbor is not None
     /// >>> gm.CellArray([cell, neighbor]).intersects(cell).tolist()
@@ -823,9 +813,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> neighbor = list(cell.neighbors)[0]
     /// >>> assert neighbor is not None
     /// >>> cells = gm.CellArray([cell, neighbor])
@@ -931,9 +919,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> len(gm.CellArray([cell]).uncompact(8))
     /// 7
     #[pyo3(signature = (depth, /), text_signature = "($self, depth, /)")]

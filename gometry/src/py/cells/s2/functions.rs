@@ -320,11 +320,12 @@ impl GridDissolver for S2Dissolver {
 /// Raises
 /// ------
 /// GeometryError
-///     If the geometry, level, or a coverage parameter is invalid, if fixed
-///     and non-default adaptive controls are combined, or if the cover exceeds
-///     ``max_cells``.
+///     If the geometry, level, or a coverage parameter is invalid, or if fixed
+///     and non-default adaptive controls are combined.
 /// InvalidGeometryError
 ///     If a scalar geometry is empty or coordinates leave the lon/lat domain.
+/// ResourceLimitError
+///     If the cover exceeds ``max_cells``.
 ///
 /// See Also
 /// --------
@@ -335,10 +336,8 @@ impl GridDissolver for S2Dissolver {
 /// >>> import gometry as gm
 /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
 /// >>> cov = gm.s2_cover(p, level=12)
-/// >>> cell = cov[0]
-/// >>> assert cell is not None
-/// >>> (len(cov), cell.token)
-/// (1, '8085809')
+/// >>> (len(cov), cov.token)
+/// (1, ['8085809'])
 #[pyfunction]
 #[pyo3(
     signature = (geom, level = None, *, target_cells = 8, min_level = None, max_level = None, level_mod = 1, cell_rule = CellRule::Overlap, max_cells = Some(1_000_000)),

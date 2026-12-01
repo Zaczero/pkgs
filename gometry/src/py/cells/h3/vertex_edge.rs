@@ -253,8 +253,7 @@ impl PyH3Edge {
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-/// >>> assert cell is not None
+/// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
 /// >>> neighbor = list(cell.neighbors)[0]
 /// >>> assert neighbor is not None
 /// >>> edge = cell.edge(neighbor)

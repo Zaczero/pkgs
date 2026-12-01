@@ -21,7 +21,7 @@ def from_pandas(series: pd.Series) -> GeometryArray[Geometry | None]:
     WKB buffers, GeoJSON mappings, and ``__geo_interface__`` rows; pandas
     missing values become missing geometry rows. A Series backed by
     ``pd.ArrowDtype`` imports its GeoArrow extension column through
-    :func:`gometry.from_arrow`, preserving Arrow chunks and geometry metadata.
+    ``from_arrow``, preserving Arrow chunks and geometry metadata.
 
     Parameters
     ----------
@@ -33,6 +33,7 @@ def from_pandas(series: pd.Series) -> GeometryArray[Geometry | None]:
     Returns
     -------
     GeometryArray
+        Imported geometries, with pandas nulls mapped to missing rows.
 
     Raises
     ------

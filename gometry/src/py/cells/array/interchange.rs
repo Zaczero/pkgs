@@ -385,9 +385,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> type(gm.CellArray([cell]).to_numpy()).__name__
     /// 'ndarray'
     fn to_numpy(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {

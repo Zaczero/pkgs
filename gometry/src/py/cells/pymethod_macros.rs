@@ -339,7 +339,7 @@ macro_rules! grid_cell_common_pymethods {
             }
 
             /// ``copy.copy`` returns the object itself — cells are immutable
-            /// values, so a copy IS the original (like ``tuple``).
+            /// values, so a copy is the original (like ``tuple``).
             fn __copy__(slf: &Bound<'_, Self>) -> Py<Self> {
                 slf.clone().unbind()
             }

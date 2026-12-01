@@ -123,10 +123,6 @@ impl PyTile {
     ///     inferred from a positional pair, so lon/lat can't be misread as
     ///     tile coordinates.
     ///
-    /// Returns
-    /// -------
-    /// Tile
-    ///
     /// Raises
     /// ------
     /// ParseError
@@ -160,10 +156,6 @@ impl PyTile {
     }
 
     /// Zoom level of this tile (``0``-``29``).
-    ///
-    /// Returns
-    /// -------
-    /// int
     #[getter]
     #[expect(
         clippy::trivially_copy_pass_by_ref,
@@ -175,10 +167,6 @@ impl PyTile {
 
     /// The packed 64-bit tile id: zoom in the top bits, Morton-interleaved
     /// ``x``/``y`` below — sorted ids group spatial neighbors.
-    ///
-    /// Returns
-    /// -------
-    /// int
     #[getter]
     #[expect(
         clippy::trivially_copy_pass_by_ref,
@@ -189,10 +177,6 @@ impl PyTile {
     }
 
     /// The Bing quadkey (one base-4 digit per zoom; empty at ``z0``).
-    ///
-    /// Returns
-    /// -------
-    /// str
     #[getter]
     #[expect(
         clippy::trivially_copy_pass_by_ref,
@@ -203,10 +187,6 @@ impl PyTile {
     }
 
     /// Tile column (west to east).
-    ///
-    /// Returns
-    /// -------
-    /// int
     #[getter]
     #[expect(
         clippy::trivially_copy_pass_by_ref,
@@ -217,10 +197,6 @@ impl PyTile {
     }
 
     /// Tile row (north to south).
-    ///
-    /// Returns
-    /// -------
-    /// int
     #[getter]
     #[expect(
         clippy::trivially_copy_pass_by_ref,
@@ -231,10 +207,6 @@ impl PyTile {
     }
 
     /// The Morton (Z-order) index of ``x``/``y`` within this zoom.
-    ///
-    /// Returns
-    /// -------
-    /// int
     #[getter]
     #[expect(
         clippy::trivially_copy_pass_by_ref,
@@ -262,36 +234,31 @@ grid_cell_common_pymethods! {
         descendant_count_doc: "The exact descendant count.",
         parse_error_doc: "If an id or token is not a valid cell.",
         example_parent: r">>> import gometry as gm
->>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, crs=4326), zoom=10)[0]
->>> assert cell is not None
+>>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
 >>> parent = cell.parent()
 >>> assert parent is not None
 >>> str(parent)
 '023010203'
 ",
         example_children: r">>> import gometry as gm
->>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, crs=4326), zoom=10)[0]
->>> assert cell is not None
+>>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
 >>> len(cell.children())
 4
 ",
         example_children_count: r">>> import gometry as gm
->>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, crs=4326), zoom=10)[0]
->>> assert cell is not None
+>>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
 >>> cell.children_count()
 4
 ",
         example_contains: r">>> import gometry as gm
->>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, crs=4326), zoom=10)[0]
->>> assert cell is not None
+>>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
 >>> child = cell.children()[0]
 >>> assert child is not None
 >>> cell.contains(child)
 True
 ",
         example_intersects: r">>> import gometry as gm
->>> cell = gm.tile_cover(gm.Point(-122.4194, 37.7749, crs=4326), zoom=10)[0]
->>> assert cell is not None
+>>> cell = gm.Tile(-122.4194, 37.7749, zoom=10)
 >>> parent = cell.parent()
 >>> assert parent is not None
 >>> cell.intersects(parent)

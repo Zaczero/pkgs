@@ -310,7 +310,7 @@ pub(crate) fn crs_transform(
 /// tuple
 ///     The transformed columns — ``(x, y)``, ``(x, y, z)``, ``(x, y, t)``
 ///     when T is supplied without Z, or ``(x, y, z, t)``. Scalars in, scalars
-///     out; lane inputs return
+///     out; sequence or array inputs return
 ///     read-only ``float64`` ``numpy.ndarray`` columns (``np.asarray(column)``
 ///     reads the values directly, ``list(column)`` materializes them).
 ///

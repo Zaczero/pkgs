@@ -30,7 +30,7 @@ def _crs_to_geopandas(crs: object | None) -> str | None:
 
 @overload
 def from_geopandas(
-    geoseries_or_gdf: gpd.GeoSeries,
+    data: gpd.GeoSeries,
     *,
     geometry: None = None,
     id_column: EllipsisType | None = ...,
@@ -39,7 +39,7 @@ def from_geopandas(
 
 @overload
 def from_geopandas(
-    geoseries_or_gdf: gpd.GeoDataFrame,
+    data: gpd.GeoDataFrame,
     *,
     geometry: str | None = None,
     id_column: str | EllipsisType | None = ...,
@@ -47,7 +47,7 @@ def from_geopandas(
 
 
 def from_geopandas(
-    geoseries_or_gdf: gpd.GeoSeries | gpd.GeoDataFrame,
+    data: gpd.GeoSeries | gpd.GeoDataFrame,
     *,
     geometry: str | None = None,
     id_column: str | EllipsisType | None = ...,
@@ -56,7 +56,7 @@ def from_geopandas(
 
     Parameters
     ----------
-    geoseries_or_gdf : GeoSeries or GeoDataFrame
+    data : GeoSeries or GeoDataFrame
         The geometry series or feature table to snapshot.
     geometry : str, optional
         Active geometry column in a GeoDataFrame. Defaults to its active column.
@@ -90,18 +90,18 @@ def from_geopandas(
             f'geopandas interop requires geopandas; {_GEOPANDAS_INSTALL}',
         ) from error
 
-    if isinstance(geoseries_or_gdf, gpd.GeoSeries):
+    if isinstance(data, gpd.GeoSeries):
         if geometry is not None or (id_column is not None and id_column is not ...):
             raise TypeError('geometry and id_column require a GeoDataFrame')
-        return _from_geoseries(geoseries_or_gdf)
-    if not isinstance(geoseries_or_gdf, gpd.GeoDataFrame):
+        return _from_geoseries(data)
+    if not isinstance(data, gpd.GeoDataFrame):
         raise TypeError(
             'expected geopandas.GeoSeries or geopandas.GeoDataFrame, '
-            f'got {type(geoseries_or_gdf).__name__}; use from_pandas for a '
+            f'got {type(data).__name__}; use from_pandas for a '
             'pandas Series'
         )
 
-    frame = geoseries_or_gdf
+    frame = data
     if id_column is ...:
         id_column = frame.attrs.get('gometry:feature_id')
     names = list(frame.columns)
@@ -183,18 +183,16 @@ def _dataframe_values(series: Any) -> Any:
 
 @overload
 def to_geopandas(
-    geometry_array: GeometryArray[Geometry | None], *, drop_epoch: bool = False
+    values: GeometryArray[Geometry | None], *, drop_epoch: bool = False
 ) -> gpd.GeoSeries: ...
 
 
 @overload
-def to_geopandas(
-    geometry_array: Features, *, drop_epoch: bool = False
-) -> gpd.GeoDataFrame: ...
+def to_geopandas(values: Features, *, drop_epoch: bool = False) -> gpd.GeoDataFrame: ...
 
 
 def to_geopandas(
-    geometry_array: GeometryArray[Geometry | None] | Features,
+    values: GeometryArray[Geometry | None] | Features,
     *,
     drop_epoch: bool = False,
 ) -> gpd.GeoSeries | gpd.GeoDataFrame:
@@ -202,7 +200,7 @@ def to_geopandas(
 
     Parameters
     ----------
-    geometry_array : GeometryArray or Features
+    values : GeometryArray or Features
         Source geometries or aligned features.
     drop_epoch : bool, default False
         Allow encoding an epoch-bearing array even though Shapely/geopandas
@@ -235,23 +233,23 @@ def to_geopandas(
     from gometry._lib import _ArrowColumn
     from gometry._types import Features
 
-    if isinstance(geometry_array, Features):
+    if isinstance(values, Features):
         from gometry._feature_arrow import _property_columns
 
-        features = geometry_array
+        features = values
         geometry_name = features._geometry_column or 'geometry'
         columns = _property_columns(features)
         if geometry_name in columns:
             raise GeometryError(
                 f'geometry column {geometry_name!r} conflicts with a property'
             )
-        for name, values in columns.items():
-            if isinstance(values, GeometryArray):
-                columns[name] = to_geopandas(values, drop_epoch=drop_epoch)
-            elif isinstance(values, _ArrowColumn):
+        for name, column_values in columns.items():
+            if isinstance(column_values, GeometryArray):
+                columns[name] = to_geopandas(column_values, drop_epoch=drop_epoch)
+            elif isinstance(column_values, _ArrowColumn):
                 import pandas as pd
 
-                columns[name] = pd.Series(list(values), dtype=object)
+                columns[name] = pd.Series(list(column_values), dtype=object)
         if features._id_column is not None:
             if features._id_column in columns or features._id_column == geometry_name:
                 raise GeometryError('feature ID column conflicts with another column')
@@ -268,11 +266,11 @@ def to_geopandas(
 
     from shapely import from_wkb
 
-    if geometry_array.epoch is not None and not drop_epoch:
+    if values.epoch is not None and not drop_epoch:
         raise GeometryError(
             'to_geopandas cannot encode coordinate epoch metadata in WKB; '
             'pass drop_epoch=True to acknowledge the loss'
         )
     # One vectorized shapely decode of the batched WKB beats a per-blob loop.
-    geoms = from_wkb(geometry_array.to_wkb(drop_epoch=drop_epoch))
-    return gpd.GeoSeries(geoms, crs=_crs_to_geopandas(geometry_array.crs))
+    geoms = from_wkb(values.to_wkb(drop_epoch=drop_epoch))
+    return gpd.GeoSeries(geoms, crs=_crs_to_geopandas(values.crs))

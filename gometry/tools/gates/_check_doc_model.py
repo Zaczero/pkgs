@@ -1633,6 +1633,18 @@ def collect_errors() -> list[str]:
     errors.extend(_scalar_array_return_errors(subjects, stub_tree))
     errors.extend(_doc_type_expression_errors(subjects))
     python_root = ROOT / 'python'
+    import builtins
+
+    known_exceptions = {
+        name
+        for name, obj in vars(builtins).items()
+        if isinstance(obj, type) and issubclass(obj, BaseException)
+    }
+    for name in gm.__all__:
+        obj = getattr(gm, name, None)
+        if isinstance(obj, type) and issubclass(obj, BaseException):
+            known_exceptions.add(name)
+            known_exceptions.add(f'gometry.{name}')
     for subject in subjects:
         source_path = Path(subject.source.path).resolve()
         if not source_path.is_relative_to(python_root):
@@ -1645,7 +1657,10 @@ def collect_errors() -> list[str]:
             continue
         errors.extend(
             f'{source_path}:{subject.source.line}: {error}'
-            for error in check_doc_subject(subject)
+            for error in check_doc_subject(
+                subject,
+                known_exceptions=known_exceptions,
+            )
         )
     if not isinstance(lib, griffe.Module):
         return ['transformed model has no gometry._lib module']

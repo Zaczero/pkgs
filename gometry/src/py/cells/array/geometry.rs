@@ -115,7 +115,7 @@ impl PyCellArray {
     /// Dissolve this cell set into one WGS 84 longitude/latitude outline.
     /// Missing rows are skipped; this is a set operation over present cells.
     /// A seam-crossing outline preserves support on both sides of ±180° rather
-    /// than filling through the map's middle; its chart-cut edge is not part of
+    /// than filling through the map's middle; the seam cut is not part of
     /// the represented cell boundary.
     ///
     /// Returns
@@ -125,9 +125,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> gm.CellArray([cell]).to_polygon().geometry_type
     /// 'Polygon'
     fn to_polygon(&self, py: Python<'_>) -> PyResult<crate::Typed> {

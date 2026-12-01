@@ -54,9 +54,9 @@ use crate::py::errors::InvalidGeometryError;
 /// Examples
 /// --------
 /// >>> import gometry as gm
-/// >>> tile = gm.Tile(lon=-105.939, lat=35.687, zoom=9)
-/// >>> (tile.zoom, tile.x, tile.y)
-/// (9, 105, 201)
+/// >>> tiles = gm.tile_cells([-105.939, -122.419], [35.687, 37.775], zoom=9)
+/// >>> (len(tiles), tiles.token[0])
+/// (2, '023103003')
 #[pyfunction]
 #[pyo3(
     signature = (values, lat = None, *, zoom),

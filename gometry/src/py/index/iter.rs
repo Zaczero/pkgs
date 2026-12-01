@@ -38,7 +38,7 @@ impl PySpatialIndexIter {
     /// Raises
     /// ------
     /// OverflowError
-    ///     If the reported size exceeds Python's ``Py_ssize_t`` range.
+    ///     If the reported size exceeds Python's platform integer range.
     fn __sizeof__(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<isize> {
         let iterator = slf.try_borrow()?;
         let source = iterator.source.try_borrow(py)?;

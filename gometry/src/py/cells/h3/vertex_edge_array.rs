@@ -376,15 +376,6 @@ macro_rules! h3_index_array_common {
             }
 
             /// Logical id payload in bytes (``len * 8``).
-            ///
-            /// Returns
-            /// -------
-            /// int
-            ///
-            /// Raises
-            /// ------
-            /// ValueError
-            ///     If ``value`` is not found in ``[start, stop)``.
             #[getter]
             fn nbytes(&self) -> usize {
                 // ID and gather vector allocations bound the logical length.
@@ -396,11 +387,6 @@ macro_rules! h3_index_array_common {
             /// Returns
             /// -------
             /// int
-            ///
-            /// Raises
-            /// ------
-            /// ValueError
-            ///     If ``value`` is not found in ``[start, stop)``.
             fn __len__(&self) -> usize {
                 self.len()
             }
@@ -563,11 +549,6 @@ macro_rules! h3_index_array_common {
             /// Returns
             /// -------
             /// int
-            ///
-            /// Raises
-            /// ------
-            /// ValueError
-            ///     If ``value`` is not found in ``[start, stop)``.
             fn count(&self, value: &Bound<'_, PyAny>) -> PyResult<usize> {
                 let Some(needle) = membership_id(value, $parse)?.map(u64::from) else {
                     return Ok(0);
@@ -590,8 +571,7 @@ macro_rules! h3_index_array_common {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> edges = cell.edges
     /// >>> unique, counts = edges.value_counts()
     /// >>> counts.tolist()
@@ -628,8 +608,7 @@ macro_rules! h3_index_array_common {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> edges = cell.edges
     /// >>> codes, unique = edges.factorize()
     /// >>> len(codes) == len(edges)
@@ -697,8 +676,7 @@ macro_rules! h3_index_array_common {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> edges = cell.edges
     /// >>> type(edges.to_numpy()).__name__
     /// 'ndarray'
@@ -1005,8 +983,7 @@ impl PyH3EdgeArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> cell = gm.h3_cover(gm.Point(-122.4194, 37.7749, crs=4326), resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> edges = cell.edges
     /// >>> edges.reverse()[0].token
     /// '1672830829ffffff'

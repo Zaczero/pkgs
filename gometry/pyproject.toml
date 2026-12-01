@@ -49,7 +49,8 @@ dependencies = [
 dynamic = ["version"]
 
 [project.urls]
-Documentation = "https://gometry.monicz.dev"
+Documentation = "https://gometry.monicz.dev/"
+Homepage = "https://gometry.monicz.dev/"
 Issues = "https://github.com/Zaczero/pkgs/issues"
 Repository = "https://github.com/Zaczero/pkgs/tree/main/gometry"
 
@@ -128,6 +129,7 @@ test-groups = ["freethreaded"]
 [tool.cibuildwheel]
 test-command = """python -c "import gometry as gm; \
   import numpy as np; \
+  assert hasattr(gm.GeometryArray, 'to_wkb_column'), 'gometry 2 requires the Space EWKB column codec'; \
   p = gm.Point(21, 52, crs=4326); \
   assert p.to_crs(3857).crs == gm.CRS(3857); \
   assert p.buffer(1000).area > 0; \

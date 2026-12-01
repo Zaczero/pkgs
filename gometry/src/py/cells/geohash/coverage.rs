@@ -59,10 +59,11 @@ impl RectCoverSpec for GeohashCoverSpec {
 /// Raises
 /// ------
 /// GeometryError
-///     If the geometry, precision, ``cell_rule``, or ``max_cells`` is invalid,
-///     or if the returned coverage would exceed ``max_cells``.
+///     If the geometry, precision, ``cell_rule``, or ``max_cells`` is invalid.
 /// InvalidGeometryError
 ///     If the geometry is empty.
+/// ResourceLimitError
+///     If the returned coverage would exceed ``max_cells``.
 ///
 /// Examples
 /// --------

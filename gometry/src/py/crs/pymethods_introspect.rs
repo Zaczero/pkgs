@@ -8,10 +8,6 @@ impl PyCrs {
     ///
     /// For a compound CRS this is ``True`` when **any component** is
     /// geographic (not root-kind only) — e.g. ``EPSG:9707`` (WGS 84 + height).
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     fn is_geographic(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.cached_info(py)?.is_geographic())
@@ -21,10 +17,6 @@ impl PyCrs {
     ///
     /// For a compound CRS this is ``True`` when **any component** is
     /// projected (not root-kind only).
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     fn is_projected(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.cached_info(py)?.is_projected())
@@ -34,10 +26,6 @@ impl PyCrs {
     ///
     /// For a compound CRS this is ``True`` when **any component** is
     /// vertical (not root-kind only).
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     fn is_vertical(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.cached_info(py)?.is_vertical())
@@ -47,60 +35,36 @@ impl PyCrs {
     ///
     /// For a compound CRS this is ``True`` when **any component** is
     /// geocentric (not root-kind only).
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     fn is_geocentric(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.cached_info(py)?.is_geocentric())
     }
 
     /// Whether this CRS is compound (horizontal + vertical).
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     fn is_compound(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.cached_info(py)?.is_compound())
     }
 
     /// Whether this CRS is engineering (local/non-geodetic).
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     fn is_engineering(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.cached_info(py)?.is_engineering())
     }
 
     /// Whether this CRS is a bound CRS (carries a datum transform).
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     fn is_bound(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.cached_info(py)?.is_bound())
     }
 
     /// Whether this CRS is flagged deprecated by its authority.
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     fn is_deprecated(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.cached_info(py)?.is_deprecated())
     }
 
     /// Whether this CRS is derived from a base CRS.
-    ///
-    /// Returns
-    /// -------
-    /// bool
     #[getter]
     fn is_derived(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.cached_info(py)?.is_derived)
@@ -109,50 +73,30 @@ impl PyCrs {
     /// CRS kind as a snake_case token (``"geographic_2d"``, ``"geographic_3d"``,
     /// ``"projected"``, ``"geocentric"``, ``"vertical"``, ``"compound"``,
     /// ``"bound"``, ``"other"``, ...).
-    ///
-    /// Returns
-    /// -------
-    /// str
     #[getter]
     fn kind(&self, py: Python<'_>) -> PyResult<&'static str> {
         Ok(self.cached_info(py)?.kind)
     }
 
     /// Human-readable CRS name, if known.
-    ///
-    /// Returns
-    /// -------
-    /// str or None
     #[getter]
     fn name(&self, py: Python<'_>) -> PyResult<Option<String>> {
         Ok(self.cached_info(py)?.name.clone())
     }
 
     /// Registry authority (e.g. ``"EPSG"``), if identified.
-    ///
-    /// Returns
-    /// -------
-    /// str or None
     #[getter]
     fn authority(&self, py: Python<'_>) -> PyResult<Option<String>> {
         Ok(self.cached_info(py)?.authority.clone())
     }
 
     /// Authority code (e.g. ``"4326"``), if identified.
-    ///
-    /// Returns
-    /// -------
-    /// str or None
     #[getter]
     fn code(&self, py: Python<'_>) -> PyResult<Option<String>> {
         Ok(self.cached_info(py)?.code.clone())
     }
 
     /// Stored definition string for this CRS.
-    ///
-    /// Returns
-    /// -------
-    /// str
     #[getter]
     fn definition(&self) -> String {
         self.definition.to_string()
@@ -161,10 +105,6 @@ impl PyCrs {
     /// Axis roles in CRS order (lowercase, e.g. ``["lat", "lon"]`` for a
     /// lat/lon CRS; tokens ``"lat"``/``"lon"``/``"x"``/``"y"``/``"z"``/
     /// ``"height"``/``"other"``). For the raw PROJ abbreviations use ``axes``.
-    ///
-    /// Returns
-    /// -------
-    /// list of str
     #[getter]
     fn axis_order(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let info = self.cached_info(py)?;
@@ -172,40 +112,24 @@ impl PyCrs {
     }
 
     /// Name of the celestial body (usually ``"Earth"``), if known.
-    ///
-    /// Returns
-    /// -------
-    /// str or None
     #[getter]
     fn celestial_body(&self, py: Python<'_>) -> PyResult<Option<String>> {
         Ok(self.cached_info(py)?.celestial_body.clone())
     }
 
     /// Coordinate-system axes as a list of dicts.
-    ///
-    /// Returns
-    /// -------
-    /// list of CrsAxisInfo
     #[getter]
     fn axes(&self, py: Python<'_>) -> PyResult<Vec<crs::AxisInfo>> {
         Ok(self.cached_info(py)?.axes.clone())
     }
 
     /// Area of use as a ``{west, south, east, north, name}`` dict, or ``None``.
-    ///
-    /// Returns
-    /// -------
-    /// CrsAreaOfUse or None
     #[getter]
     fn area_of_use(&self, py: Python<'_>) -> PyResult<Option<crs::AreaOfUse>> {
         Ok(self.cached_info(py)?.area_of_use.clone())
     }
 
     /// Reference ellipsoid as a dict, or ``None``.
-    ///
-    /// Returns
-    /// -------
-    /// CrsEllipsoidInfo or None
     #[getter]
     fn ellipsoid<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, pyo3::types::PyDict>>> {
         self.cached_info(py)?
@@ -216,40 +140,24 @@ impl PyCrs {
     }
 
     /// Geodetic datum as a dict, or ``None``.
-    ///
-    /// Returns
-    /// -------
-    /// CrsDatumInfo or None
     #[getter]
     fn datum(&self, py: Python<'_>) -> PyResult<Option<crs::DatumInfo>> {
         Ok(self.cached_info(py)?.datum.clone())
     }
 
     /// Prime meridian as a dict, or ``None``.
-    ///
-    /// Returns
-    /// -------
-    /// CrsPrimeMeridianInfo or None
     #[getter]
     fn prime_meridian(&self, py: Python<'_>) -> PyResult<Option<crs::PrimeMeridianInfo>> {
         Ok(self.cached_info(py)?.prime_meridian.clone())
     }
 
     /// Underlying geodetic CRS as an authority-object dict, or ``None``.
-    ///
-    /// Returns
-    /// -------
-    /// CrsAuthorityObject or None
     #[getter]
     fn geodetic_crs(&self, py: Python<'_>) -> PyResult<Option<crs::AuthorityObjectInfo>> {
         Ok(self.cached_info(py)?.geodetic_crs.clone())
     }
 
     /// Full raw PROJ description as a dict (escape hatch).
-    ///
-    /// Returns
-    /// -------
-    /// CrsInfo
     #[getter]
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         self.cached_info_dict(py)

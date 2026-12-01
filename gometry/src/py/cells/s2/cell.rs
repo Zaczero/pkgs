@@ -105,34 +105,29 @@ grid_cell_common_pymethods! {
         descendant_count_doc: "The exact descendant count.",
         parse_error_doc: "If an id or token is not a valid cell.",
         example_parent: r">>> import gometry as gm
->>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, crs=4326), level=12)[0]
->>> assert cell is not None
+>>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
 >>> cell.parent(10).token
 '808581'
 ",
         example_children: r">>> import gometry as gm
->>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, crs=4326), level=12)[0]
->>> assert cell is not None
+>>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
 >>> len(cell.children(13))
 4
 ",
         example_children_count: r">>> import gometry as gm
->>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, crs=4326), level=12)[0]
->>> assert cell is not None
+>>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
 >>> cell.children_count(13)
 4
 ",
         example_contains: r">>> import gometry as gm
->>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, crs=4326), level=12)[0]
->>> assert cell is not None
+>>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
 >>> child = cell.children(13)[0]
 >>> assert child is not None
 >>> cell.contains(child)
 True
 ",
         example_intersects: r">>> import gometry as gm
->>> cell = gm.s2_cover(gm.Point(-122.4194, 37.7749, crs=4326), level=12)[0]
->>> assert cell is not None
+>>> cell = gm.S2Cell(-122.4194, 37.7749, level=12)
 >>> cell.intersects(cell.parent(10))
 True
 ",

@@ -133,9 +133,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> neighbor = list(cell.neighbors)[0]
     /// >>> assert neighbor is not None
     /// >>> codes, unique = gm.CellArray([cell, neighbor]).factorize()
@@ -247,9 +245,7 @@ impl PyCellArray {
     /// Examples
     /// --------
     /// >>> import gometry as gm
-    /// >>> p = gm.Point(-122.4194, 37.7749, crs=4326)
-    /// >>> cell = gm.h3_cover(p, resolution=7)[0]
-    /// >>> assert cell is not None
+    /// >>> cell = gm.H3Cell(-122.4194, 37.7749, resolution=7)
     /// >>> unique, counts = gm.CellArray([cell, cell]).value_counts()
     /// >>> counts.tolist()
     /// [2]

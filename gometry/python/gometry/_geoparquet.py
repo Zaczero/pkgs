@@ -284,10 +284,6 @@ def to_geoparquet(
     kwargs : mapping, optional
         Options forwarded to ``pyarrow.parquet.write_table``.
 
-    Returns
-    -------
-    None
-
     Raises
     ------
     ModuleNotFoundError
