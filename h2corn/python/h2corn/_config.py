@@ -159,12 +159,7 @@ def _normalize_str_tuple(value: _StringTupleValue) -> tuple[str, ...]:
 
 
 def _normalize_header_tuple(value: _StringTupleValue) -> tuple[str, ...]:
-    """Headers from a value that may be one header or a collection of them.
-
-    A lone string is one header, not a comma-separated list: commas belong to
-    header values, so `'cache-control: public, max-age=60'` is a single
-    header and splitting it produced a second entry that was not one.
-    """
+    """Map None to (), split strings on newlines (preserving commas in values), and stringify collections."""
     if value is None:
         return ()
     if isinstance(value, str):
@@ -367,7 +362,6 @@ def _bounded_int(
     maximum: int | None = None,
 ) -> Callable[[int], int]:
     def normalize(value: int) -> int:
-        """Accept exact built-in integers without coercion."""
         # Exact built-in int only: bool and int subclasses are not integers
         # for config purposes, and float/str must not coerce in.
         if type(value) is not int:
@@ -392,7 +386,6 @@ def _optional_bounded_int(
     normalize_int = _bounded_int(name, minimum=minimum, maximum=maximum)
 
     def normalize(value: int | None) -> int | None:
-        """Accept None or an exact built-in integer without coercion."""
         if value is None:
             return None
         return normalize_int(value)
@@ -462,7 +455,6 @@ def _optional_positive_float(
 
 def _exact_bool(name: str) -> Callable[[bool], bool]:
     def normalize(value: bool) -> bool:
-        """Accept exact bool values without coercion."""
         if type(value) is not bool:
             raise TypeError(f'{name} must be a bool, got {type(value).__name__}')
         return value
@@ -515,7 +507,7 @@ _VALIDATE_POLICY_BODY_SIZE = _optional_bounded_int(
 )
 _VALIDATE_POLICY_BODY_IDLE = _optional_non_negative_float('timeout_request_body_idle')
 _VALIDATE_POLICY_RESPONSE_STALL = _optional_non_negative_float(
-    'h2_timeout_response_stall'
+    'timeout_h2_response_stall'
 )
 
 
@@ -523,39 +515,29 @@ _VALIDATE_POLICY_RESPONSE_STALL = _optional_non_negative_float(
 class RequestPolicy:
     """Path-specific body and HTTP/2 response-stall policy overrides.
 
+    A matching rule takes precedence over global [`Config`][h2corn.Config]
+    settings and over native gRPC streaming defaults. Omitted (`None`) fields
+    inherit the global `Config` setting, and `0` disables that limit or timer
+    for matching paths. Native gRPC admission remains controlled by
+    `Config.grpc` (when disabled, native gRPC receives HTTP 415 even if a rule
+    matches).
+
+    Timeout fields accept exact integers or floats and normalize to `float`;
+    booleans, non-finite numbers, and negative values are rejected. Server
+    startup also rejects durations outside the runtime monotonic-clock range.
+
     Attributes:
-        path: An exact ASCII request path or slash-delimited subtree ending in
-            `/*`. Queries are excluded from matching. Paths are compared
-            case-sensitively and percent escapes are not decoded. `/service/*`
-            matches `/service/` and its descendants, not `/service` itself.
-        max_request_body_size: Maximum request-body bytes as an exact integer
-            from `0` through `18_446_744_073_709_551_615`, or `None` to inherit
-            [`Config.max_request_body_size`][h2corn.Config]. Use `0` to
-            explicitly disable the cumulative size limit for matching paths.
-            Unmatched native gRPC requests are exempt when `Config.grpc` is
-            enabled; see `Config.grpc`.
-        timeout_request_body_idle: Maximum seconds without request-body data,
-            or `None` to inherit
-            [`Config.timeout_request_body_idle`][h2corn.Config]. Use `0` to
-            explicitly disable the idle timer for matching paths. Unmatched
-            native gRPC requests are exempt when `Config.grpc` is enabled; see
-            `Config.grpc`.
-        h2_timeout_response_stall: Maximum seconds response bytes may remain
-            blocked by HTTP/2 peer flow control, or `None` to inherit
-            [`Config.h2_timeout_response_stall`][h2corn.Config]. Use `0` to
-            explicitly disable the timer for matching paths.
-
-    A matching rule takes precedence over the native gRPC streaming defaults.
-    Any omitted (`None`) field inherits the corresponding global `Config`
-    setting, so overriding only `max_request_body_size` for `/upload/*` does
-    not require duplicating timeouts. Native gRPC admission is still controlled
-    by `Config.grpc` (when disabled, native gRPC receives HTTP 415 even if a
-    path rule matches).
-
-    Construction accepts exact integers or floats for timeout seconds and
-    normalizes them to floats. Booleans, non-finite numbers, and negative
-    values are rejected. Config validation also rejects durations the runtime's
-    monotonic clock cannot represent.
+        path: Exact ASCII request path or slash-delimited subtree ending in
+            `/*`. Matched case-sensitively without query strings or
+            percent-decoding; `/service/*` matches `/service/` and descendants,
+            not `/service`.
+        max_request_body_size: Maximum request body bytes (`0` through
+            `2**64 - 1`), `0` to disable, or `None` to inherit.
+        timeout_request_body_idle: Maximum idle seconds while reading a request
+            body, `0` to disable, or `None` to inherit.
+        timeout_h2_response_stall: Maximum seconds HTTP/2 response bytes may
+            stay blocked by peer flow control, `0` to disable, or `None` to
+            inherit.
 
     Raises:
         TypeError: A field has the wrong Python type.
@@ -565,7 +547,7 @@ class RequestPolicy:
     path: str
     max_request_body_size: int | None = None
     timeout_request_body_idle: float | None = None
-    h2_timeout_response_stall: float | None = None
+    timeout_h2_response_stall: float | None = None
 
     def __reduce__(self) -> tuple[object, tuple[Any, ...]]:
         values = {item.name: getattr(self, item.name) for item in fields(self)}
@@ -586,8 +568,8 @@ class RequestPolicy:
         )
         object.__setattr__(
             self,
-            'h2_timeout_response_stall',
-            _VALIDATE_POLICY_RESPONSE_STALL(self.h2_timeout_response_stall),
+            'timeout_h2_response_stall',
+            _VALIDATE_POLICY_RESPONSE_STALL(self.timeout_h2_response_stall),
         )
 
 
@@ -610,7 +592,7 @@ def _request_policy_from_mapping(value: object) -> RequestPolicy:
         raise ValueError(
             'request_policies entries require path and accept only '
             'max_request_body_size, timeout_request_body_idle, and '
-            'h2_timeout_response_stall (' + '; '.join(details) + ')'
+            'timeout_h2_response_stall (' + '; '.join(details) + ')'
         )
     return RequestPolicy(
         path=cast('str', mapping['path']),
@@ -618,8 +600,8 @@ def _request_policy_from_mapping(value: object) -> RequestPolicy:
         timeout_request_body_idle=cast(
             'float | None', mapping.get('timeout_request_body_idle')
         ),
-        h2_timeout_response_stall=cast(
-            'float | None', mapping.get('h2_timeout_response_stall')
+        timeout_h2_response_stall=cast(
+            'float | None', mapping.get('timeout_h2_response_stall')
         ),
     )
 
@@ -664,6 +646,7 @@ class OptionMetadata:
     doc: str
     env_parse: _Parse
     normalize: _Normalize = _identity
+    cli_help: str | None = None
     cli_flags: tuple[str, ...] = ()
     cli_type: _Parse | None = None
     cli_action: _CliAction | None = None
@@ -686,7 +669,8 @@ class ConfigOption:
         return self.metadata.cli_flags or (f'--{self.name.replace("_", "-")}',)
 
     def help_text(self) -> str:
-        return f'{self.metadata.doc} [env: {self.env_var}]'
+        summary = self.metadata.cli_help or self.metadata.doc
+        return f'{summary} [env: {self.env_var}]'
 
 
 @overload
@@ -696,6 +680,7 @@ def _option(
     doc: str,
     env_parse: _Parse,
     converter: None = None,
+    cli_help: str | None = None,
     cli_flags: tuple[str, ...] = (),
     cli_type: _Parse | None = None,
     cli_action: _CliAction | None = None,
@@ -711,6 +696,7 @@ def _option(
     doc: str,
     env_parse: _Parse,
     converter: Callable[[_InputT], _T],
+    cli_help: str | None = None,
     cli_flags: tuple[str, ...] = (),
     cli_type: _Parse | None = None,
     cli_action: _CliAction | None = None,
@@ -726,6 +712,7 @@ def _option(
     doc: str,
     env_parse: _Parse,
     converter: None = None,
+    cli_help: str | None = None,
     cli_flags: tuple[str, ...] = (),
     cli_type: _Parse | None = None,
     cli_action: _CliAction | None = None,
@@ -741,6 +728,7 @@ def _option(
     doc: str,
     env_parse: _Parse,
     converter: Callable[[_InputT], _T],
+    cli_help: str | None = None,
     cli_flags: tuple[str, ...] = (),
     cli_type: _Parse | None = None,
     cli_action: _CliAction | None = None,
@@ -756,6 +744,7 @@ def _option(
     doc: str,
     env_parse: _Parse,
     converter: _Normalize | None = None,
+    cli_help: str | None = None,
     cli_flags: tuple[str, ...] = (),
     cli_type: _Parse | None = None,
     cli_action: _CliAction | None = None,
@@ -767,6 +756,7 @@ def _option(
             doc=doc,
             env_parse=env_parse,
             normalize=_identity if converter is None else converter,
+            cli_help=cli_help,
             cli_flags=cli_flags,
             cli_type=cli_type,
             cli_action=cli_action,
@@ -871,8 +861,6 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
         (
             'http1',
             'grpc',
-            'access_log',
-            'log_format',
             'h2_max_concurrent_streams',
             'limit_request_head_size',
             'limit_request_line',
@@ -903,8 +891,8 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
             'timeout_keep_alive',
             'timeout_request_header',
             'timeout_request_body_idle',
-            'h2_timeout_response_stall',
-            'h2_timeout_write',
+            'timeout_h2_response_stall',
+            'timeout_h2_write',
         ),
     ),
     OptionGroup(
@@ -929,6 +917,11 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
             'date_header',
             'response_headers',
         ),
+    ),
+    OptionGroup(
+        'Logging',
+        'Access log output and structured log encoding on stderr.',
+        ('access_log', 'log_format'),
     ),
 )
 
@@ -961,26 +954,18 @@ def env_values(env: Mapping[str, str] | None = None) -> dict[str, Any]:
 
 @_config_dataclass
 class Config:
-    """
-    Immutable server configuration.
+    """Immutable server configuration.
 
-    Configuration can be loaded with [`Config.from_env`][h2corn.Config.from_env],
+    All fields are keyword-only. Load from external sources with
+    [`Config.from_env`][h2corn.Config.from_env],
     [`Config.from_mapping`][h2corn.Config.from_mapping], or
-    [`Config.from_toml`][h2corn.Config.from_toml].
+    [`Config.from_toml`][h2corn.Config.from_toml]. Direct construction
+    validates and normalizes its keyword arguments without reading CLI flags,
+    environment variables, or TOML files; see the
+    [Configuration reference](../configuration.md) for all fields, defaults,
+    and CLI/env/TOML precedence.
 
-    Every option is also exposed as a CLI flag and an `H2CORN_*` environment
-    variable. The full list and defaults are documented in the configuration
-    reference of the project documentation.
-
-    Resolution order (highest precedence first):
-
-    1. CLI flags
-    2. Environment variables
-    3. TOML file (via `--config` or `H2CORN_CONFIG`)
-    4. Built-in defaults
-
-    Unix listeners (`unix:PATH`) and the `user`/`group`/`umask` options
-    are POSIX-only.
+    Unix listeners (`unix:PATH`) and `user`/`group`/`umask` are POSIX-only.
 
     Raises:
         TypeError: An option has the wrong Python type.
@@ -990,11 +975,11 @@ class Config:
         NotImplementedError: An option is unsupported on this platform (for
             example, `reuse_port=True` without `SO_REUSEPORT` or
             `loop='uvloop'` on Windows).
-        ModuleNotFoundError: `loop='uvloop'` is requested without the `uvloop`
-            package installed.
+        ModuleNotFoundError: `loop='uvloop'` is requested without `uvloop`
+            installed.
 
     Examples:
-        Configure an option without starting a server:
+        Construct and inspect a configuration:
 
         >>> config = Config(bind=('127.0.0.1:0',), access_log=False)
         >>> (config.bind, config.access_log)
@@ -1157,6 +1142,10 @@ class Config:
             'rejected when embedded in a custom loop.\n\n'
             'Each loop runs its own ASGI lifespan and state. Composes with workers.'
         ),
+        cli_help=(
+            'Python event-loop threads per worker on free-threaded builds '
+            '(ignored on GIL builds; each loop runs its own lifespan).'
+        ),
         env_parse=int,
         converter=_bounded_int('loop_threads', minimum=1),
         cli_type=int,
@@ -1211,6 +1200,10 @@ class Config:
             'This controls protocol admission, not network authentication; use '
             'a dedicated RPC listener and network policy when gRPC should be '
             'isolated.'
+        ),
+        cli_help=(
+            'Admit native gRPC (application/grpc[+subtype]) requests; '
+            'returns HTTP 415 when disabled.'
         ),
         env_parse=_parse_bool,
         converter=_exact_bool('grpc'),
@@ -1326,10 +1319,14 @@ class Config:
         default=1_073_741_824,
         doc=(
             'Maximum request body size in bytes as an exact positive integer '
-            'up to 18_446_744_073_709_551_615, or None (or "none") for no limit. '
+            'up to `2**64 - 1`, or `None` (or `"none"`) for no limit. '
             'Native gRPC requests receive HTTP 415 when `grpc=False` and are '
             'exempt by default when `grpc=True`; Connect and gRPC-Web requests '
             'use this limit.'
+        ),
+        cli_help=(
+            'Maximum request body size in bytes (up to 2**64 - 1), or "none" '
+            'for no limit.'
         ),
         env_parse=_parse_optional_int,
         converter=_optional_bounded_int(
@@ -1364,6 +1361,10 @@ class Config:
             '- Python: pass a tuple of [`RequestPolicy`][h2corn.RequestPolicy] records.\n\n'
             'Config validation rejects timeout values outside the runtime '
             'monotonic-clock range.'
+        ),
+        cli_help=(
+            'Path-specific body and HTTP/2 stall policy as a TOML inline table '
+            '(repeatable; replaces inherited policies).'
         ),
         env_parse=_parse_request_policies_toml,
         converter=_normalize_request_policies,
@@ -1422,26 +1423,30 @@ class Config:
         default=60.0,
         doc=(
             'Idle timeout in seconds while reading an HTTP request body. Use '
-            'None (or "none") to disable. Native gRPC requests receive HTTP 415 '
+            '`None` (or `"none"`) to disable. Native gRPC requests receive HTTP 415 '
             'when `grpc=False` and are exempt by default when `grpc=True`; '
             'Connect and gRPC-Web requests use this timeout.'
+        ),
+        cli_help=(
+            'Idle timeout in seconds while reading an HTTP request body '
+            '(use "none" to disable).'
         ),
         env_parse=_parse_optional_float,
         converter=_optional_positive_float('timeout_request_body_idle'),
         cli_type=_parse_optional_float,
     )
-    h2_timeout_response_stall: float | None = _option(
+    timeout_h2_response_stall: float | None = _option(
         default=60.0,
         doc='Timeout in seconds for HTTP/2 response body bytes pinned behind peer flow control. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_positive_float('h2_timeout_response_stall'),
+        converter=_optional_positive_float('timeout_h2_response_stall'),
         cli_type=_parse_optional_float,
     )
-    h2_timeout_write: float | None = _option(
+    timeout_h2_write: float | None = _option(
         default=60.0,
         doc='Maximum time in seconds to finish pending HTTP/2 frame output and transport flushing. Progress does not renew the deadline; expiry closes the connection and every stream. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_positive_float('h2_timeout_write'),
+        converter=_optional_positive_float('timeout_h2_write'),
         cli_type=_parse_optional_float,
     )
     websocket_max_message_size: int | None = _option(
@@ -1468,6 +1473,10 @@ class Config:
     timeout_websocket_ping: float | None = _option(
         default=30.0,
         doc='Time limit in seconds to wait for a pong after a server WebSocket ping. Use None (or "none") to disable. No effect while `websocket_ping_interval` is None.',
+        cli_help=(
+            'Seconds to wait for a pong after a server WebSocket ping '
+            '(use "none" to disable; inactive when ping interval is none).'
+        ),
         env_parse=_parse_optional_float,
         converter=_optional_positive_float('timeout_websocket_ping'),
         cli_type=_parse_optional_float,
@@ -1475,6 +1484,7 @@ class Config:
     proxy_headers: bool = _option(
         default=False,
         doc='Enable forwarding-header processing for peers in `trusted_peers`; `forwarded_fields` selects the facts and dialect.',
+        cli_help='Process forwarding headers from peers in trusted_peers.',
         env_parse=_parse_bool,
         converter=_exact_bool('proxy_headers'),
         cli_action='bool',
@@ -1492,6 +1502,10 @@ class Config:
             'Forwarding facts to interpret from a trusted proxy: `for`, `proto`, '
             '`host`, `port`, `prefix` select X-Forwarded-* fields; `forwarded` '
             'selects RFC 7239 Forwarded. The dialects cannot be combined.'
+        ),
+        cli_help=(
+            'Forwarding facts to read from trusted proxies: for, proto, host, '
+            'port, prefix (X-Forwarded-*), or forwarded (RFC 7239).'
         ),
         env_parse=_parse_csv_tuple,
         converter=_normalize_forwarded_fields,
@@ -1511,6 +1525,10 @@ class Config:
             'sends the name, `full` adds the version. Any other value goes '
             'through `--header`, which also wins over this.'
         ),
+        cli_help=(
+            'Server response header mode: off (none), on (name), or full '
+            '(name and version).'
+        ),
         env_parse=_normalize_server_header,
         converter=_normalize_server_header,
         cli_choices=_SERVER_HEADER_MODES,
@@ -1528,6 +1546,10 @@ class Config:
             'Default response headers in lowercase `name: value` form, added '
             'only when the application did not set that name itself. Repeat '
             'the flag to add more headers.'
+        ),
+        cli_help=(
+            'Default response header in lowercase "name: value" form '
+            '(repeatable; skipped if the app sets that header).'
         ),
         env_parse=_parse_header_lines,
         converter=_normalize_header_tuple,
@@ -1593,8 +1615,8 @@ class Config:
             timeout_keep_alive: float | None = 120.0,
             timeout_request_header: float | None = 10.0,
             timeout_request_body_idle: float | None = 60.0,
-            h2_timeout_response_stall: float | None = 60.0,
-            h2_timeout_write: float | None = 60.0,
+            timeout_h2_response_stall: float | None = 60.0,
+            timeout_h2_write: float | None = 60.0,
             websocket_max_message_size: int | None = 16_777_216,
             websocket_per_message_deflate: bool = True,
             websocket_ping_interval: float | None = 60.0,
@@ -1701,34 +1723,20 @@ class Config:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
-        """
-        Build a [`Config`][h2corn.Config] from `H2CORN_*` environment variables.
+        """Build a [`Config`][h2corn.Config] from `H2CORN_*` environment variables.
 
-        Each option's environment variable name is its field name in upper
-        case, prefixed with `H2CORN_` (for example, `H2CORN_BIND`,
-        `H2CORN_WORKERS`, `H2CORN_PROXY_HEADERS`). Variables that are not set
-        fall through to defaults. Unknown `H2CORN_*` names raise `ValueError`;
-        variables outside that prefix are ignored.
-
-        The convenience pair `H2CORN_HOST` / `H2CORN_PORT` is accepted only
-        when `H2CORN_BIND` is unset.
+        Each field maps to `H2CORN_<FIELD_NAME>` (unset variables use defaults;
+        unknown `H2CORN_*` names raise `ValueError`; other names are ignored).
+        `H2CORN_HOST` and `H2CORN_PORT` apply only when `H2CORN_BIND` is unset.
 
         Args:
-            env: Mapping of environment variable names to values. Defaults to
-                `os.environ` when `None`.
+            env: Environment mapping to read; defaults to `os.environ`.
 
         Raises:
             ValueError: An unknown `H2CORN_*` variable is present, a value
-                cannot be parsed, or the resulting configuration is invalid.
-            TypeError: A parsed value has the wrong Python type.
-            NotImplementedError: An enabled option is unsupported on this
-                platform.
-            ModuleNotFoundError: `H2CORN_LOOP=uvloop` is set without `uvloop`
-                installed.
+                cannot be parsed, or [`Config`][h2corn.Config] validation fails.
 
         Examples:
-            Pass an explicit mapping so the process environment is not involved:
-
             >>> config = Config.from_env(
             ...     {'H2CORN_BIND': '127.0.0.1:9000', 'H2CORN_WORKERS': '2'}
             ... )
@@ -1739,31 +1747,20 @@ class Config:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> Self:
-        """
-        Build a [`Config`][h2corn.Config] from a plain mapping (e.g. parsed JSON
-        or TOML).
+        """Build a [`Config`][h2corn.Config] from a plain mapping (e.g. parsed JSON or TOML).
 
-        Keys must match either a field name on `Config` or the convenience
-        keys `host`/`port`. Unknown keys raise `ValueError`. String values
-        are coerced through the same parsing rules as the matching
-        environment variable; other values are checked against the option's
-        accepted types.
+        Keys must be `Config` field names or `host`/`port`. String values use
+        the same parsing rules as environment variables; non-strings are passed
+        directly to [`Config`][h2corn.Config] validation.
 
         Args:
             data: Mapping of `Config` field names (or `host`/`port`) to values.
 
         Raises:
             ValueError: Unknown keys are present, a string value cannot be
-                parsed, or the resulting configuration is invalid.
-            TypeError: A value has the wrong Python type.
-            NotImplementedError: An enabled option is unsupported on this
-                platform.
-            ModuleNotFoundError: `loop='uvloop'` is requested without `uvloop`
-                installed.
+                parsed, or [`Config`][h2corn.Config] validation fails.
 
         Examples:
-            String values use the same parsing rules as environment values:
-
             >>> config = Config.from_mapping(
             ...     {'workers': '2', 'access_log': 'false'}
             ... )
@@ -1794,32 +1791,11 @@ class Config:
 
     @classmethod
     def from_toml(cls, path: str | os.PathLike[str]) -> Self:
-        """
-        Build a [`Config`][h2corn.Config] from a TOML file.
+        """Build a [`Config`][h2corn.Config] from a TOML file.
 
-        The file uses top-level `Config` field names. Request policies use an
-        array of tables. For example, save this as `h2corn.toml`:
-
-        ```toml
-        bind = ["127.0.0.1:8000"]
-        workers = 4
-        proxy_headers = true
-        trusted_peers = ["127.0.0.1", "::1", "unix"]
-        forwarded_fields = ["for", "proto"]
-
-        [[request_policies]]
-        path = "/example.Chat/*"
-        max_request_body_size = 0
-        timeout_request_body_idle = 0
-        ```
-
-        Load it with:
-
-        ```python
-        from h2corn import Config
-
-        config = Config.from_toml('h2corn.toml')
-        ```
+        Top-level keys map to `Config` fields (or `host`/`port`);
+        `request_policies` uses an array of tables (`[[request_policies]]`).
+        Validation delegates to [`from_mapping`][h2corn.Config.from_mapping].
 
         Args:
             path: Path to the TOML configuration file.
@@ -1827,13 +1803,24 @@ class Config:
         Raises:
             OSError: The file cannot be opened or read.
             tomllib.TOMLDecodeError: The file is not valid TOML.
-            ValueError: Unknown keys, invalid values, or invalid combinations
-                are present.
-            TypeError: A value has the wrong Python type.
-            NotImplementedError: An enabled option is unsupported on this
-                platform.
-            ModuleNotFoundError: `loop='uvloop'` is requested without `uvloop`
-                installed.
+            ValueError: Unknown keys or invalid values are present.
+
+        Examples:
+            ```toml
+            bind = ["127.0.0.1:8000"]
+            workers = 4
+
+            [[request_policies]]
+            path = "/example.Chat/*"
+            max_request_body_size = 0
+            timeout_request_body_idle = 0
+            ```
+
+            ```python
+            from h2corn import Config
+
+            config = Config.from_toml('h2corn.toml')
+            ```
         """
         import tomllib
 
@@ -1846,10 +1833,25 @@ class Config:
 def _restore_config_v1(
     values: dict[str, Any], config_type: type[Config] = Config
 ) -> Config:
-    return config_type(**values)
+    restored = dict(values)
+    for legacy, current in (
+        ('h2_timeout_response_stall', 'timeout_h2_response_stall'),
+        ('h2_timeout_write', 'timeout_h2_write'),
+    ):
+        if legacy in restored and current not in restored:
+            restored[current] = restored.pop(legacy)
+    return config_type(**restored)
 
 
 def _restore_request_policy_v1(
     values: dict[str, Any], policy_type: type[RequestPolicy] = RequestPolicy
 ) -> RequestPolicy:
-    return policy_type(**values)
+    restored = dict(values)
+    if (
+        'h2_timeout_response_stall' in restored
+        and 'timeout_h2_response_stall' not in restored
+    ):
+        restored['timeout_h2_response_stall'] = restored.pop(
+            'h2_timeout_response_stall'
+        )
+    return policy_type(**restored)

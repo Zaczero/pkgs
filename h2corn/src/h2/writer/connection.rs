@@ -1047,7 +1047,7 @@ impl<W: WriteTarget> WriterState<W> {
             self.config
                 .request_policies
                 .default_policy()
-                .h2_timeout_response_stall,
+                .timeout_h2_response_stall,
         );
         apply_default_response_headers(&mut headers, &self.config);
         self.process_command(WriterCommand::SendHeaders {

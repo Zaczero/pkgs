@@ -1833,7 +1833,7 @@ async def test_disabled_grpc_rejects_before_policy_and_keeps_h2_sibling_usable()
                 path='/rpc/*',
                 max_request_body_size=0,
                 timeout_request_body_idle=0,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )
@@ -2032,7 +2032,7 @@ async def test_request_policy_owns_initial_and_refreshed_body_idle_deadlines() -
                 path='/designated',
                 max_request_body_size=0,
                 timeout_request_body_idle=0.8,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )
@@ -2338,7 +2338,7 @@ async def test_h2_response_stall_timeout_resets_flow_control_blocked_stream() ->
 
     config = Config(
         port=0,
-        h2_timeout_response_stall=0.05,
+        timeout_h2_response_stall=0.05,
         timeout_keep_alive=10.0,
     )
     async with running_server(app, config) as server:
@@ -2381,19 +2381,19 @@ async def test_h2_response_stall_policies_are_owned_per_stream() -> None:
 
     config = Config(
         port=0,
-        h2_timeout_response_stall=None,
+        timeout_h2_response_stall=None,
         request_policies=(
             RequestPolicy(
                 path='/finite',
                 max_request_body_size=0,
                 timeout_request_body_idle=0,
-                h2_timeout_response_stall=0.08,
+                timeout_h2_response_stall=0.08,
             ),
             RequestPolicy(
                 path='/disabled',
                 max_request_body_size=0,
                 timeout_request_body_idle=0,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )

@@ -18,18 +18,17 @@ ProxyProtocolMode = Literal['off', 'v1', 'v2']
 #: Default `Server` response header policy for `Config.server_header`.
 ServerHeaderMode = Literal['off', 'on', 'full']
 
+#: One `(name, value)` wire header pair of lowercase ASCII name and raw value bytes.
 HeaderPair = tuple[bytes, bytes]
+#: Outbound header iterable accepted in `send()` messages.
 Headers = Iterable[HeaderPair]
+#: Inbound header list delivered in HTTP and WebSocket scopes.
 ScopeHeaders = list[HeaderPair]
+#: Mutable lifespan namespace shallow-copied into each request scope.
 State = dict[str, Any]
-#: An extension's parameters, as the server publishes them.
-#:
-#: `Mapping`, not `dict`, and deliberately: a parameterless extension's value is
-#: one object shared by every scope, so writing to it would be visible to every
-#: later request. Nothing writes to capability metadata, so the runtime value
-#: stays a plain `dict` -- a read-only view would cost an indirection on every
-#: read to defend against something no framework does. Saying `Mapping` here
-#: costs nothing and lets a type checker reject the write instead.
+# Runtime value is a plain shared dict (avoiding read-only view indirection on
+# every lookup); `Mapping` lets type checkers reject accidental mutation.
+#: Read-only server metadata mapping for an advertised ASGI extension.
 ExtensionParameters = Mapping[str, Any]
 
 
@@ -57,6 +56,7 @@ class TLSExtension(TypedDict):
 
 # Functional syntax preserves the ASGI extension names verbatim; dotted keys
 # cannot be declared with class-syntax TypedDict fields.
+#: Extensions mapping advertised on HTTP scopes.
 HTTPExtensions = TypedDict(
     'HTTPExtensions',
     {
@@ -71,6 +71,7 @@ HTTPExtensions = TypedDict(
         'tls': NotRequired[TLSExtension],
     },
 )
+#: Extensions mapping advertised on WebSocket scopes.
 WebSocketExtensions = TypedDict(
     'WebSocketExtensions',
     {
@@ -78,27 +79,33 @@ WebSocketExtensions = TypedDict(
         'tls': NotRequired[TLSExtension],
     },
 )
+#: Union of [`HTTPExtensions`][h2corn.types.HTTPExtensions] and [`WebSocketExtensions`][h2corn.types.WebSocketExtensions].
 Extensions = HTTPExtensions | WebSocketExtensions
 
 
-class HTTPASGIVersions(TypedDict):
+class ConnectionASGIVersions(TypedDict):
+    """ASGI version metadata advertised on HTTP and WebSocket scopes."""
+
     version: Literal['3.0']
     spec_version: Literal['2.5']
 
 
 class LifespanASGIVersions(TypedDict):
+    """ASGI version metadata advertised on lifespan scopes."""
+
     version: Literal['3.0']
     spec_version: Literal['2.0']
 
 
-ASGIVersions = HTTPASGIVersions | LifespanASGIVersions
+#: Union of [`ConnectionASGIVersions`][h2corn.types.ConnectionASGIVersions] and [`LifespanASGIVersions`][h2corn.types.LifespanASGIVersions].
+ASGIVersions = ConnectionASGIVersions | LifespanASGIVersions
 
 
 class HTTPScope(TypedDict):
     """An HTTP request scope in [`Scope`][h2corn.types.Scope]."""
 
     type: Literal['http']
-    asgi: HTTPASGIVersions
+    asgi: ConnectionASGIVersions
     http_version: Literal['1.1', '2']
     method: str
     scheme: Literal['http', 'https']
@@ -117,7 +124,7 @@ class WebSocketScope(TypedDict):
     """A WebSocket scope in [`Scope`][h2corn.types.Scope]."""
 
     type: Literal['websocket']
-    asgi: HTTPASGIVersions
+    asgi: ConnectionASGIVersions
     http_version: Literal['1.1', '2']
     scheme: Literal['ws', 'wss']
     path: str
@@ -202,15 +209,7 @@ class LifespanShutdown(TypedDict):
     type: Literal['lifespan.shutdown']
 
 
-#: An incoming ASGI message, one of [`HTTPRequest`][h2corn.types.HTTPRequest],
-#: [`HTTPDisconnect`][h2corn.types.HTTPDisconnect],
-#: [`WebSocketConnect`][h2corn.types.WebSocketConnect],
-#: [`WebSocketReceiveBytes`][h2corn.types.WebSocketReceiveBytes],
-#: [`WebSocketReceiveText`][h2corn.types.WebSocketReceiveText],
-#: [`WebSocketDisconnect`][h2corn.types.WebSocketDisconnect],
-#: [`LifespanStartup`][h2corn.types.LifespanStartup], or
-#: [`LifespanShutdown`][h2corn.types.LifespanShutdown].
-#: [`Message`][h2corn.types.Message] combines these with outgoing messages.
+#: Incoming HTTP, WebSocket, or lifespan ASGI message; see [`Message`][h2corn.types.Message].
 ReceiveMessage = (
     HTTPRequest
     | HTTPDisconnect
@@ -249,8 +248,9 @@ class HTTPResponseTrailers(TypedDict):
 
 
 class SupportsFileno(Protocol):
-    """Structural protocol for file-descriptor objects; at runtime the descriptor
-    must name a readable regular file.
+    """Structural protocol for file-descriptor objects.
+
+    At runtime, the descriptor must name a readable regular file.
     """
 
     def fileno(self) -> int: ...
@@ -368,24 +368,7 @@ class LifespanShutdownFailed(TypedDict):
     message: NotRequired[str]
 
 
-#: An outgoing ASGI message, one of
-#: [`HTTPResponseStart`][h2corn.types.HTTPResponseStart],
-#: [`HTTPResponseBody`][h2corn.types.HTTPResponseBody],
-#: [`HTTPResponseTrailers`][h2corn.types.HTTPResponseTrailers],
-#: [`HTTPResponsePathsend`][h2corn.types.HTTPResponsePathsend],
-#: [`HTTPResponseZeroCopySend`][h2corn.types.HTTPResponseZeroCopySend],
-#: [`HTTPResponseEarlyHint`][h2corn.types.HTTPResponseEarlyHint],
-#: [`WebSocketAccept`][h2corn.types.WebSocketAccept],
-#: [`WebSocketSendBytes`][h2corn.types.WebSocketSendBytes],
-#: [`WebSocketSendText`][h2corn.types.WebSocketSendText],
-#: [`WebSocketClose`][h2corn.types.WebSocketClose],
-#: [`WebSocketHTTPResponseStart`][h2corn.types.WebSocketHTTPResponseStart],
-#: [`WebSocketHTTPResponseBody`][h2corn.types.WebSocketHTTPResponseBody],
-#: [`LifespanStartupComplete`][h2corn.types.LifespanStartupComplete],
-#: [`LifespanStartupFailed`][h2corn.types.LifespanStartupFailed],
-#: [`LifespanShutdownComplete`][h2corn.types.LifespanShutdownComplete], or
-#: [`LifespanShutdownFailed`][h2corn.types.LifespanShutdownFailed].
-#: [`Message`][h2corn.types.Message] combines these with incoming messages.
+#: Outgoing HTTP, WebSocket, or lifespan ASGI message; see [`Message`][h2corn.types.Message].
 SendMessage = (
     HTTPResponseStart
     | HTTPResponseBody
@@ -408,20 +391,27 @@ SendMessage = (
 #: [`ReceiveMessage`][h2corn.types.ReceiveMessage] or
 #: [`SendMessage`][h2corn.types.SendMessage].
 Message = ReceiveMessage | SendMessage
+#: Asynchronous callable returning the next [`ReceiveMessage`][h2corn.types.ReceiveMessage].
 Receive = Callable[[], Awaitable[ReceiveMessage]]
+#: Asynchronous callable delivering a [`SendMessage`][h2corn.types.SendMessage].
 Send = Callable[[SendMessage], Awaitable[None]]
+#: Strictly typed ASGI 3 application callable.
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 # Third-party frameworks intentionally annotate their ASGI boundary more
 # broadly than the wire contract. Keep this compatibility alias alongside the
 # precise `ASGIApp` so both framework instances and fully typed applications
 # remain first-class inputs to h2corn.
-FrameworkMessage = MutableMapping[str, Any]
-FrameworkReceive = Callable[[], Awaitable[FrameworkMessage]]
-FrameworkSend = Callable[[FrameworkMessage], Awaitable[None]]
+#: Broadly typed ASGI 3 callable matching third-party framework signatures.
 FrameworkASGIApp = Callable[
-    [MutableMapping[str, Any], FrameworkReceive, FrameworkSend], Awaitable[None]
+    [
+        MutableMapping[str, Any],
+        Callable[[], Awaitable[MutableMapping[str, Any]]],
+        Callable[[MutableMapping[str, Any]], Awaitable[None]],
+    ],
+    Awaitable[None],
 ]
+#: Any ASGI 3 application accepted by [`serve`][h2corn.serve] and [`Server`][h2corn.Server].
 Application = ASGIApp | FrameworkASGIApp
 #: Synchronous zero-argument constructor used with `factory=True`. Called once
 #: on each running request loop per generation; async resources belong in lifespan.
@@ -433,11 +423,11 @@ __all__ = (
     'Application',
     'ApplicationFactory',
     'ClientCertMode',
+    'ConnectionASGIVersions',
     'ExtensionParameters',
     'Extensions',
     'ForwardedField',
     'FrameworkASGIApp',
-    'HTTPASGIVersions',
     'HTTPDisconnect',
     'HTTPExtensions',
     'HTTPRequest',

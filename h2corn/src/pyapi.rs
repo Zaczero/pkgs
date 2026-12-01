@@ -251,7 +251,7 @@ impl<'py> PyConfig<'py> {
                 self.get("h2_initial_connection_window_size")?,
             )
             .expect("configured connection window is non-zero"),
-            timeout_write: self.optional_duration("h2_timeout_write")?,
+            timeout_write: self.optional_duration("timeout_h2_write")?,
         })
     }
 
@@ -260,7 +260,7 @@ impl<'py> PyConfig<'py> {
         let default = ResolvedRequestPolicy {
             max_request_body_size: self.nonzero_u64("max_request_body_size")?,
             timeout_request_body_idle: self.optional_duration("timeout_request_body_idle")?,
-            h2_timeout_response_stall: self.optional_duration("h2_timeout_response_stall")?,
+            timeout_h2_response_stall: self.optional_duration("timeout_h2_response_stall")?,
         };
         let mut rules = Vec::new();
         for item in self.attr("request_policies")?.try_iter()? {
@@ -277,17 +277,17 @@ impl<'py> PyConfig<'py> {
                 None => default.timeout_request_body_idle,
                 Some(seconds) => policy_optional_duration("timeout_request_body_idle", seconds)?,
             };
-            let h2_timeout_response_stall = match item
-                .getattr("h2_timeout_response_stall")?
+            let timeout_h2_response_stall = match item
+                .getattr("timeout_h2_response_stall")?
                 .extract::<Option<f64>>()?
             {
-                None => default.h2_timeout_response_stall,
-                Some(seconds) => policy_optional_duration("h2_timeout_response_stall", seconds)?,
+                None => default.timeout_h2_response_stall,
+                Some(seconds) => policy_optional_duration("timeout_h2_response_stall", seconds)?,
             };
             rules.push((path, ResolvedRequestPolicy {
                 max_request_body_size,
                 timeout_request_body_idle,
-                h2_timeout_response_stall,
+                timeout_h2_response_stall,
             }));
         }
         RequestPolicies::new(grpc_enabled, default, rules).map_err(PyValueError::new_err)
@@ -505,12 +505,11 @@ fn init_tokio_runtime(worker_threads: usize) -> Result<(), ConfigError> {
 /// rejects bad cert/key/CA bytes before any worker starts.
 ///
 /// Args:
-///     config (Config): The server configuration to extract from.
-///     tls_material (TlsMaterial | None): PEM certificate, key and CA bytes;
-///         ``None`` serves plaintext.
+///     config: The server configuration to extract from.
+///     tls_material: PEM certificate, key and CA bytes; `None` serves plaintext.
 ///
 /// Returns:
-///     _PreparedTls: The prepared acceptor, to be handed to every worker.
+///     The prepared acceptor, to be handed to every worker.
 ///
 /// Raises:
 ///     ValueError: If `config` contains an invalid native setting or
@@ -535,11 +534,8 @@ pub(crate) fn prepare_tls(
 /// Print the startup banner for a validated server configuration.
 ///
 /// Args:
-///     config (Config): The validated server configuration.
-///     tls (_PreparedTls): The prepared acceptor, which decides whether the banner says HTTPS.
-///
-/// Returns:
-///     None: The banner has been emitted.
+///     config: The validated server configuration.
+///     tls: The prepared acceptor, which decides whether the banner says HTTPS.
 ///
 /// Raises:
 ///     ValueError: If `config` contains an invalid native setting.
@@ -1087,20 +1083,18 @@ async fn run_serve_task(task: ServeTask) {
 /// reused here. There is no path that reopens certificate files in a worker.
 ///
 /// Args:
-///     prepared_application (PreparedApplication): The primary loop's prepared app and source.
-///     fds (`list[int]`): Listener descriptors to borrow and duplicate.
-///     config (Config): The validated server configuration.
-///     shutdown_trigger (Awaitable[str]): Awaited to begin a graceful shutdown.
-///     retire_trigger (Callable[[], None] | None): Called when accepting stops
-///         while in-flight requests drain.
-///     ready_trigger (Callable[[BaseException | None], None] | None): Called with
-///         ``None`` when the worker accepts connections, or a startup error
-///         before retained rollback.
-///     quiesce_fd (int | None): Descriptor signalling quiesce; borrowed and duplicated on Unix.
-///     prepared_tls (_PreparedTls): The acceptor built once by ``prepare_tls``.
+///     prepared_application: The primary loop's prepared app and source.
+///     fds: Listener descriptors to borrow and duplicate.
+///     config: The validated server configuration.
+///     shutdown_trigger: Awaited to begin a graceful shutdown.
+///     retire_trigger: Called when accepting stops while in-flight requests drain.
+///     ready_trigger: Called with `None` when the worker accepts connections,
+///         or a startup error before retained rollback.
+///     quiesce_fd: Descriptor signalling quiesce; borrowed and duplicated on Unix.
+///     prepared_tls: The acceptor built once by `prepare_tls`.
 ///
 /// Returns:
-///     Awaitable[None]: Completes when the worker has stopped serving.
+///     Completes when the worker has stopped serving.
 ///
 /// Raises:
 ///     ValueError: If `fds` or `config` contains an invalid value,
@@ -1523,8 +1517,8 @@ mod tests {
         config.setattr("timeout_keep_alive", 2.5).unwrap();
         config.setattr("timeout_request_header", 4.5).unwrap();
         config.setattr("timeout_request_body_idle", 5.5).unwrap();
-        config.setattr("h2_timeout_response_stall", 6.0).unwrap();
-        config.setattr("h2_timeout_write", 7.0).unwrap();
+        config.setattr("timeout_h2_response_stall", 6.0).unwrap();
+        config.setattr("timeout_h2_write", 7.0).unwrap();
         config.setattr("timeout_lifespan_startup", 6.5).unwrap();
         config.setattr("timeout_lifespan_shutdown", 8.5).unwrap();
         config.setattr("limit_concurrency", 23).unwrap();
@@ -1657,7 +1651,7 @@ mod tests {
             extracted
                 .request_policies
                 .default_policy()
-                .h2_timeout_response_stall,
+                .timeout_h2_response_stall,
             Some(Duration::from_secs_f64(6.0))
         );
         assert_eq!(extracted.http2.timeout_write, Some(Duration::from_secs(7)));
@@ -1726,7 +1720,7 @@ mod tests {
             policy.setattr("path", "/example.Chat/*").unwrap();
             policy.setattr("max_request_body_size", 123_456).unwrap();
             policy.setattr("timeout_request_body_idle", 1.25).unwrap();
-            policy.setattr("h2_timeout_response_stall", 2.5).unwrap();
+            policy.setattr("timeout_h2_response_stall", 2.5).unwrap();
             let module = py.import("h2corn").expect("public h2corn package imports");
             let policy = module
                 .getattr("RequestPolicy")
@@ -1797,7 +1791,7 @@ mod tests {
                 Some(Duration::from_secs_f64(1.25))
             );
             assert_eq!(
-                policy.h2_timeout_response_stall,
+                policy.timeout_h2_response_stall,
                 Some(Duration::from_secs_f64(2.5))
             );
         });

@@ -19,7 +19,7 @@ pyo3::create_exception!(
     h2corn._lib,
     SendAfterCloseError,
     PyOSError,
-    "Raised when an application sends on a stream the server has already closed."
+    "Raised when an application sends on an HTTP or WebSocket stream the server has already closed."
 );
 
 pub(crate) fn into_pyerr<E>(err: E) -> PyErr

@@ -149,7 +149,7 @@ if __name__ == '__main__':
                     path='/h2corn.interop.v1.NotebookService/UploadNote',
                     max_request_body_size=1024 * 1024 * 1024,
                     timeout_request_body_idle=300.0,
-                    h2_timeout_response_stall=60.0,
+                    timeout_h2_response_stall=60.0,
                 ),
             ),
         ),

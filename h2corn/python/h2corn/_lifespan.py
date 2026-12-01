@@ -7,16 +7,17 @@ from typing import cast
 TYPE_CHECKING = False
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, MutableMapping
     from typing import Any
 
     from h2corn.types import (
         Application,
         ApplicationFactory,
         FrameworkASGIApp,
-        FrameworkMessage,
         State,
     )
+
+    FrameworkMessage = MutableMapping[str, Any]
 
 
 async def cancel_task(

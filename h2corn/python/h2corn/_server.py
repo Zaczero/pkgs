@@ -347,42 +347,42 @@ class _ServeGeneration:
 
 
 class Server:
-    """
-    In-process, single-worker ASGI server.
+    """In-process, single-worker ASGI server.
 
-    Use this when you want to embed `h2corn` inside an existing event loop —
-    for example, inside a test harness, a custom CLI, or an application that
-    manages its own process model. For ordinary deployments, prefer
-    [`serve`][h2corn.serve], which goes through the multi-worker supervisor
-    and matches the `h2corn` CLI.
-
-    The configured `bind` listeners are opened, lifespan startup runs, then
-    the server processes requests until [`shutdown()`][h2corn.Server.shutdown]
-    is called or the surrounding task is cancelled.
+    Embed `h2corn` inside an existing event loop (for example, a test harness
+    or custom process manager). For standalone deployments, prefer
+    [`serve`][h2corn.serve], which runs the multi-worker supervisor.
 
     `workers` must be 1. Supervisor-only options (`max_requests`,
-    `max_requests_jitter`, and `timeout_worker_healthcheck`) are ignored with
-    a warning.
+    `max_requests_jitter`, `timeout_worker_healthcheck`) are ignored with a
+    warning.
 
-    With `factory=True`, `app` is a synchronous zero-argument constructor.
-    Each effective request-serving loop calls it while running, once per serve
-    generation, then starts that instance's ASGI lifespan on the same loop.
-    Acquire asynchronous resources in lifespan and use `lifespan="on"` when
-    startup acknowledgement is required. Factory errors always fail startup.
-    Without the flag the supplied app is shared across request loops, so it
-    must support their concurrent use.
+    Args:
+        app: An ASGI 3 application callable, or a synchronous zero-argument
+            constructor when `factory=True`.
+        config: Server configuration; defaults to `Config()`.
+        factory: Treat `app` as a synchronous zero-argument factory called once
+            per request-serving loop on each serve generation. Without this
+            flag, `app` is shared across request loops.
 
     Raises:
-        TypeError: If `config` is not `None` and not a `Config` instance when
-            validated on `serve()`.
+        TypeError: If `config` is neither `None` nor a [`Config`][h2corn.Config]
+            instance.
 
     Examples:
-        `examples/embedded.py` runs one worker on an ephemeral port, sends a
-        request through it, and shuts it down.
+        ```python
+        server = Server(app, Config(bind=('127.0.0.1:0',)))
+        serving = asyncio.create_task(server.serve())
+        await server.wait_started()
+        print(server.addresses)
+        server.shutdown()
+        await serving
+        ```
     """
 
     app: Application | ApplicationFactory
     config: Config
+    factory: bool
 
     @overload
     def __init__(
@@ -418,9 +418,15 @@ class Server:
         *,
         factory: bool = False,
     ) -> None:
+        if config is None:
+            config = Config()
+        elif not isinstance(config, Config):  # pyright: ignore[reportUnnecessaryIsInstance] - Runtime guard for untyped callers.
+            raise TypeError(
+                f'config must be a Config or None, got {type(config).__name__}'
+            )
         self.app = app
         self.factory = factory
-        self.config = Config() if config is None else config
+        self.config = config
         self._state_lock = threading.Lock()
         self._generation: _ServeGeneration | None = None
         self._addresses: tuple[str, ...] = ()
@@ -452,31 +458,23 @@ class Server:
                 self._started_waiters.remove(waiter)
 
     async def wait_started(self) -> None:
-        """
-        Wait until this server is accepting connections.
+        """Wait until listeners are bound, lifespan startup has finished, and the server is accepting connections.
 
-        Resolves once listeners are bound, lifespan startup has completed, and
-        the server is accepting connections.
-
-        If startup fails, raises the startup error. Raises `RuntimeError`
-        if the server is already shutting down.
-
-        A failure is delivered to callers waiting for that startup. A later
-        call waits for the next serve generation rather than repeating a
-        previous generation's error.
+        Startup failures propagate to callers waiting on that generation; a
+        later call waits for the next serve generation instead of replaying a
+        prior error.
 
         Raises:
             RuntimeError: If the server is already shutting down, or if
                 lifespan startup fails.
-            BaseException: Any startup error raised while binding listeners,
-                preparing TLS, or running lifespan startup.
+            BaseException: Any error raised while binding listeners, preparing
+                TLS, or running lifespan startup.
 
-        Partial example:
-
-        ```python
-        serving = asyncio.create_task(server.serve())
-        await server.wait_started()
-        ```
+        Examples:
+            ```python
+            serving = asyncio.create_task(server.serve())
+            await server.wait_started()
+            ```
         """
         loop = asyncio.get_running_loop()
         with self._state_lock:
@@ -512,21 +510,18 @@ class Server:
 
     @property
     def addresses(self) -> tuple[str, ...]:
-        """
-        Resolved listener addresses, in `Config.bind` string form.
+        """Resolved listener addresses in `Config.bind` string form.
 
         Empty until [`serve()`][h2corn.Server.serve] has bound the listeners.
-        Unlike `Config.bind`, these carry the port the kernel actually
-        assigned — bind to port `0` and read the address back from here:
+        Carries the kernel-assigned port when bound to port `0`.
 
-        Partial example:
-
-        ```python
-        server = Server(app, Config(bind=('127.0.0.1:0',)))
-        serving = asyncio.create_task(server.serve())
-        await server.wait_started()
-        print(server.addresses)
-        ```
+        Examples:
+            ```python
+            server = Server(app, Config(bind=('127.0.0.1:0',)))
+            serving = asyncio.create_task(server.serve())
+            await server.wait_started()
+            print(server.addresses)
+            ```
         """
         with self._state_lock:
             return self._addresses
@@ -702,37 +697,26 @@ class Server:
         return generation
 
     async def serve(self) -> None:
-        """
-        Run the server until shutdown.
+        """Run the server until [`shutdown()`][h2corn.Server.shutdown] or task cancellation.
 
-        Binds the configured listeners, runs ASGI lifespan startup, processes
-        requests, then runs lifespan shutdown after the native drain has fully
-        released the application.
+        Binds listeners, runs lifespan startup, serves requests, drains
+        in-flight work, and then runs lifespan shutdown. Reusable sequentially
+        once a generation releases; concurrent calls raise `RuntimeError`.
 
-        One lifecycle at a time, reusable afterwards: once a `serve()` call
-        has fully finished, the same `Server` can `serve()` again with fresh
-        shutdown state, while a second concurrent call raises `RuntimeError`.
-        Cancelling the `serve()` task does not abort in-flight work — it
-        triggers the same bounded graceful drain as
-        [`shutdown()`][h2corn.Server.shutdown] and re-raises the cancellation
-        once that drain finishes or its budget runs out.
-
-        Cooperative asynchronous requests cannot hold the caller waiting past
-        the drain budget. An application that catches `CancelledError` and
-        never finishes may still retain the server after `serve()` raises
-        `RuntimeError`; lifespan shutdown runs after those requests release,
-        and the same `Server` cannot `serve()` again until then. A synchronous
-        Python call that blocks the event-loop thread cannot be preempted
-        in-process; use supervised workers when a hard kill bound is required.
-
-        The original serving or startup error remains the public failure if
-        rollback also fails. A later cleanup failure is reported through the
-        owning event loop's exception handler.
+        Cancelling the `serve()` task triggers the same bounded graceful drain
+        as `shutdown()` and re-raises `CancelledError` once the drain settles
+        or times out. If a cancellation-resistant request outlives the drain
+        budget, `serve()` raises `RuntimeError` while
+        [`is_draining`][h2corn.Server.is_draining] stays true until cleanup and
+        lifespan shutdown finish. Blocking synchronous Python code cannot be
+        preempted in-process; use [`serve`][h2corn.serve] when a hard kill
+        bound is required. Startup/serving errors take precedence over rollback
+        errors; deferred cleanup failures go to the loop's exception handler.
 
         Raises:
             NotImplementedError: If `Config.workers` is not 1, or an enabled
-                option (such as `unix:` listeners or `user`/`group`) is
-                unsupported on this platform.
+                option (`unix:` listeners, `user`/`group`) is unsupported on
+                this platform.
             ValueError: If `Config.pidfile` is combined with `user`/`group`,
                 TLS PEM material or native configuration is invalid, or a user
                 or group cannot be resolved.
@@ -1272,53 +1256,49 @@ def serve(
     *,
     factory: bool = False,
 ) -> None:
-    """
-    Start the server. This is the primary programmatic entrypoint and matches
-    the behavior of the `h2corn` CLI. For an in-process lifecycle, use
-    [`Server`][h2corn.Server].
+    """Start the server, matching the `h2corn` CLI.
 
-    On Unix, the call goes through the multi-worker supervisor, even for
-    `workers=1`, so signal handling, inherited listeners, and worker lifecycle
-    stay identical to the CLI. On Windows, a single in-process worker is used.
-
-    Blocks until the server is asked to shut down via one of:
-
-    | Signal              | Effect                                          |
-    | ------------------- | ----------------------------------------------- |
-    | `SIGINT` / `SIGTERM`| Graceful shutdown                               |
-    | `SIGHUP`            | Rolling worker reload                           |
-    | `SIGTTIN`           | Scale workers up by one                         |
-    | `SIGTTOU`           | Scale workers down by one                       |
+    On Unix, runs the multi-worker supervisor (even for `workers=1`) with
+    inherited listeners and process signal handling (`SIGINT`/`SIGTERM`,
+    `SIGHUP`, `SIGTTIN`, `SIGTTOU`; see
+    [Operations](../guide/operations.md#signals)). On Windows, runs a single
+    in-process worker. For in-process embedding inside an existing event loop,
+    use [`Server`][h2corn.Server].
 
     Args:
-        app: An ASGI 3 application callable, or its synchronous zero-argument
+        app: An ASGI 3 application callable, or a synchronous zero-argument
             constructor when `factory=True`.
-        config: Server configuration. Defaults to `Config()` (one worker,
-            bound to `127.0.0.1:8000`).
-        factory: Treat `app` as a synchronous zero-argument application factory.
-            Each effective request loop constructs and starts its own instance
-            while that loop is running, on every worker generation. Without
-            this flag the supplied app is shared across request loops.
+        config: Server configuration; defaults to `Config()`.
+        factory: Treat `app` as a synchronous zero-argument factory called once
+            per request loop on each worker generation. Without this flag,
+            `app` is shared across request loops.
 
     Raises:
+        TypeError: If `config` is neither `None` nor a [`Config`][h2corn.Config]
+            instance.
         ValueError: If TLS PEM material, native configuration, or the
             configured user/group is invalid.
         OSError: If reading TLS files, creating the pidfile, or binding a
             listener socket fails.
-        NotImplementedError: If a configured option (such as `workers > 1`,
-            `unix:` listeners, `user`/`group`, or `loop='uvloop'`) is
-            unsupported on this platform.
+        NotImplementedError: If a configured option (`workers > 1`, `unix:`
+            listeners, `user`/`group`, or `loop='uvloop'`) is unsupported on
+            this platform.
         ModuleNotFoundError: If `config.loop == 'uvloop'` without `uvloop`
             installed.
         RuntimeError: If workers fail to start or exit repeatedly during
             supervision, or if lifespan startup/shutdown fails in-process.
 
     Examples:
-        `examples/embedded.py` shows the [`Server`][h2corn.Server] alternative:
-        one worker inside an event loop you already own, rather than the
-        supervisor this starts.
+        ```python
+        from h2corn import Config, serve
+
+        serve(app, Config(workers=4))
+        ```
     """
-    config = Config() if config is None else config
+    if config is None:
+        config = Config()
+    elif not isinstance(config, Config):  # pyright: ignore[reportUnnecessaryIsInstance] - Runtime guard for untyped callers.
+        raise TypeError(f'config must be a Config or None, got {type(config).__name__}')
     if sys.platform != 'win32':
         from h2corn._supervisor import serve_with_supervisor
 

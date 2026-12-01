@@ -952,7 +952,7 @@ async def test_http1_websocket_idle_session_ignores_timeout_request_body_idle() 
                 path='/*',
                 max_request_body_size=0,
                 timeout_request_body_idle=0.01,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )
@@ -994,7 +994,7 @@ async def test_h2_websocket_idle_session_ignores_timeout_request_body_idle() -> 
                 path='/*',
                 max_request_body_size=0,
                 timeout_request_body_idle=0.01,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )
@@ -1418,13 +1418,13 @@ async def test_http1_h2c_upgrade_round_trip() -> None:
 
     config = Config(
         port=0,
-        h2_timeout_response_stall=0.05,
+        timeout_h2_response_stall=0.05,
         request_policies=(
             RequestPolicy(
                 path='/stream',
                 max_request_body_size=0,
                 timeout_request_body_idle=0,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )

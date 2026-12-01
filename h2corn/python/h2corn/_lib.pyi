@@ -14,7 +14,7 @@ __all__ = [
 ]
 
 class SendAfterCloseError(OSError):
-    """Raised when an application sends on a stream the server has already closed."""
+    """Raised when an application sends on an HTTP or WebSocket stream the server has already closed."""
 
 @final
 class _PreparedTls:
@@ -34,12 +34,11 @@ def prepare_tls(
     rejects bad cert/key/CA bytes before any worker starts.
 
     Args:
-        config (Config): The server configuration to extract from.
-        tls_material (TlsMaterial | None): PEM certificate, key and CA bytes;
-            ``None`` serves plaintext.
+        config: The server configuration to extract from.
+        tls_material: PEM certificate, key and CA bytes; `None` serves plaintext.
 
     Returns:
-        _PreparedTls: The prepared acceptor, to be handed to every worker.
+        The prepared acceptor, to be handed to every worker.
 
     Raises:
         ValueError: If `config` contains an invalid native setting or
@@ -51,11 +50,8 @@ def emit_banner(config: Config, tls: _PreparedTls) -> None:
     """Print the startup banner for a validated server configuration.
 
     Args:
-        config (Config): The validated server configuration.
-        tls (_PreparedTls): The prepared acceptor, which decides whether the banner says HTTPS.
-
-    Returns:
-        None: The banner has been emitted.
+        config: The validated server configuration.
+        tls: The prepared acceptor, which decides whether the banner says HTTPS.
 
     Raises:
         ValueError: If `config` contains an invalid native setting.
@@ -83,20 +79,18 @@ def serve_fds(
     reused here. There is no path that reopens certificate files in a worker.
 
     Args:
-        prepared_application (PreparedApplication): The primary loop's prepared app and source.
-        fds (`list[int]`): Listener descriptors to borrow and duplicate.
-        config (Config): The validated server configuration.
-        shutdown_trigger (Awaitable[str]): Awaited to begin a graceful shutdown.
-        retire_trigger (Callable[[], None] | None): Called when accepting stops
-            while in-flight requests drain.
-        ready_trigger (Callable[[BaseException | None], None] | None): Called with
-            ``None`` when the worker accepts connections, or a startup error
-            before retained rollback.
-        quiesce_fd (int | None): Descriptor signalling quiesce; borrowed and duplicated on Unix.
-        prepared_tls (_PreparedTls): The acceptor built once by ``prepare_tls``.
+        prepared_application: The primary loop's prepared app and source.
+        fds: Listener descriptors to borrow and duplicate.
+        config: The validated server configuration.
+        shutdown_trigger: Awaited to begin a graceful shutdown.
+        retire_trigger: Called when accepting stops while in-flight requests drain.
+        ready_trigger: Called with `None` when the worker accepts connections,
+            or a startup error before retained rollback.
+        quiesce_fd: Descriptor signalling quiesce; borrowed and duplicated on Unix.
+        prepared_tls: The acceptor built once by `prepare_tls`.
 
     Returns:
-        Awaitable[None]: Completes when the worker has stopped serving.
+        Completes when the worker has stopped serving.
 
     Raises:
         ValueError: If `fds` or `config` contains an invalid value,

@@ -8,7 +8,7 @@ use crate::http::types::{HttpStatusCode, RequestHead, status_code};
 pub(crate) struct ResolvedRequestPolicy {
     pub(crate) max_request_body_size: Option<NonZeroU64>,
     pub(crate) timeout_request_body_idle: Option<Duration>,
-    pub(crate) h2_timeout_response_stall: Option<Duration>,
+    pub(crate) timeout_h2_response_stall: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +105,7 @@ impl Default for RequestPolicies {
             default: ResolvedRequestPolicy {
                 max_request_body_size: None,
                 timeout_request_body_idle: None,
-                h2_timeout_response_stall: None,
+                timeout_h2_response_stall: None,
             },
             rules: Box::new([]),
         }
@@ -182,7 +182,7 @@ mod tests {
         ResolvedRequestPolicy {
             max_request_body_size: size,
             timeout_request_body_idle: body_idle.map(Duration::from_secs),
-            h2_timeout_response_stall: stall.map(Duration::from_secs),
+            timeout_h2_response_stall: stall.map(Duration::from_secs),
         }
     }
 

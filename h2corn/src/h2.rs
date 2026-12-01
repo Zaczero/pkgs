@@ -633,7 +633,7 @@ where
         },
     };
     ctx.writer
-        .register_stream(stream_id, policy.h2_timeout_response_stall);
+        .register_stream(stream_id, policy.timeout_h2_response_stall);
     if let Some(rejected) = spawn_request_stream(
         stream_id,
         request,
@@ -766,7 +766,7 @@ where
     let stream_id = StreamId::new(1).expect("value is non-zero");
     connection
         .writer
-        .register_stream(stream_id, policy.h2_timeout_response_stall);
+        .register_stream(stream_id, policy.timeout_h2_response_stall);
     if let Some(rejected) = spawn_request_stream(
         stream_id,
         request,

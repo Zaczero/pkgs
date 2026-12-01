@@ -292,8 +292,8 @@ async def test_h2_socket_backpressure_preserves_upload_reset_and_sibling_respons
         lifespan='off',
         certfile=certfile,
         keyfile=keyfile,
-        h2_timeout_response_stall=None,
-        h2_timeout_write=None,
+        timeout_h2_response_stall=None,
+        timeout_h2_write=None,
     )
     context = client_context(certfile, alpn=['h2']) if certfile is not None else None
     async with running_server(app, config) as server:

@@ -1,5 +1,5 @@
 import asyncio
-from urllib.request import urlopen
+import http.client
 
 from h2corn import Config, Server
 from h2corn.types import Receive, Scope, Send
@@ -11,6 +11,16 @@ async def app(scope: Scope, receive: Receive, send: Send) -> None:
     await send({'type': 'http.response.body', 'body': b'Hello, world!'})
 
 
+def fetch(address: str) -> tuple[int, bytes]:
+    connection = http.client.HTTPConnection(address, timeout=5)
+    try:
+        connection.request('GET', '/')
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
 async def main() -> None:
     server = Server(
         app,
@@ -19,12 +29,11 @@ async def main() -> None:
     serving = asyncio.create_task(server.serve())
     try:
         await server.wait_started()
-        url = f'http://{server.addresses[0]}/'
         # Keep the event loop free to serve the synchronous client's request.
-        with await asyncio.to_thread(urlopen, url, timeout=5) as response:  # ruff: ignore[suspicious-url-open-usage] - The URL is the local HTTP listener above.
-            assert response.status == 200
-            assert response.read() == b'Hello, world!'
-            print(f'embedded request: {response.status}')
+        status, body = await asyncio.to_thread(fetch, server.addresses[0])
+        assert status == 200
+        assert body == b'Hello, world!'
+        print(f'embedded request: {status}')
     finally:
         server.shutdown()
         await serving

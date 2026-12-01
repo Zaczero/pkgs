@@ -170,7 +170,7 @@ def _request_policy_types_are_precise(
     assert_type(policy.path, str)
     assert_type(policy.max_request_body_size, int | None)
     assert_type(policy.timeout_request_body_idle, float | None)
-    assert_type(policy.h2_timeout_response_stall, float | None)
+    assert_type(policy.timeout_h2_response_stall, float | None)
     assert_type(config.request_policies, tuple[RequestPolicy, ...])
 
 
@@ -179,14 +179,14 @@ def test_request_policy_is_available_from_the_public_package() -> None:
         path='/example.Chat/*',
         max_request_body_size=0,
         timeout_request_body_idle=0,
-        h2_timeout_response_stall=60,
+        timeout_h2_response_stall=60,
     )
     partial = RequestPolicy(path='/upload/*', max_request_body_size=0)
 
     assert h2corn.RequestPolicy is RequestPolicy
     assert policy.timeout_request_body_idle == 0.0
     assert partial.timeout_request_body_idle is None
-    assert partial.h2_timeout_response_stall is None
+    assert partial.timeout_h2_response_stall is None
     assert 'RequestPolicy' in dir(h2corn)
 
 

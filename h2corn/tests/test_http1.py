@@ -1550,7 +1550,7 @@ async def test_http1_request_policy_allows_buffered_and_chunked_uploads() -> Non
                 path='/upload/*',
                 max_request_body_size=0,
                 timeout_request_body_idle=0,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )
@@ -1604,7 +1604,7 @@ async def test_http1_request_policy_selects_before_100_continue() -> None:
                 path='/upload',
                 max_request_body_size=0,
                 timeout_request_body_idle=0,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )
@@ -1661,7 +1661,7 @@ async def test_http1_request_policy_owns_body_idle_timeout() -> None:
                 path='/slow',
                 max_request_body_size=0,
                 timeout_request_body_idle=0.8,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )
@@ -1746,7 +1746,7 @@ async def test_http1_native_grpc_is_rejected_even_with_an_unlimited_path_policy(
                 path='/rpc',
                 max_request_body_size=0,
                 timeout_request_body_idle=0,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )
@@ -1779,7 +1779,7 @@ async def test_h2c_native_grpc_upgrade_is_rejected_before_switching_protocols() 
                 path='/rpc',
                 max_request_body_size=0,
                 timeout_request_body_idle=0,
-                h2_timeout_response_stall=0,
+                timeout_h2_response_stall=0,
             ),
         ),
     )
