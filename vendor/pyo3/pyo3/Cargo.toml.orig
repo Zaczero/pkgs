@@ -100,6 +100,7 @@ pyo3-build-config = { path = "pyo3-build-config", version = "=0.30.1" }
 default = ["macros"]
 
 # Enables support for `async fn` for `#[pyfunction]` and `#[pymethods]`.
+asyncio-selector = ["experimental-async"]
 experimental-async = ["macros", "pyo3-macros/experimental-async"]
 
 # Enables pyo3::inspect module and additional type information on FromPyObject

@@ -6,50 +6,13 @@ use alloc::sync::Arc;
 use alloc::task::Wake;
 use pyo3_macros::pyfunction;
 
-/// Lazy `asyncio.Future` wrapper, implementing [`Wake`] by calling `Future.set_result`.
-///
-/// asyncio future is let uninitialized until [`initialize_future`][1] is called.
-/// If [`wake`][2] is called before future initialization (during Rust future polling),
-/// [`initialize_future`][1] will return `None` (it is roughly equivalent to `asyncio.sleep(0)`)
-///
-/// [1]: AsyncioWaker::initialize_future
-/// [2]: AsyncioWaker::wake
-pub struct AsyncioWaker(PyOnceLock<Option<LoopAndFuture>>);
-
-impl AsyncioWaker {
-    pub(super) fn new() -> Self {
-        Self(PyOnceLock::new())
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.0.take();
-    }
-
-    pub(super) fn initialize_future<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Option<&Bound<'py, PyAny>>> {
-        let init = || LoopAndFuture::new(py).map(Some);
-        let loop_and_future = self.0.get_or_try_init(py, init)?.as_ref();
-        Ok(loop_and_future.map(|LoopAndFuture { future, .. }| future.bind(py)))
-    }
-}
-
-impl Wake for AsyncioWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref()
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        Python::attach(|py| {
-            if let Some(loop_and_future) = self.0.get_or_init(py, || None) {
-                loop_and_future
-                    .set_result(py)
-                    .expect("unexpected error in coroutine waker");
-            }
-        });
-    }
-}
+#[cfg(not(all(wip_feature_std, feature = "asyncio-selector")))]
+#[path = "waker/portable.rs"]
+mod bridge;
+#[cfg(all(wip_feature_std, feature = "asyncio-selector"))]
+#[path = "waker/owned.rs"]
+mod bridge;
+pub(super) use bridge::AsyncioWaker;
 
 struct LoopAndFuture {
     event_loop: Py<PyAny>,

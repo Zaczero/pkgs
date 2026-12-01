@@ -110,6 +110,7 @@ chrono-local = [
     "dep:iana-time-zone",
 ]
 default = ["macros"]
+asyncio-selector = ["experimental-async"]
 experimental-async = [
     "macros",
     "pyo3-macros/experimental-async",
