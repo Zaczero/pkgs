@@ -40,6 +40,16 @@ and installed-wheel tests:
 - `known_profile_diagnostic(line)`: recognize narrowly justified diagnostics.
   Other profile-use warnings fail the build.
 
+A package that needs a system service can provide `tools/ci_before_pgo.sh` to
+install host prerequisites. Its optional `release_service(work)` context manager
+starts the service before the cibuildwheel phases and stops it on exit, including
+on failure. Both containers see `work` at `/pgo`; keep database contents and
+credentials outside that artifact directory. Packages without a service use the
+same release path without either hook. Set `ATOMIC_COUNTERS = True` in an adapter
+when its training operations execute native code on multiple threads. For local
+native dependencies outside the package, `native-inputs` lists repository-relative
+file patterns to include in the compiler/profile identity.
+
 Declare training dependencies in the `pgo` dependency group. Collection receipts
 list the planned leaves, rational weights, verified useful-work denominators,
 expected native function families, generator image hashes, and exact worker raw

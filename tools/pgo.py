@@ -106,11 +106,7 @@ def flags(phase: str, config: dict, adapter, profile: Path | None) -> list[str]:
         return list(common)
     if phase == 'generate':
         atomic_counters = (
-            getattr(
-                adapter,
-                'ATOMIC_COUNTERS',
-                Path(getattr(adapter, 'PACKAGE', '')).name == 'h2corn',
-            )
+            getattr(adapter, 'ATOMIC_COUNTERS', False)
             and _ATOMIC_COUNTER_FLAG not in adapter.GENERATE_FLAGS
         )
         return [
@@ -180,6 +176,8 @@ def build(
         verify_feedback(output / 'build.log', adapter)
     receipt = wheel.with_suffix('.build.json')
     record = json.loads(receipt.read_text())
+    if phase == 'use' and profile is not None:
+        record.update(optimization='pgo', profile=file_identity(profile))
     record['rustflags'] = pipeline_flags(config)
     receipt.write_text(json.dumps(record, indent=2) + '\n')
     return wheel
@@ -221,7 +219,6 @@ def release(
             f'{package.name}: PGO build {selected_build!r} is not configured'
         )
     resolved_target = target_for_build(config, selected_build)
-    work.mkdir(parents=True)
     output.mkdir(parents=True, exist_ok=True)
     source = source_identity(package)
     expected_python = source_python_members(package)
@@ -332,7 +329,7 @@ def release(
                         'uv',
                         'tool',
                         'run',
-                        'cibuildwheel==4.3.4',
+                        'cibuildwheel==4.3.5',
                         str(package),
                         '--output-dir',
                         str(stage / 'wheels'),
@@ -482,14 +479,18 @@ def main() -> None:
     elif arguments.command == 'check-profile':
         check_profile(arguments.profile, package, config, target=arguments.target)
     else:
-        release(
-            package,
-            config,
-            adapter,
-            arguments.output.resolve(),
-            arguments.work.resolve(),
-            build_id=arguments.build,
-        )
+        work = arguments.work.resolve()
+        work.mkdir(parents=True)
+        service = getattr(adapter, 'release_service', None)
+        with service(work) if service is not None else nullcontext():
+            release(
+                package,
+                config,
+                adapter,
+                arguments.output.resolve(),
+                work,
+                build_id=arguments.build,
+            )
 
 
 if __name__ == '__main__':

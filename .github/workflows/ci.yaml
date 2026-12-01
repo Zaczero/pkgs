@@ -217,10 +217,11 @@ jobs:
 
       - name: Validate docs frontmatter and navigation
         run: |
-          uv run --no-project --with pyyaml python3 tools/docs/check_frontmatter.py gometry/docs
-          uv run --no-project --with pyyaml python3 tools/docs/check_frontmatter.py h2corn/docs
-          uv run --no-project --with pyyaml python3 tools/docs/check_nav.py --config gometry/properdocs.yml --docs-dir gometry/docs
-          uv run --no-project --with pyyaml python3 tools/docs/check_nav.py --config h2corn/properdocs.yml --docs-dir h2corn/docs
+          for config in */properdocs.yml; do
+            docs="${config%/*}/docs"
+            uv run --no-project --with pyyaml python3 tools/docs/check_frontmatter.py "$docs"
+            uv run --no-project --with pyyaml python3 tools/docs/check_nav.py --config "$config" --docs-dir "$docs"
+          done
 
   codeql:
     name: CodeQL (${{ matrix.language }})

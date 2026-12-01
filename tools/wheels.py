@@ -52,6 +52,14 @@ def compilation_identity(package: Path) -> dict:
         if path.is_file()
     )
     manifest = tomllib.loads((package / 'pyproject.toml').read_text())
+    # Private path crates outside the package are part of the compiled wheel too.
+    for pattern in (
+        manifest.get('tool', {}).get('ci', {}).get('pgo', {}).get('native-inputs', [])
+    ):
+        extra = [file for file in ROOT.glob(pattern) if file.is_file()]
+        if not extra:
+            raise RuntimeError(f'no native release inputs matched {pattern!r}')
+        paths.extend(extra)
     return {
         'files': {
             str(path.relative_to(ROOT)): file_identity(path)['sha256']

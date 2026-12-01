@@ -117,6 +117,10 @@ jobs:
         env:
           CIBW_SKIP: ${{ env.PGO_BUILD }}
 
+      - name: Package profile-training prerequisites
+        if: env.PGO_BUILD != '' && hashFiles(format('{0}/tools/ci_before_pgo.sh', inputs.package)) != ''
+        run: bash "$PACKAGE/tools/ci_before_pgo.sh"
+
       - name: Build and qualify the PGO wheel
         if: env.PGO_BUILD != ''
         run: python tools/pgo.py "$PACKAGE" release --build "$PGO_BUILD" --output dist --work "$RUNNER_TEMP/pgo"
@@ -171,6 +175,7 @@ jobs:
             cp "$staging"/*.tar.gz "$GITHUB_WORKSPACE/dist/"
           else
             uv build --project "$PACKAGE" --sdist --out-dir "$GITHUB_WORKSPACE/dist"
+            python .github/scripts/stage_native_sdist.py "$GITHUB_WORKSPACE/dist"/*.tar.gz
           fi
 
       - name: Build Python distributions

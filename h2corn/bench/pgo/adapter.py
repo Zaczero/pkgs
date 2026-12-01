@@ -11,6 +11,7 @@ from pathlib import Path
 from bench.pgo.build import generator_overlay
 
 GENERATE_FLAGS = ('--cfg=h2corn_pgo_collect',)
+ATOMIC_COUNTERS = True
 PACKAGE = Path(__file__).resolve().parents[2]
 
 
