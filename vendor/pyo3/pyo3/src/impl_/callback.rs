@@ -3,6 +3,7 @@
 use crate::err::{PyErr, PyResult};
 use crate::exceptions::PyOverflowError;
 use crate::ffi::{self, Py_hash_t};
+use crate::types::SendOutput;
 use crate::{BoundObject, IntoPyObject, Py, PyAny, Python};
 use core::ffi::c_int;
 
@@ -50,7 +51,10 @@ mod into_py_callback_output {
 
     use crate::{
         IntoPyObject, Py, PyAny, PyErr, ffi,
-        impl_::callback::{HashCallbackOutput, IntoPyCallbackOutput, WrappingCastTo},
+        impl_::callback::{
+            HashCallbackOutput, IntoPyCallbackOutput, SendSlotOutput, WrappingCastTo,
+        },
+        types::SendOutput,
     };
 
     pub trait Sealed<'py, Target> {}
@@ -67,6 +71,10 @@ mod into_py_callback_output {
     impl<'py, T: IntoPyObject<'py>> Sealed<'py, Py<PyAny>> for T {}
     impl Sealed<'_, Py_hash_t> for HashCallbackOutput {}
     impl<T: WrappingCastTo<Py_hash_t>> Sealed<'_, HashCallbackOutput> for T {}
+    impl<'py, Y: IntoPyObject<'py>, R: IntoPyObject<'py>> Sealed<'py, SendSlotOutput>
+        for SendOutput<Y, R>
+    {
+    }
 }
 
 impl<'py, T, E, U> IntoPyCallbackOutput<'py, U> for Result<T, E>
@@ -99,6 +107,25 @@ impl IntoPyCallbackOutput<'_, Self> for *mut ffi::PyObject {
     #[inline]
     fn convert(self, _: Python<'_>) -> PyResult<Self> {
         Ok(self)
+    }
+}
+
+/// The slot outcome and its owned Python reference.
+#[doc(hidden)]
+pub enum SendSlotOutput {
+    Next(*mut ffi::PyObject),
+    Return(*mut ffi::PyObject),
+}
+
+impl<'py, Y: IntoPyObject<'py>, R: IntoPyObject<'py>> IntoPyCallbackOutput<'py, SendSlotOutput>
+    for SendOutput<Y, R>
+{
+    #[inline]
+    fn convert(self, py: Python<'py>) -> PyResult<SendSlotOutput> {
+        match self {
+            Self::Next(value) => value.convert(py).map(SendSlotOutput::Next),
+            Self::Return(value) => value.convert(py).map(SendSlotOutput::Return),
+        }
     }
 }
 

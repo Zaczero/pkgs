@@ -390,6 +390,99 @@ trampoline! {
     pub fn getbufferproc(slf: *mut ffi::PyObject, buf: *mut ffi::Py_buffer, flags: c_int) -> c_int;
 }
 
+/// Trampoline for `am_send`, which returns a status and writes the object separately.
+///
+/// # Safety
+/// The interpreter must be attached. `slf` and `value` must be valid non-null
+/// pointers to the receiver and argument for `Meth`, and `result` must be writable.
+#[cfg(all(Py_3_10, not(any(PyPy, GraalPy, RustPython))))]
+pub unsafe extern "C" fn sendfunc<Meth: MethodDef<sendfunc::Func>>(
+    slf: *mut ffi::PyObject,
+    value: *mut ffi::PyObject,
+    result: *mut *mut ffi::PyObject,
+) -> ffi::PySendResult {
+    // SAFETY: caller upholds requirements.
+    unsafe { sendfunc::inner(slf, value, result, Meth::METH) }
+}
+
+#[cfg(all(Py_3_10, not(any(PyPy, GraalPy, RustPython))))]
+pub mod sendfunc {
+    use super::*;
+    use crate::{
+        Py, PyAny, PyErr, PyTypeInfo, exceptions::PyStopIteration, impl_::callback::SendSlotOutput,
+        intern, sync::PyOnceLock, types::PyAnyMethods,
+    };
+
+    pub type Func = for<'py> unsafe fn(
+        Python<'py>,
+        *mut ffi::PyObject,
+        *mut ffi::PyObject,
+    ) -> PyResult<SendSlotOutput>;
+
+    /// # Safety
+    /// The interpreter must be attached. `slf` and `value` must be valid non-null
+    /// pointers to the receiver and argument for `f`, and `result` must be writable.
+    pub(crate) unsafe fn inner(
+        slf: *mut ffi::PyObject,
+        value: *mut ffi::PyObject,
+        result: *mut *mut ffi::PyObject,
+        f: Func,
+    ) -> ffi::PySendResult {
+        let trap = PanicTrap::new("uncaught panic at ffi boundary");
+        // SAFETY: this function requires the thread to already be attached.
+        let guard = unsafe { AssumedAttachGuard::new() };
+        let py = guard.python();
+        let run = || {
+            // SAFETY: caller guarantees the receiver and argument are valid for `f`.
+            unsafe { f(py, slf, value) }.or_else(|err| stop_iteration_output(py, err))
+        };
+        let output = cfg_select! {
+            wip_feature_std => std::panic::catch_unwind(run)
+                .unwrap_or_else(|payload| Err(PanicException::from_panic_payload(payload))),
+            _ => run(),
+        };
+        let (status, ptr) = match output {
+            Ok(SendSlotOutput::Next(ptr)) => (ffi::PySendResult::PYGEN_NEXT, ptr),
+            Ok(SendSlotOutput::Return(ptr)) => (ffi::PySendResult::PYGEN_RETURN, ptr),
+            Err(err) => {
+                err.restore(py);
+                (ffi::PySendResult::PYGEN_ERROR, core::ptr::null_mut())
+            }
+        };
+        // SAFETY: caller guarantees `result` is writable. The slot, not PyIter_Send,
+        // owns this out-parameter even when returning an error.
+        unsafe { result.write(ptr) };
+        trap.disarm();
+        status
+    }
+
+    #[cold]
+    fn stop_iteration_output(py: Python<'_>, err: PyErr) -> PyResult<SendSlotOutput> {
+        // PyIter_Send's fallback unwraps StopIteration, but the am_send path does not.
+        if !err.is_instance_of::<PyStopIteration>(py) {
+            return Err(err);
+        }
+        let exc = err.into_value(py).into_bound(py).into_any();
+        // A lazy subclass constructor can fail with a different exception.
+        if !exc.is_instance_of::<PyStopIteration>() {
+            return Err(PyErr::from_value(exc));
+        }
+
+        // Use the built-in descriptor to bypass subclass `value` overrides without
+        // reading a Python object layout or racing mutation in free-threaded builds.
+        static VALUE_DESCRIPTOR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        let descriptor = VALUE_DESCRIPTOR.get_or_try_init(py, || {
+            PyStopIteration::type_object(py)
+                .getattr(intern!(py, "value"))
+                .map(Bound::unbind)
+        })?;
+        descriptor
+            .bind(py)
+            .call_method1(intern!(py, "__get__"), (exc,))
+            .map(|value| SendSlotOutput::Return(value.into_ptr()))
+    }
+}
+
 /// Releasebufferproc is a special case where the function cannot return an error,
 /// so we use trampoline_unraisable.
 /// # Safety

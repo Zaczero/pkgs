@@ -179,13 +179,6 @@ pub struct PyMappingMethods {
     pub mp_ass_subscript: Option<object::objobjargproc>,
 }
 
-#[cfg(Py_3_10)]
-pub type sendfunc = unsafe extern "C" fn(
-    iter: *mut PyObject,
-    value: *mut PyObject,
-    result: *mut *mut PyObject,
-) -> object::PySendResult;
-
 #[repr(C)]
 #[derive(Clone, Default)]
 pub struct PyAsyncMethods {
@@ -193,7 +186,7 @@ pub struct PyAsyncMethods {
     pub am_aiter: Option<object::unaryfunc>,
     pub am_anext: Option<object::unaryfunc>,
     #[cfg(Py_3_10)]
-    pub am_send: Option<sendfunc>,
+    pub am_send: Option<crate::sendfunc>,
 }
 
 #[repr(C)]

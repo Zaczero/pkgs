@@ -48,7 +48,7 @@ pub use self::genericalias::PyGenericAlias;
 #[doc(inline)]
 pub use self::int::PyInt;
 #[doc(inline)]
-pub use self::iterator::PyIterator;
+pub use self::iterator::{PyIterator, SendOutput};
 #[doc(inline)]
 pub use self::list::{PyList, PyListMethods};
 #[doc(inline)]

@@ -16,7 +16,7 @@ use crate::{
     Bound, Py, PyAny, PyErr, PyResult, Python,
     coroutine::{cancel::ThrowCallback, waker::AsyncioWaker},
     exceptions::{PyAttributeError, PyRuntimeError, PyStopIteration},
-    types::{PyIterator, PyString, string::PyStringMethods},
+    types::{PyIterator, PyString, SendOutput, string::PyStringMethods},
 };
 
 pub(crate) mod cancel;
@@ -28,6 +28,7 @@ const COROUTINE_REUSED_ERROR: &str = "cannot reuse already awaited coroutine";
 
 /// Python coroutine wrapping a [`Future`].
 #[pyclass(crate = "crate")]
+#[cfg_attr(any(all(Py_3_10, not(Py_LIMITED_API)), Py_3_14), pyo3(immutable_type))]
 pub struct Coroutine {
     name: Option<Py<PyString>>,
     qualname_prefix: Option<&'static str>,
@@ -66,7 +67,11 @@ impl Coroutine {
         }
     }
 
-    fn poll(&mut self, py: Python<'_>, throw: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+    fn poll_step(
+        &mut self,
+        py: Python<'_>,
+        throw: Option<Py<PyAny>>,
+    ) -> PyResult<SendOutput<Py<PyAny>>> {
         // raise if the coroutine has already been run to completion
         let future_rs = match self.future {
             Some(ref mut fut) => fut,
@@ -104,7 +109,7 @@ impl Coroutine {
         };
         if let Poll::Ready(res) = res {
             self.close();
-            return Err(PyStopIteration::new_err((res?,)));
+            return res.map(SendOutput::Return);
         }
 
         // otherwise, initialize the waker `asyncio.Future`
@@ -114,12 +119,23 @@ impl Coroutine {
             if let Some(future) = PyIterator::from_object(&future).unwrap().next() {
                 // future has not been leaked into Python for now, and Rust code can only call
                 // `set_result(None)` in `Wake` implementation, so it's safe to unwrap
-                return Ok(future.unwrap().into());
+                return Ok(SendOutput::Next(future.unwrap().into()));
             }
         }
         // if waker has been waken during future polling, this is roughly equivalent to
         // `await asyncio.sleep(0)`, so just yield `None`.
-        Ok(py.None())
+        Ok(SendOutput::Next(py.None()))
+    }
+
+    fn poll_as_python_method(
+        &mut self,
+        py: Python<'_>,
+        throw: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        match self.poll_step(py, throw)? {
+            SendOutput::Next(value) => Ok(value),
+            SendOutput::Return(value) => Err(PyStopIteration::new_err((value,))),
+        }
     }
 }
 
@@ -146,11 +162,19 @@ impl Coroutine {
     }
 
     fn send(&mut self, py: Python<'_>, _value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.poll(py, None)
+        self.poll_as_python_method(py, None)
+    }
+
+    fn __am_send__(
+        &mut self,
+        py: Python<'_>,
+        _value: &Bound<'_, PyAny>,
+    ) -> PyResult<SendOutput<Py<PyAny>>> {
+        self.poll_step(py, None)
     }
 
     fn throw(&mut self, py: Python<'_>, exc: Py<PyAny>) -> PyResult<Py<PyAny>> {
-        self.poll(py, Some(exc))
+        self.poll_as_python_method(py, Some(exc))
     }
 
     fn close(&mut self) {
@@ -165,6 +189,6 @@ impl Coroutine {
     }
 
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.poll(py, None)
+        self.poll_as_python_method(py, None)
     }
 }

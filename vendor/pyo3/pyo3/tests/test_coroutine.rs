@@ -479,3 +479,193 @@ fn test_async_function_args_kwargs() {
         py_run!(py, *locals, test);
     });
 }
+
+#[pyfunction]
+async fn return_value(value: Py<PyAny>) -> Py<PyAny> {
+    value
+}
+
+#[test]
+fn return_identity_and_reuse() {
+    Python::attach(|py| {
+        let return_value = wrap_pyfunction!(return_value, py).unwrap();
+        py_run!(
+            py,
+            return_value,
+            &handle_windows(
+                r#"
+            async def drive(return_value=return_value):
+                for value in (None, (), (42, 43), StopIteration("inner")):
+                    coro = return_value(value)
+                    assert await coro is value
+                    for resume in (lambda: coro.send(None), lambda: next(coro)):
+                        try:
+                            resume()
+                        except RuntimeError as err:
+                            assert str(err) == "cannot reuse already awaited coroutine"
+                        else:
+                            raise AssertionError("expected reuse to fail")
+                    try:
+                        await coro
+                    except RuntimeError as err:
+                        assert str(err) == "cannot reuse already awaited coroutine"
+                    else:
+                        raise AssertionError("expected reuse to fail")
+
+                    for resume in (lambda coro: coro.send(None), next):
+                        try:
+                            resume(return_value(value))
+                        except StopIteration as err:
+                            assert err.value is value
+                        else:
+                            raise AssertionError("expected completion")
+
+            asyncio.run(drive())
+        "#
+            )
+        );
+    });
+}
+
+#[test]
+fn coroutine_throw_preserves_value_and_closes() {
+    #[pyfunction]
+    async fn return_thrown(#[pyo3(cancel_handle)] mut cancel: CancelHandle) -> Py<PyAny> {
+        cancel.cancelled().await
+    }
+
+    Python::attach(|py| {
+        let return_thrown = wrap_pyfunction!(return_thrown, py).unwrap();
+        let return_value = wrap_pyfunction!(return_value, py).unwrap();
+        py_run!(py, return_thrown return_value, &handle_windows(r#"
+            async def drive(return_thrown=return_thrown, return_value=return_value, asyncio=asyncio):
+                value = ValueError("thrown")
+                coro = return_thrown()
+                yielded = coro.send(None)
+                assert isinstance(yielded, asyncio.Future) and not yielded.done()
+                try:
+                    coro.throw(value)
+                except StopIteration as err:
+                    assert err.value is value
+                else:
+                    raise AssertionError("throw should complete with the caught value")
+
+                coro = return_value(None)
+                try:
+                    coro.throw(value)
+                except ValueError as err:
+                    assert err is value
+                else:
+                    raise AssertionError("throw should propagate an unhandled exception")
+                try:
+                    await coro
+                except RuntimeError as err:
+                    assert str(err) == "cannot reuse already awaited coroutine"
+                else:
+                    raise AssertionError("throw should close the coroutine")
+
+            asyncio.run(drive())
+        "#));
+    });
+}
+
+#[cfg(all(Py_3_10, not(any(PyPy, GraalPy, RustPython))))]
+mod send_slot {
+    use super::*;
+    use pyo3::{
+        exceptions::{PyRuntimeError, PyStopIteration},
+        ffi,
+        types::{PyIterator, iterator::PySendResult},
+    };
+
+    #[test]
+    fn task_finishes_when_future_raises_stop_iteration() {
+        #[pyfunction]
+        async fn raises_stop() -> PyResult<()> {
+            Err(PyStopIteration::new_err("finished"))
+        }
+
+        Python::attach(|py| {
+            let raises_stop = wrap_pyfunction!(raises_stop, py).unwrap();
+            py_run!(
+                py,
+                raises_stop,
+                &handle_windows(
+                    r#"
+                loop = asyncio.new_event_loop()
+                try:
+                    task = asyncio.Task(raises_stop(), loop=loop)
+                    # Observe completion without awaiting a task that could remain pending.
+                    loop.run_until_complete(asyncio.sleep(0))
+                    assert task.done()
+                    assert task.result() == "finished"
+                finally:
+                    loop.close()
+            "#
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn coroutine_slot_rejects_reentrant_poll_and_reuse() {
+        #[pyfunction]
+        async fn call_during_poll(callback: Py<PyAny>) -> PyResult<()> {
+            Python::attach(|py| callback.bind(py).call0().map(drop))
+        }
+
+        #[pyfunction]
+        fn check_send_error(coro: &Bound<'_, PyIterator>, expected: &str) {
+            let py = coro.py();
+            let none = py.None();
+            let mut result = none.as_ptr();
+            // SAFETY: both objects are live and `result` points to writable storage.
+            let status = unsafe { ffi::PyIter_Send(coro.as_ptr(), none.as_ptr(), &raw mut result) };
+            assert_eq!(status, ffi::PySendResult::PYGEN_ERROR);
+            assert!(result.is_null());
+            let err = PyErr::take(py).unwrap();
+            assert!(err.is_instance_of::<PyRuntimeError>(py));
+            assert_eq!(err.value(py).str().unwrap(), expected);
+        }
+
+        Python::attach(|py| {
+            let call_during_poll = wrap_pyfunction!(call_during_poll, py).unwrap();
+            let check_send_error = wrap_pyfunction!(check_send_error, py).unwrap();
+            let globals = [
+                ("call_during_poll", &call_during_poll),
+                ("check_send_error", &check_send_error),
+            ]
+            .into_py_dict(py)
+            .unwrap();
+            py.run(
+                c"def callback():
+    check_send_error(coro, 'Already borrowed')
+    try:
+        coro.send(None)
+    except RuntimeError as err:
+        assert str(err) == 'Already borrowed'
+    else:
+        raise AssertionError('expected reentrant send to fail')
+coro = call_during_poll(callback)",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            let coro = globals
+                .get_item("coro")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyIterator>()
+                .unwrap();
+            let none = py.None();
+            assert!(
+                matches!(coro.send(none.bind(py)).unwrap(), PySendResult::Return(value) if value.is_none())
+            );
+            check_send_error
+                .call1((&coro, "cannot reuse already awaited coroutine"))
+                .unwrap();
+            // Break the fixture's Python globals -> coroutine links.
+            globals.clear();
+        });
+    }
+}

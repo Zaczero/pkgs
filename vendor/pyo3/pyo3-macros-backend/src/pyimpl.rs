@@ -447,7 +447,9 @@ pub fn method_introspection_code(
         "__repeat__" => "__mul__".into(),
         "__inplace_concat__" => "__iadd__".into(),
         "__inplace_repeat__" => "__imul__".into(),
-        "__getbuffer__" | "__releasebuffer__" | "__traverse__" | "__clear__" => return quote! {},
+        "__getbuffer__" | "__releasebuffer__" | "__traverse__" | "__clear__" | "__am_send__" => {
+            return quote! {};
+        }
         _ => name,
     };
 

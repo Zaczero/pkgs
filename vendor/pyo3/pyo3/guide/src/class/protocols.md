@@ -248,6 +248,25 @@ To express this in Rust, return `PyResult::Err` with a `PyStopIteration` as the 
 - `__aiter__(<self>) -> object`
 - `__anext__(<self>) -> Option<object>`
 
+#### `__am_send__`
+
+An iterator used by an awaitable or generator can implement
+`__am_send__(<self>, value) -> PyResult<SendOutput<Yield, Return>>` to resume execution
+when CPython calls its `Py_am_send` slot. Return [`SendOutput::Next`] to yield or
+[`SendOutput::Return`] to finish with a value without constructing `StopIteration`.
+Both values implement [`IntoPyObject`]. `SendOutput` also works as an infallible
+return type. If the method returns a `StopIteration` error, the slot completes with
+the exception's stored value; other errors propagate.
+
+This slot does not define a Python attribute. Keep `send()` and `__next__()` for
+direct calls and for `await` and `yield from` paths that do not use the slot. The
+method can be declared on any target, but PyO3 only installs the slot on CPython
+when targeting Python 3.10 or later, including the corresponding Stable ABI.
+
+[`IntoPyObject`]: {{#PYO3_DOCS_URL}}/pyo3/conversion/trait.IntoPyObject.html
+[`SendOutput::Next`]: {{#PYO3_DOCS_URL}}/pyo3/types/enum.SendOutput.html#variant.Next
+[`SendOutput::Return`]: {{#PYO3_DOCS_URL}}/pyo3/types/enum.SendOutput.html#variant.Return
+
 ### Mapping & Sequence types
 
 The magic methods in this section can be used to implement Python container types.

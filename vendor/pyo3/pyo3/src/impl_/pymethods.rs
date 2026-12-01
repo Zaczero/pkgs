@@ -50,6 +50,9 @@ pub enum PyMethodDefType {
 /// installs it only on eligible `#[pyclass(immutable_type)]` types.
 pub const PY_TP_VECTORCALL_SLOT: c_int = -1;
 
+/// Internal sentinel for a slot that is not supported on this interpreter.
+pub const PY_SKIP_SLOT: c_int = -2;
+
 #[derive(Copy, Clone, Debug)]
 pub enum PyMethodType {
     PyCFunction(ffi::PyCFunction),
@@ -338,6 +341,34 @@ macro_rules! maybe_vectorcall_new_slot {
 }
 
 pub use crate::maybe_vectorcall_new_slot;
+
+#[cfg(all(Py_3_10, not(any(PyPy, GraalPy, RustPython))))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_am_send_slot {
+    ($cls:ty, $wrapper:ident) => {{
+        type Cls = $cls;
+        $crate::ffi::PyType_Slot {
+            slot: $crate::ffi::Py_am_send,
+            pfunc: $crate::impl_::trampoline::get_trampoline_function!(sendfunc, Cls::$wrapper)
+                as $crate::ffi::sendfunc as _,
+        }
+    }};
+}
+
+#[cfg(not(all(Py_3_10, not(any(PyPy, GraalPy, RustPython)))))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! maybe_am_send_slot {
+    ($cls:ty, $wrapper:ident) => {
+        $crate::ffi::PyType_Slot {
+            slot: $crate::impl_::pymethods::PY_SKIP_SLOT,
+            pfunc: ::core::ptr::null_mut(),
+        }
+    };
+}
+
+pub use crate::maybe_am_send_slot;
 
 impl PyMethodDef {
     /// Define a function that takes no arguments.

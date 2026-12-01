@@ -166,6 +166,9 @@ impl PyTypeBuilder {
     /// # Safety
     /// The given pointer must be valid for the given slot
     unsafe fn push_slot(&mut self, slot: c_int, pfunc: *mut c_void) {
+        if slot == crate::impl_::pymethods::PY_SKIP_SLOT {
+            return;
+        }
         if slot == crate::impl_::pymethods::PY_TP_VECTORCALL_SLOT {
             if !pfunc.is_null() {
                 // SAFETY: `PY_TP_VECTORCALL_SLOT` always carries a `ffi::vectorcallfunc` pointer.

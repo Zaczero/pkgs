@@ -860,6 +860,13 @@ pub enum PySendResult {
     PYGEN_NEXT = 1,
 }
 
+#[cfg(Py_3_10)]
+pub type sendfunc = unsafe extern "C" fn(
+    iter: *mut PyObject,
+    value: *mut PyObject,
+    result: *mut *mut PyObject,
+) -> PySendResult;
+
 // skipped Py_RETURN_RICHCOMPARE
 
 #[inline]

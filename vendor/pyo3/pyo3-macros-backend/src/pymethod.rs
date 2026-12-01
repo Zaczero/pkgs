@@ -183,6 +183,7 @@ impl PyMethodKind {
             "__call__" => PyMethodKind::Proto(PyMethodProtoKind::Call),
             "__traverse__" => PyMethodKind::Proto(PyMethodProtoKind::Traverse),
             "__clear__" => PyMethodKind::Proto(PyMethodProtoKind::Clear),
+            "__am_send__" => PyMethodKind::Proto(PyMethodProtoKind::Slot(&__AM_SEND__)),
             // Not a proto
             _ => PyMethodKind::Fn,
         }
@@ -1179,6 +1180,8 @@ const __RELEASEBUFFER__: SlotDef =
     SlotDef::new("Py_bf_releasebuffer", "releasebufferproc").require_unsafe();
 const __CLEAR__: SlotDef = SlotDef::new("Py_tp_clear", "inquiry");
 
+const __AM_SEND__: SlotDef = SlotDef::new("Py_am_send", "sendfunc");
+
 #[derive(Clone, Copy)]
 enum Ty {
     Object,
@@ -1190,6 +1193,7 @@ enum Ty {
     PySsizeT,
     Void,
     PyBuffer,
+    SendSlotOutput,
 }
 
 impl Ty {
@@ -1207,6 +1211,7 @@ impl Ty {
             Ty::PySsizeT => quote! { #pyo3_path::ffi::Py_ssize_t },
             Ty::Void => quote! { () },
             Ty::PyBuffer => quote! { *mut #pyo3_path::ffi::Py_buffer },
+            Ty::SendSlotOutput => quote! { #pyo3_path::impl_::callback::SendSlotOutput },
         }
     }
 
@@ -1272,6 +1277,7 @@ impl Ty {
             }
             // Just pass other types through unmodified
             Ty::PyBuffer | Ty::Int | Ty::PyHashT | Ty::Void => quote! { #ident },
+            Ty::SendSlotOutput => unreachable!("SendSlotOutput is only a return type"),
         }
     }
 }
@@ -1440,6 +1446,10 @@ impl SlotDef {
                 SlotCallingConvention::FixedArguments(&[Ty::Object]),
                 Ty::Object,
             ),
+            b"sendfunc" => (
+                SlotCallingConvention::FixedArguments(&[Ty::Object]),
+                Ty::SendSlotOutput,
+            ),
             b"inquiry" => (SlotCallingConvention::FixedArguments(&[]), Ty::Int),
             b"ssizeargfunc" => (
                 SlotCallingConvention::FixedArguments(&[Ty::PySsizeT]),
@@ -1530,6 +1540,9 @@ impl SlotDef {
             );
         }
         let wrapper_ident = format_ident!("__pymethod_{}__", method_name);
+        // The wrapper is type-checked even when the target cannot install the slot.
+        let is_am_send = matches!(ret_ty, Ty::SendSlotOutput);
+        let maybe_unused = is_am_send.then(|| quote! { #[allow(dead_code)] });
         let ret_ty = ret_ty.ffi_type(ctx);
         let mut holders = Holders::new();
         let MethodBody {
@@ -1551,6 +1564,7 @@ impl SlotDef {
         let name = spec.name;
         let holders = holders.init_holders(ctx);
         let associated_method = quote! {
+            #maybe_unused
             #[allow(non_snake_case)]
             unsafe fn #wrapper_ident(
                 py: #pyo3_path::Python<'_>,
@@ -1561,10 +1575,14 @@ impl SlotDef {
                 #body
             }
         };
-        let slot_def = quote! {
-            #pyo3_path::ffi::PyType_Slot {
-                slot: #pyo3_path::ffi::#slot,
-                pfunc: #pyo3_path::impl_::trampoline::get_trampoline_function!(#func_ty, #cls::#wrapper_ident) as #pyo3_path::ffi::#func_ty as _
+        let slot_def = if is_am_send {
+            quote! { #pyo3_path::impl_::pymethods::maybe_am_send_slot!(#cls, #wrapper_ident) }
+        } else {
+            quote! {
+                #pyo3_path::ffi::PyType_Slot {
+                    slot: #pyo3_path::ffi::#slot,
+                    pfunc: #pyo3_path::impl_::trampoline::get_trampoline_function!(#func_ty, #cls::#wrapper_ident) as #pyo3_path::ffi::#func_ty as _
+                }
             }
         };
 

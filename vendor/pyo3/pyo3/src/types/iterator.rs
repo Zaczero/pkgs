@@ -62,6 +62,25 @@ impl PyIterator {
     }
 }
 
+/// The outcome of a `#[pymethods]` implementation of `__am_send__`.
+///
+/// `__am_send__` takes the value sent by the caller and supplies CPython's `Py_am_send`
+/// slot (CPython 3.10 or later, including a Stable ABI targeting 3.10 or later).
+/// Both output types must implement [`IntoPyObject`](crate::IntoPyObject).
+/// A method may also return `PyResult<SendOutput<Yield, Return>>`: a `StopIteration`
+/// error completes the iterator with its stored value; other errors propagate.
+///
+/// The slot does not define a Python attribute. Implement `send` and `__next__`
+/// as appropriate for direct Python calls and for interpreters or call paths
+/// that do not use the slot.
+#[derive(Debug)]
+pub enum SendOutput<Yield, Return = Yield> {
+    /// Yield a value and suspend execution.
+    Next(Yield),
+    /// Finish execution with a final value.
+    Return(Return),
+}
+
 /// Outcomes from sending a value into a python generator
 #[derive(Debug)]
 #[cfg(all(not(PyPy), Py_3_10))]
