@@ -70,8 +70,7 @@ fn chart_grid_admits_mandatory_wire_endpoint_latitude_before_selection() {
     use crate::geometry::{Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let metric = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&metric).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let line = parse("LINESTRING ZM(0 74 91 20,0 89.75 92 21)");
@@ -340,8 +339,7 @@ fn geographic_aggregate_keeps_original_donors_and_present_empty_rows() {
 #[test]
 fn chart_grid_keeps_two_polygon_members_under_one_row() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -394,8 +392,7 @@ fn chart_grid_keeps_two_polygon_members_under_one_row() {
 fn chart_grid_selects_three_area_rows_on_one_shared_boundary_graph() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let a = "POLYGON((0.25 0.25,5.25 0.25,5.25 4.25,0.25 4.25,0.25 0.25))";
@@ -446,8 +443,7 @@ fn chart_grid_selects_three_area_rows_on_one_shared_boundary_graph() {
 fn chart_grid_selects_overlapping_polygons_with_independent_holes() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let a = "POLYGON((0.25 0.25,10.25 0.25,10.25 10.25,0.25 10.25,0.25 0.25),(2.25 2.25,4.25 2.25,4.25 4.25,2.25 4.25,2.25 2.25))";
@@ -549,8 +545,7 @@ fn chart_grid_selects_overlapping_polygons_with_independent_holes() {
 fn chart_grid_selects_two_overlapping_slanted_shells_jointly() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let left = "POLYGON((0.25 0.25,8.25 0.25,0.25 8.25,0.25 0.25))";
@@ -600,8 +595,7 @@ fn chart_grid_selects_two_overlapping_slanted_shells_jointly() {
 fn chart_grid_selects_overlapping_rectangles_and_separate_xor_components() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let doubled_area = |polygon: &crate::geometry::Polygon| {
@@ -651,8 +645,7 @@ fn chart_grid_selects_overlapping_rectangles_and_separate_xor_components() {
 fn chart_grid_selects_shared_edge_and_both_adjacent_faces() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for words in [
@@ -699,8 +692,7 @@ fn chart_grid_selects_shared_edge_and_both_adjacent_faces() {
 fn chart_grid_selects_single_slanted_shell_without_arbitrary_collapse() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let run = |shell: &str, point: &str, swap, operation, budget| {
@@ -792,8 +784,7 @@ fn chart_grid_does_not_publish_a_forced_hole_as_a_line_waypoint() {
     use crate::geometry::types::SurfaceSide;
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -1095,8 +1086,7 @@ fn chart_grid_withdraws_a_measured_hole_but_retains_coalesced_shell_records() {
 fn chart_grid_selects_line_through_shell_and_hole_without_splitting_area() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let polygon = "POLYGON((0.25 0.25,8.25 0.25,8.25 8.25,0.25 8.25,0.25 0.25),(2.25 2.25,6.25 2.25,6.25 6.25,2.25 6.25,2.25 2.25))";
@@ -1559,8 +1549,7 @@ fn chart_grid_wraps_rotated_grad_fields_on_the_signed_native_lattice() {
 fn chart_grid_reuses_measured_mixed_rows_without_expanding_shared_occurrences() {
     use crate::geometry::Component;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -1660,8 +1649,7 @@ fn chart_grid_reuses_measured_mixed_rows_without_expanding_shared_occurrences() 
 fn chart_grid_selects_measured_shell_and_hole_at_original_crossing_clocks() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let run = |shapes, op| {
@@ -1818,8 +1806,7 @@ fn chart_grid_selects_measured_shell_and_hole_at_original_crossing_clocks() {
 fn chart_grid_places_each_of_three_holes_in_its_own_empty_face() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let shell = "(0.25 0.25,24.25 0.25,0.25 24.25,0.25 0.25)";
@@ -1868,8 +1855,7 @@ fn chart_grid_places_each_of_three_holes_in_its_own_empty_face() {
 fn chart_grid_keeps_a_slanted_hole_inside_its_original_shell() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let run = |shell: &str, point: &str, swap, operation| {
@@ -1937,8 +1923,7 @@ fn chart_grid_keeps_a_slanted_hole_inside_its_original_shell() {
 fn chart_grid_selects_concave_shell_and_distinguishes_notch_from_hole() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let shell = "(0.25 0.25,8.25 0.25,8.25 4.25,4.25 4.25,4.25 8.25,0.25 8.25,0.25 0.25)";
@@ -2021,8 +2006,7 @@ fn chart_grid_selects_concave_shell_and_distinguishes_notch_from_hole() {
 fn chart_grid_selects_literal_shell_minus_hole_on_one_account() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let shell = "POLYGON((0.25 0.25,6.25 0.25,6.25 6.25,0.25 6.25,0.25 0.25),(2.25 2.25,4.25 2.25,4.25 4.25,2.25 4.25,2.25 2.25))";
@@ -2089,8 +2073,7 @@ fn chart_grid_selects_literal_shell_minus_hole_on_one_account() {
 fn chart_grid_retires_disjoint_confined_holes_in_one_member() {
     use crate::geometry::{Strictness, TopologyDomain};
     let domain = TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let area = parse(
@@ -2143,8 +2126,7 @@ fn chart_grid_retires_one_cell_void_in_directed_bounded_member() {
     use crate::geometry::types::{SurfaceRing, SurfaceSide};
     use crate::geometry::{Strictness, TopologyDomain};
     let domain = TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let area = parse(
@@ -2221,8 +2203,7 @@ fn chart_grid_retires_one_cell_void_in_directed_bounded_member() {
 fn chart_grid_distinguishes_two_pin_hole_domains() {
     use crate::geometry::{Strictness, TopologyDomain};
     let domain = TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let run = |parts, op, budget| {
@@ -2301,8 +2282,7 @@ fn chart_grid_distinguishes_two_pin_hole_domains() {
 fn chart_grid_joint_recovery_resolves_two_independent_shared_chords() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let input = rows(
@@ -2353,8 +2333,7 @@ fn chart_grid_joint_recovery_resolves_two_independent_shared_chords() {
 fn chart_grid_separates_avoidable_sharing_on_signed_sheets() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for (words, expected) in [
@@ -2410,8 +2389,7 @@ fn chart_grid_separates_avoidable_sharing_on_signed_sheets() {
 fn chart_grid_joint_wrapped_lines_select_original_crossing_clocks() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for (words, x, z) in [
@@ -2479,8 +2457,7 @@ fn chart_grid_joint_wrapped_lines_select_original_crossing_clocks() {
 fn chart_grid_selects_only_the_shared_pole_of_separate_sectors() {
     use crate::geometry::relate::Loc;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -2574,8 +2551,7 @@ fn chart_grid_certifies_transverse_periodic_rows_without_moving_the_embedding() 
     use crate::geometry::relate::Loc;
     use crate::geometry::{Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let a = parse("POLYGON((0 70,90 78,180 78,-90 70,0 70))");
@@ -2708,8 +2684,7 @@ fn chart_grid_selects_a_forced_periodic_plateau_with_unequal_breakpoints() {
     use crate::geometry::types::SurfaceSide;
     use crate::geometry::{Point, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |shapes, op| {
@@ -2802,8 +2777,7 @@ fn chart_grid_certifies_moved_periodic_crossing_words() {
     use crate::geometry::relate::Loc;
     use crate::geometry::{Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let a = parse("POLYGON((0 70.25,90 78,180 78,-90 70.25,0 70.25))");
@@ -2992,8 +2966,7 @@ fn chart_grid_retries_direct_cap_when_a_detached_point_changes_host() {
     use crate::geometry::relate::Loc;
     use crate::geometry::{Point, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op, budget| {
@@ -3062,8 +3035,7 @@ fn chart_grid_retries_direct_cap_when_a_detached_point_changes_host() {
 fn chart_grid_retries_an_original_shared_bundle_as_one_schedule() {
     use crate::geometry::{ChartMetric as _, Point, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op, budget| {
@@ -3160,8 +3132,7 @@ fn chart_grid_retries_an_original_shared_bundle_as_one_schedule() {
 fn chart_grid_retries_a_shared_atom_at_a_true_signed_seam() {
     use crate::geometry::{ChartMetric as _, Point, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op, budget| {
@@ -3285,8 +3256,7 @@ fn chart_grid_retries_a_shared_atom_at_a_true_signed_seam() {
 fn chart_grid_composes_consecutive_shared_atoms_at_a_pinned_station() {
     use crate::geometry::{ChartMetric as _, Point, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op, budget| {
@@ -3446,8 +3416,7 @@ fn chart_grid_composes_consecutive_shared_atoms_at_a_pinned_station() {
 fn chart_grid_composes_shared_and_unshared_bends_at_a_pinned_station() {
     use crate::geometry::{ChartMetric as _, Point, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op, budget| {
@@ -3781,8 +3750,7 @@ fn chart_grid_simultaneous_complement_visit_control() {
     }
     // Author each exact candidate knot with its derived original
     // arclength sample, independently for both original rim owners.
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let measured = |parts: &[Shape], op| {
         overlay_all_with_metric(parts, domain, op, Strictness::Lenient, &access).unwrap()
@@ -3929,8 +3897,7 @@ fn chart_grid_partial_forced_wire_interval() {
         )
         .is_empty()
     );
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let cap = parse(
@@ -4010,8 +3977,7 @@ fn chart_grid_distinct_original_and_forced_shared_intervals() {
     for knot in ["POINT(1.5 74)", "POINT(4 74)"] {
         assert_eq!(ordinary(selected.clone(), parse(knot)), parse(knot));
     }
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let cap = parse(
@@ -4098,8 +4064,7 @@ fn chart_grid_sews_original_shared_clock_across_a_codec_cut() {
     let TopologyDomain::Chart(frame) = domain else {
         unreachable!()
     };
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let cap = parse(
@@ -4169,8 +4134,7 @@ fn chart_grid_requires_both_original_atom_obligations() {
     use crate::geometry::{ChartMetric as _, Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let area = parse(
@@ -4281,8 +4245,7 @@ fn chart_grid_combines_independent_native_station_groups() {
     }
     let expected_union = ordinary(&[drawn, images], u);
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let run = |inputs, op, budget| {
@@ -4401,8 +4364,7 @@ fn chart_grid_independent_optional_visit_group() {
         parse("POINT(36 75)")
     );
     assert_eq!(ordinary(selected, drawn_wire.clone()), drawn_wire);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let measured_context = SourceArcContext::new(domain, Some(&access));
     let run = |inputs, op, budget| {
@@ -4554,8 +4516,7 @@ fn chart_grid_backs_a_distinct_line_endpoint_at_the_wide_rim() {
     use crate::geometry::{ChartMetric as _, Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let cap = parse("POLYGON((-80 74,80 75,180 74,-80 74))");
@@ -4723,8 +4684,7 @@ fn chart_grid_uses_the_original_crossing_on_a_shared_wide_rim() {
     use crate::geometry::{ChartMetric as _, Point, Polygon, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let south = |shape| {
@@ -4845,8 +4805,7 @@ fn chart_grid_shared_axial_rim_needs_an_encoding_visit() {
     use crate::geometry::{Polygon, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let south = |shape| {
@@ -4913,8 +4872,7 @@ fn chart_grid_routes_fully_sourced_shared_wide_area_rim() {
     use crate::geometry::{ChartMetric as _, Point, Polygon, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let edge = crate::crs::ChartEdge::new(
@@ -5023,8 +4981,7 @@ fn chart_grid_defers_closed_preserving_rim_contact() {
     use crate::geometry::types::{SurfaceRing, SurfaceSide};
     use crate::geometry::{ChartMetric as _, Point, Polygon, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op, budget| {
@@ -5172,8 +5129,7 @@ fn chart_membership_of_backed_interior_point_on_rim() {
     use crate::geometry::types::{SurfaceRing, SurfaceSide};
     use crate::geometry::{Polygon, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let apply = |parts: &[Shape], operation| {
         overlay_all_with_metric(
@@ -5801,8 +5757,7 @@ fn chart_grid_strict_ordinary_word_without_point_seed() {
     assert!(ordinary(cap, wire).is_empty());
     assert!(ordinary(backed, image.clone()).is_empty());
     assert_eq!(ordinary(direct, image), parse("POINT(2 75)"));
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let cap = parse(
@@ -5895,8 +5850,7 @@ fn chart_grid_principal_word_needs_ordinary_width_private_gap() {
     let TopologyDomain::Chart(frame) = domain else {
         unreachable!()
     };
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let cap = parse("POLYGON ZM((-125 74 0 100,45 75 170 100,180 78 305 100,-125 74 0 100))");
@@ -5980,8 +5934,7 @@ fn chart_grid_principal_word_needs_ordinary_width_private_gap() {
 fn chart_grid_reroutes_shared_and_wide_private_words_jointly() {
     use crate::geometry::{ChartMetric as _, Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op, budget| {
@@ -6076,8 +6029,7 @@ fn chart_grid_reroutes_shared_and_wide_private_words_jointly() {
 fn chart_grid_completes_principal_sloped_periodic_words() {
     use crate::geometry::{ChartMetric as _, Point};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -6185,8 +6137,7 @@ fn chart_grid_encodes_a_wide_axial_arc_of_a_periodic_ring() {
     use crate::geometry::types::{SurfaceRing, SurfaceSide};
     use crate::geometry::{ChartMetric as _, Point, Polygon, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op| {
@@ -6452,8 +6403,7 @@ fn chart_grid_selects_fixed_signed_link_inside_a_measured_path() {
     use crate::geometry::{Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let ordinary = |parts: &[Shape], op| {
@@ -6517,8 +6467,7 @@ fn chart_grid_selects_fixed_signed_link_inside_a_measured_path() {
 #[test]
 fn chart_grid_fixed_signed_link_requires_a_reingressible_arc() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -6730,8 +6679,7 @@ fn chart_grid_fixed_signed_link_requires_a_reingressible_arc() {
 fn chart_grid_host_retry_ignores_an_unrelated_shared_schedule() {
     use crate::geometry::TopologyDomain;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op, budget| {
@@ -6802,8 +6750,7 @@ fn chart_grid_preserves_moved_periodic_point_incidence_and_hosts() {
     use crate::geometry::relate::Loc;
     use crate::geometry::{Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let a = parse("POLYGON((0 70.25,90 78,180 78,-90 70.25,0 70.25))");
@@ -7036,8 +6983,7 @@ fn chart_grid_preserves_moved_periodic_seam_crossings_and_alias_roots() {
     use crate::geometry::relate::Loc;
     use crate::geometry::{Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let a = parse("POLYGON((-150 77,-60 77,60 82,150 82,-150 77))");
@@ -7144,8 +7090,7 @@ fn chart_grid_preserves_moved_periodic_seam_crossings_and_alias_roots() {
 #[test]
 fn chart_grid_recovers_measured_periodic_transverse_seam_contacts() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -7287,8 +7232,7 @@ fn chart_grid_retries_an_incidental_periodic_shared_chord() {
     use crate::geometry::relate::Loc;
     use crate::geometry::{Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let a = parse("POLYGON((-80 76,-2 69,10 75,100 75,170 76,-80 76))");
@@ -7364,8 +7308,7 @@ fn chart_grid_retries_an_incidental_periodic_shared_chord() {
 #[test]
 fn chart_grid_measured_periodic_retry_uses_only_its_original_carrier() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -7411,8 +7354,7 @@ fn chart_grid_selects_a_certified_forced_parallel_once_for_both_rows() {
     use crate::geometry::relate::Loc;
     use crate::geometry::{Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let a = parse("POLYGON((0 78,90 78,170 78,-90 78,0 78))");
@@ -7525,8 +7467,7 @@ fn chart_grid_selects_a_certified_forced_parallel_once_for_both_rows() {
 #[test]
 fn chart_grid_measures_forced_parallel_seam_and_foreign_vertices() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -7625,8 +7566,7 @@ fn chart_grid_reuses_a_bounded_lobe_with_authored_seam_ports() {
     use crate::geometry::relate::Loc;
     use crate::geometry::{Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let a = parse("POLYGON((0 78,90 78,180 78,-90 78,0 78))");
@@ -7738,8 +7678,7 @@ fn chart_grid_keeps_both_bands_beyond_mandatory_partial_parallels() {
     use crate::geometry::relate::Loc;
     use crate::geometry::{Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let a = parse("POLYGON((-160 78,-70 78,20 78,110 78,-160 78))");
@@ -7864,8 +7803,7 @@ fn chart_grid_keeps_both_bands_beyond_mandatory_partial_parallels() {
 fn chart_grid_reuses_a_measured_periodic_row_with_four_exterior_tails() {
     use crate::geometry::Component;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -8016,8 +7954,7 @@ fn chart_grid_selects_both_meridians_without_collapsing_the_belt() {
     use crate::geometry::{ChartMetric as _, Point};
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -8349,8 +8286,7 @@ fn chart_grid_preserves_strictly_detached_periodic_meridians() {
     use crate::geometry::relate::Loc;
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -8489,8 +8425,7 @@ fn chart_grid_preserves_strictly_detached_periodic_meridians() {
 #[test]
 fn chart_grid_contracts_a_confined_link_of_a_surviving_mixed_ring() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -8559,8 +8494,7 @@ fn chart_grid_contracts_a_confined_link_of_a_surviving_mixed_ring() {
 #[test]
 fn chart_grid_contracts_a_confined_station_block_of_a_surviving_mixed_ring() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -8749,8 +8683,7 @@ fn chart_grid_contracts_a_confined_station_block_of_a_surviving_mixed_ring() {
 #[test]
 fn chart_grid_contracts_a_path_with_a_genuinely_attached_point() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -8888,8 +8821,7 @@ fn chart_grid_contracts_a_path_through_a_true_polygon_crossing() {
     use crate::geometry::{ChartMetric as _, Point};
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -9053,8 +8985,7 @@ fn chart_grid_contracts_one_confined_sewn_face_of_surviving_members() {
     use crate::geometry::types::{SurfaceRing, SurfaceSide};
     use crate::geometry::{Polygon, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(TopologyDomain::Chart(frame), Some(&access));
     let run = |parts, op| {
@@ -9197,8 +9128,7 @@ fn chart_grid_contracts_confined_clock_subranges_at_a_true_polygon_crossing() {
     use crate::geometry::{ChartMetric as _, Point};
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -9347,8 +9277,7 @@ fn chart_grid_contracts_confined_clock_subranges_at_a_true_polygon_crossing() {
 fn chart_grid_composes_contracted_atoms_with_a_shared_schedule() {
     use crate::geometry::{ChartMetric as _, Point};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -9461,8 +9390,7 @@ fn chart_grid_composes_contracted_atoms_with_a_shared_schedule() {
 #[test]
 fn chart_grid_contracts_a_private_path_with_an_independently_shared_run() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -9662,8 +9590,7 @@ fn chart_grid_selects_an_aligned_bounded_region_crossing_a_cap() {
     use crate::geometry::{ChartMetric as _, Point};
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -9859,8 +9786,7 @@ fn chart_grid_keeps_detached_lines_in_their_moved_periodic_band() {
     use crate::geometry::relate::Loc;
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -9970,8 +9896,7 @@ fn chart_grid_moves_a_connected_periodic_line_host_without_moving_its_contact() 
     use crate::geometry::{ChartMetric as _, Point};
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -10065,8 +9990,7 @@ fn chart_grid_keeps_true_seam_crossings_on_connected_lines() {
     use crate::geometry::ChartMetric as _;
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -10240,8 +10164,7 @@ fn chart_grid_hosts_a_detached_sloped_line_across_the_signed_seam() {
     use crate::geometry::relate::Loc;
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -10500,8 +10423,7 @@ fn chart_grid_preserves_detached_and_crossing_meridian_polylines() {
     use crate::geometry::ChartMetric as _;
 
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -10638,8 +10560,7 @@ fn chart_grid_strict_wire_pin_beside_a_genuine_crossing() {
             .area,
         relate::Loc::Interior
     );
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let belt = parse(
@@ -10735,8 +10656,7 @@ fn chart_grid_strict_wire_pin_beside_a_genuine_crossing() {
 fn chart_grid_selects_a_transverse_periodic_meridian_and_its_tails() {
     use crate::geometry::relate::Loc;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -10976,8 +10896,7 @@ fn chart_grid_routes_a_periodic_boundary_through_its_original_point() {
     use crate::geometry::{Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let outer = "POLYGON((0 70.375,90 75.625,180 80,-90 75,0 70.375))";
@@ -11078,8 +10997,7 @@ fn chart_grid_retains_only_point_backed_periodic_edge_splits() {
     use crate::geometry::{Point, Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let outer = "POLYGON((0 70,90 75,180 80,-90 75,0 70))";
@@ -11274,8 +11192,7 @@ fn chart_grid_certifies_periodic_order_at_unequal_longitude_breakpoints() {
     use crate::geometry::{Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let lower = "POLYGON((0 70,90 77,180 80,-90 75,0 70))";
@@ -11639,8 +11556,7 @@ fn chart_grid_reuses_a_periodic_belt_with_two_real_boundaries() {
     use crate::geometry::{Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let outer = "POLYGON((0 70,90 75,180 80,-90 75,0 70))";
@@ -11859,8 +11775,7 @@ fn chart_grid_reuses_a_belt_with_two_unmarked_signed_seam_joins() {
     use crate::geometry::{Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let lower = "POLYGON((0 70,90 75,170 80,-90 75,0 70))";
@@ -12183,8 +12098,7 @@ fn chart_grid_strict_seam_point_needs_a_sewn_private_slot() {
         .unwrap(),
         image
     );
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let cap =
@@ -12258,8 +12172,7 @@ fn chart_grid_keeps_required_marks_on_both_sheets_of_one_periodic_edge() {
     use crate::geometry::{Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let forward = "POLYGON((0 70,90 75,170 80,-90 75,0 70))";
@@ -12379,8 +12292,7 @@ fn chart_grid_keeps_required_marks_on_both_sheets_of_one_periodic_edge() {
 fn chart_grid_omits_only_the_unmarked_signed_seam_station_of_a_cap() {
     use crate::geometry::relate::Loc;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -12484,8 +12396,7 @@ fn chart_grid_omits_only_the_unmarked_signed_seam_station_of_a_cap() {
 fn chart_grid_selects_a_full_turn_cap_without_publishing_the_cut() {
     use crate::geometry::relate::Loc;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -12672,8 +12583,7 @@ fn chart_grid_reingresses_native_full_turn_belts_and_measured_contacts() {
 #[test]
 fn chart_grid_measures_periodic_caps_and_belts_without_cut_donors() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -12800,8 +12710,7 @@ fn chart_grid_selects_the_forced_common_polar_meridian() {
     use crate::geometry::{Strictness, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let left = "POLYGON((-4 80,1.75 80,1.75 90,-4 90,-4 80))";
@@ -13977,10 +13886,7 @@ fn chart_grid_keeps_measured_meridians_at_a_native_south_positive_pole() {
 fn chart_grid_keeps_authored_pole_meridians_on_round_trip() {
     use crate::geometry::relate::Loc;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crate::crs::GeodesicMetric::from_model(
-        &crate::crs::metric_model(Some("OGC:CRS84")).unwrap(),
-    )
-    .unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -14131,10 +14037,7 @@ fn chart_grid_reuses_explicit_bounded_shell_and_excluded_hole() {
     use crate::geometry::relate::Loc;
     use crate::geometry::types::SurfaceSide;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crate::crs::GeodesicMetric::from_model(
-        &crate::crs::metric_model(Some("OGC:CRS84")).unwrap(),
-    )
-    .unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -14264,10 +14167,7 @@ fn chart_grid_reuses_background_with_two_disjoint_voids() {
     use crate::geometry::relate::Loc;
     use crate::geometry::types::{SurfaceRing, SurfaceSide};
     let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crate::crs::GeodesicMetric::from_model(
-        &crate::crs::metric_model(Some("OGC:CRS84")).unwrap(),
-    )
-    .unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -14549,10 +14449,7 @@ fn chart_grid_full_is_original_face_support_not_an_empty_drawing() {
     use crate::geometry::relate::Loc;
     use crate::geometry::types::SurfaceSide;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crate::crs::GeodesicMetric::from_model(
-        &crate::crs::metric_model(Some("OGC:CRS84")).unwrap(),
-    )
-    .unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -14645,10 +14542,7 @@ fn chart_grid_preserves_declared_complement_on_the_same_literal_boundary() {
     use crate::geometry::relate::Loc;
     use crate::geometry::types::SurfaceSide;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let metric = crate::crs::GeodesicMetric::from_model(
-        &crate::crs::metric_model(Some("OGC:CRS84")).unwrap(),
-    )
-    .unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -14860,8 +14754,7 @@ fn chart_grid_preserves_declared_complement_on_the_same_literal_boundary() {
 fn chart_grid_repairs_wrapped_polygon_line_chord_on_signed_sheets() {
     use crate::geometry::relate::Loc;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -15040,8 +14933,7 @@ fn chart_grid_reuses_original_winding_line_without_artificial_cut_vertices() {
 fn chart_grid_selects_wrapped_area_and_greenwich_in_one_free_cut() {
     use crate::geometry::relate::Loc;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -15646,8 +15538,7 @@ fn chart_grid_moves_interacting_winding_line_and_shell_by_original_stations() {
 #[test]
 fn chart_grid_selects_measured_wrapped_shell_and_hole_in_one_free_cut() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -15804,8 +15695,7 @@ fn chart_grid_selects_measured_wrapped_shell_and_hole_in_one_free_cut() {
 fn chart_grid_keeps_signed_measured_vertices_without_inventing_an_asymmetric_seam() {
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = crate::geometry::TopologyDomain::Chart(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let area = parse(
@@ -15927,8 +15817,7 @@ fn chart_grid_selects_a_wrapped_rectangle_without_a_seam_waypoint() {
     use crate::geometry::relate::Loc;
     use crate::geometry::topology::ExactGeographicTopology;
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -16054,8 +15943,7 @@ fn chart_grid_selects_a_wrapped_rectangle_without_a_seam_waypoint() {
 fn chart_grid_wraps_line_and_keeps_only_authored_stations() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for (words, longitude, z) in [
@@ -16142,8 +16030,7 @@ fn chart_grid_wraps_line_and_keeps_only_authored_stations() {
 fn chart_grid_discards_whole_vanished_line_but_not_a_genuine_point() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let run = |words: [&str; 2], op| {
@@ -16262,8 +16149,7 @@ fn chart_grid_distinguishes_local_edge_and_member_collapse_in_native_grads() {
 fn chart_grid_keeps_stored_vertices_of_collapsed_edge_in_surviving_line() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for sources in [
@@ -16356,8 +16242,7 @@ fn chart_grid_aggregate_keeps_puntal_rows_and_their_occurrences_past_a_word() {
 fn chart_grid_aggregate_keeps_many_shared_line_owners_and_logical_empties() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let input = rows(
@@ -16440,8 +16325,7 @@ fn chart_grid_aggregate_keeps_many_shared_line_owners_and_logical_empties() {
 fn chart_grid_aggregate_owns_many_marks_in_one_line_word() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let input = rows(
@@ -16487,8 +16371,7 @@ fn chart_grid_aggregate_owns_many_marks_in_one_line_word() {
 fn chart_grid_aggregate_keeps_signed_seam_and_greenwich_rows_in_one_cut() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let input = rows(
@@ -16575,8 +16458,7 @@ fn chart_grid_aggregate_keeps_signed_seam_and_greenwich_rows_in_one_cut() {
 fn chart_grid_aggregate_counts_an_authored_polyline_vertex_once() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for sources in [
@@ -16611,8 +16493,7 @@ fn chart_grid_aggregate_counts_an_authored_polyline_vertex_once() {
 fn chart_grid_joins_independent_point_to_mandatory_signed_line_crossing() {
     use crate::geometry::{Strictness, TopologyDomain};
     let domain = TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let a = parse("LINESTRING ZM(178 0.25 0 100,-178 0.25 40 100)");
@@ -16693,8 +16574,7 @@ fn chart_grid_joins_independent_point_to_mandatory_signed_line_crossing() {
 fn chart_grid_aggregate_keeps_coalesced_point_roots_with_two_line_clocks() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for sources in [
@@ -16758,8 +16638,7 @@ fn chart_grid_aggregate_keeps_coalesced_point_roots_with_two_line_clocks() {
 fn chart_grid_aggregate_requires_one_original_three_line_junction() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let run = |words: [&str; 3]| {
@@ -16824,8 +16703,7 @@ fn chart_grid_aggregate_requires_one_original_three_line_junction() {
 fn grid_aggregate_chooses_one_closest_original_crossing_per_edge() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let run = |words: &[&str], z: f64, m: f64| {
@@ -16945,8 +16823,7 @@ fn grid_aggregate_chooses_one_closest_original_crossing_per_edge() {
 fn chart_grid_closest_crossing_uses_original_longitude_lift() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let input = rows(
@@ -16979,8 +16856,7 @@ fn chart_grid_closest_crossing_uses_original_longitude_lift() {
 fn chart_grid_aggregate_certifies_axis_forced_run_across_three_sources() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for words in [
@@ -17024,8 +16900,7 @@ fn chart_grid_aggregate_certifies_axis_forced_run_across_three_sources() {
 fn chart_grid_aggregate_selects_authored_run_with_changing_owners() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for words in [
@@ -17067,8 +16942,7 @@ fn chart_grid_aggregate_selects_authored_run_with_changing_owners() {
 fn chart_grid_aggregate_keeps_two_directed_events_on_one_source() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let test = |words: [&str; 3], left_z: f64| {
@@ -17125,8 +16999,7 @@ fn chart_grid_aggregate_keeps_two_directed_events_on_one_source() {
 #[test]
 fn chart_grid_joint_search_must_edit_two_occurrences_to_save_both_pieces() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -17217,8 +17090,7 @@ fn chart_grid_spanning_hole_original_chart_occupies_two_strips() {
 #[test]
 fn chart_grid_spanning_hole_preserves_two_components_of_one_operand() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -17315,8 +17187,7 @@ fn chart_grid_spanning_hole_preserves_two_components_of_one_operand() {
 #[test]
 fn chart_grid_binds_measured_returns_only_at_original_incidence() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -17453,8 +17324,7 @@ fn chart_grid_binds_measured_returns_only_at_original_incidence() {
 #[test]
 fn chart_grid_keeps_both_fragments_of_the_notched_shell_edge() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -17508,8 +17378,7 @@ fn chart_grid_keeps_both_fragments_of_the_notched_shell_edge() {
 #[test]
 fn chart_grid_uses_actual_shared_return_piece_without_publishing_its_return() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -17585,8 +17454,7 @@ fn chart_grid_uses_actual_shared_return_piece_without_publishing_its_return() {
 #[test]
 fn chart_grid_recovers_the_original_thin_occupied_piece_before_selection() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -17754,8 +17622,7 @@ fn chart_grid_withdraws_only_confined_native_polygon_members_and_their_donors() 
 #[test]
 fn chart_grid_repairs_optional_shared_chord_without_erasing_area() {
     let frame = crate::geographic::GeographicFrame::crs84();
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context =
         SourceArcContext::new(crate::geometry::TopologyDomain::Chart(frame), Some(&access));
@@ -17808,8 +17675,7 @@ fn chart_grid_repairs_optional_shared_chord_without_erasing_area() {
 fn chart_grid_aggregate_recovers_avoidable_partial_sharing() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     // The two long originals are disjoint. Their mandatory marks at
@@ -17916,8 +17782,7 @@ fn chart_grid_aggregate_recovers_avoidable_partial_sharing() {
 fn chart_grid_recovers_distinct_routes_between_two_compulsory_pins() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for operands in [
@@ -18033,8 +17898,7 @@ fn chart_grid_recovers_distinct_routes_between_two_compulsory_pins() {
 fn chart_grid_routes_distinct_and_coalesced_marks_in_one_word() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let authored = "POINT Z(2 0 100)";
@@ -18075,8 +17939,7 @@ fn chart_grid_routes_distinct_and_coalesced_marks_in_one_word() {
 fn chart_grid_overlap_selects_both_original_intervals() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for pair in [
@@ -18121,8 +17984,7 @@ fn chart_grid_overlap_selects_both_original_intervals() {
 fn chart_grid_pair_distinguishes_join_disjoint_and_optional_coincidence() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let base = parse("LINESTRING Z(0 0 0,4 0 40)");
@@ -18186,8 +18048,7 @@ fn chart_grid_pair_distinguishes_join_disjoint_and_optional_coincidence() {
 fn chart_grid_crossing_selects_both_original_clocks_at_a_shifted_tie() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for pair in [
@@ -18223,8 +18084,7 @@ fn chart_grid_crossing_selects_both_original_clocks_at_a_shifted_tie() {
 fn chart_grid_selects_original_line_and_point_on_one_account() {
     let domain =
         crate::geometry::TopologyDomain::Chart(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for (line, mark, incident) in [

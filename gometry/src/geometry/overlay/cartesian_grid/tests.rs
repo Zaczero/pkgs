@@ -15,6 +15,36 @@ use super::*;
 use crate::geometry::storage::{GeometryArrayStorage, StorageLayout, ValidityMask};
 use crate::geometry::{overlay, relate, topology};
 
+/// WGS 84 field metric used after CRS admission. These grid tests exercise
+/// topology and source-ordinate propagation, not PROJ resource discovery.
+fn crs84_metric() -> crate::crs::GeodesicMetric {
+    let ellipsoid = geographiclib_rs::Geodesic::wgs84();
+    crate::crs::GeodesicMetric::from_retained(
+        "OGC:CRS84",
+        crate::geographic::GeographicFrame::crs84(),
+        ellipsoid.a,
+        ellipsoid.f,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "validates retained CRS84 axes and ellipsoid against native PROJ"
+)]
+fn grid_metric_matches_resolved_crs84() {
+    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
+    let resolved = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let retained = crs84_metric();
+    assert_eq!(retained.frame, resolved.frame);
+    assert_eq!(retained.crs, resolved.crs);
+    assert_eq!(retained.geodesic.a.to_bits(), resolved.geodesic.a.to_bits());
+    assert_eq!(retained.geodesic.f.to_bits(), resolved.geodesic.f.to_bits());
+    assert!(retained.sphere.is_none() && resolved.sphere.is_none());
+}
+
 fn parse(wkt: &str) -> Shape {
     crate::io::parse_wkt(wkt).unwrap()
 }

@@ -9238,8 +9238,7 @@ fn geographic_groups_hold_one_work_account_and_never_return_a_prefix() {
     use crate::geometry::{SourceArcContext, TopologyDomain};
     let frame = crate::geographic::GeographicFrame::crs84();
     let domain = TopologyDomain::Spherical(frame);
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let point = parse("POINT(0 0)");
@@ -9456,8 +9455,7 @@ fn geographic_binary_has_pair_local_marks_and_preserves_missing_rows() {
 fn geographic_aggregate_crosses_a_shared_run_without_pairwise_reduction() {
     let domain =
         crate::geometry::TopologyDomain::Spherical(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for words in [
@@ -9493,8 +9491,7 @@ fn geographic_aggregate_crosses_a_shared_run_without_pairwise_reduction() {
 fn geographic_aggregate_keeps_original_participants_on_a_wrapped_shared_run() {
     let domain =
         crate::geometry::TopologyDomain::Spherical(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for words in [
@@ -9548,8 +9545,7 @@ fn geographic_aggregate_keeps_original_participants_on_a_wrapped_shared_run() {
 fn geographic_aggregate_certifies_an_unpinned_wrapped_crossing() {
     let domain =
         crate::geometry::TopologyDomain::Spherical(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     for operands in [
@@ -9623,8 +9619,7 @@ fn geographic_aggregate_binds_one_seam_node_in_opposite_authored_lifts() {
 fn geographic_aggregate_keeps_separate_event_roles_on_one_original_arc() {
     use crate::geometry::TopologyDomain;
     let domain = TopologyDomain::Spherical(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let input = rows(
@@ -9668,8 +9663,7 @@ fn geographic_aggregate_keeps_separate_event_roles_on_one_original_arc() {
 fn geographic_aggregate_checks_changing_participants_on_an_axial_shared_run() {
     use crate::geometry::TopologyDomain;
     let domain = TopologyDomain::Spherical(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     let access = || Ok(&metric);
     let context = SourceArcContext::new(domain, Some(&access));
     let input = rows(
@@ -9702,8 +9696,7 @@ fn geographic_aggregate_checks_changing_participants_on_an_axial_shared_run() {
 fn geographic_aggregate_selects_three_original_clocks_at_one_wall_join() {
     use crate::geometry::{GeodesicMetric as _, Point, TopologyDomain};
     let domain = TopologyDomain::Spherical(crate::geographic::GeographicFrame::crs84());
-    let model = crate::crs::metric_model(Some("OGC:CRS84")).unwrap();
-    let metric = crate::crs::GeodesicMetric::from_model(&model).unwrap();
+    let metric = crs84_metric();
     // The equatorial and meridian source arcs coincide with ellipsoidal
     // geodesics. Derive B's weight using the inverse-distance backend,
     // not the planner's angular inverse or the drawn coordinate.
