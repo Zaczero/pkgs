@@ -848,3 +848,13 @@ pub(crate) mod boundary_probe {
         (result, events)
     }
 }
+
+/// Axis ratio and reference arclength fraction at t=3/8 on (0°,0°)–(0.9°,0.9°).
+/// Composite Simpson quadrature of the ellipsoidal speed gives these fractions.
+/// Even at 16:1 a fixed four-point Gauss rule misses by 1.21e-10. Native tests
+/// also resolve the much sharper speed peak at 1000:1.
+pub(crate) const PROLATE_ARC_FRACTIONS: &[(f64, f64)] = &[
+    (16.0, 0.384_917_549_107_353_76),
+    #[cfg(not(miri))]
+    (1000.0, 0.987_889_400_303_811_1),
+];

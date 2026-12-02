@@ -400,19 +400,20 @@ fn gauss_legendre_admission_is_bounded_to_one_degree_and_near_pole_ratio() {
 
 #[test]
 fn short_prolate_edge_resolves_rapid_speed_change() {
-    let geodesic = Geodesic::new(1.0, -999.0);
     let edge = ChartEdge::new(
         Point::new_raw_xy(0.0, 0.0),
         Point::new_raw_xy(0.9, 0.9),
         degrees(),
     )
     .unwrap();
-    assert!(
-        !edge
-            .latitude
-            .admits_gl4(edge.longitude_delta, edge.latitude.radians_rate(), 1000.0)
-    );
-    let fraction = edge.arclength_fraction(0.375, None, &geodesic).unwrap();
-    // Independent adaptive integration of the normal-section speed.
-    approx::assert_abs_diff_eq!(fraction, 0.987_889_400_303_811_1, epsilon = 1e-11);
+    for &(axis_ratio, reference) in crate::test_support::PROLATE_ARC_FRACTIONS {
+        let geodesic = Geodesic::new(1.0, 1.0 - axis_ratio);
+        assert!(!edge.latitude.admits_gl4(
+            edge.longitude_delta,
+            edge.latitude.radians_rate(),
+            axis_ratio,
+        ));
+        let fraction = edge.arclength_fraction(0.375, None, &geodesic).unwrap();
+        approx::assert_abs_diff_eq!(fraction, reference, epsilon = 1e-11);
+    }
 }
