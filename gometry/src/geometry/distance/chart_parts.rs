@@ -11,8 +11,8 @@ use crate::geographic::{ChartStep, EdgeDirection, TurnDirection};
 use crate::geometry::topology::overlay::exact_geographic_contact_pair;
 use crate::geometry::{
     ChartBox, ChartEdgeBvh, ChartMetric, Coordinates as _, DwithinOutcome, FrameDependentCaches,
-    GeodesicMetric, GeographicMetricKey, GeographicPrepared, Point, PointEdgeQuery,
-    PointEdgeQueryResult, PreparedPlan, RunIdentity, Shape, SourceArcContext,
+    GeodesicMetric, GeographicMetricKey, GeographicPrepared, Point, PointEdgeMinimum,
+    PointEdgeQuery, PointEdgeQueryResult, PreparedPlan, RunIdentity, Shape, SourceArcContext,
     graph_intersects_data_geographic,
 };
 
@@ -181,16 +181,19 @@ pub(crate) struct ChartPairMinimum {
     order: u128,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ChartTarget<'a> {
-    Point(Point),
+    Point {
+        point: Point,
+        contact: bool,
+    },
     Edge {
         part: &'a ChartEdgePart,
-        parameter: f64,
+        minimum: PointEdgeMinimum,
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ChartPairCandidate<'a> {
     distance: f64,
     lower_bound: f64,
@@ -199,30 +202,52 @@ struct ChartPairCandidate<'a> {
 }
 
 impl ChartPairCandidate<'_> {
-    fn role(&self) -> crate::geometry::WitnessRole {
-        match self.target {
-            ChartTarget::Point(_) => crate::geometry::WitnessRole::Point,
-            ChartTarget::Edge { part, parameter } => part.edge.witness_role(parameter),
+    const fn role(&self) -> crate::geometry::WitnessRole {
+        match &self.target {
+            ChartTarget::Edge { minimum, .. }
+                if matches!(
+                    minimum.origin,
+                    crate::geometry::PointEdgeSampleOrigin::Interior
+                ) =>
+            {
+                crate::geometry::WitnessRole::Interior
+            },
+            ChartTarget::Point { .. } | ChartTarget::Edge { .. } => {
+                crate::geometry::WitnessRole::Point
+            },
+        }
+    }
+
+    const fn contact(&self) -> bool {
+        match &self.target {
+            ChartTarget::Point { contact, .. } => *contact,
+            ChartTarget::Edge { minimum, .. } => minimum.chart_contact.is_some(),
         }
     }
 
     fn precedes(&self, best: Option<&Self>, query: PointEdgeQuery) -> bool {
-        best.is_none_or(|best| {
-            self.distance < best.distance
-                || self.distance.total_cmp(&best.distance).is_eq()
-                    && match query {
-                        PointEdgeQuery::Minimum { .. } => self.source_ordinal < best.source_ordinal,
-                        PointEdgeQuery::Nearest { .. } | PointEdgeQuery::Locate { .. } => self
-                            .role()
-                            .cmp_tie(best.role(), || {
-                                self.source_ordinal.cmp(&best.source_ordinal)
-                            })
-                            .is_lt(),
-                        PointEdgeQuery::Dwithin { .. } => {
-                            unreachable!("threshold queries do not select witnesses")
-                        },
-                    }
-        })
+        let Some(best) = best else { return true };
+        let distances = self.distance.total_cmp(&best.distance);
+        if !distances.is_eq() {
+            return distances.is_lt();
+        }
+        // A proven contact precedes a positive distance rounded to zero,
+        // regardless of the role or source ordinal of that rounded witness.
+        if self.contact() != best.contact() {
+            return self.contact();
+        }
+        match query {
+            PointEdgeQuery::Minimum { .. } => self.source_ordinal < best.source_ordinal,
+            PointEdgeQuery::Nearest { .. } | PointEdgeQuery::Locate { .. } => self
+                .role()
+                .cmp_tie(best.role(), || {
+                    self.source_ordinal.cmp(&best.source_ordinal)
+                })
+                .is_lt(),
+            PointEdgeQuery::Dwithin { .. } => {
+                unreachable!("threshold queries do not select witnesses")
+            },
+        }
     }
 }
 
@@ -284,13 +309,10 @@ where
                     distance: minimum.distance,
                     lower_bound: minimum.lower_bound,
                     source_ordinal: edge_index,
-                    target: ChartTarget::Edge {
-                        part,
-                        parameter: minimum.parameter,
-                    },
+                    target: ChartTarget::Edge { part, minimum },
                 };
                 if candidate.precedes(best.as_ref(), query) {
-                    *best_distance = minimum.distance;
+                    *best_distance = candidate.distance;
                     best = Some(candidate);
                 }
             },
@@ -339,7 +361,13 @@ where
             distance,
             lower_bound: point_lower_bound,
             source_ordinal,
-            target: ChartTarget::Point(target_point),
+            target: ChartTarget::Point {
+                point: target_point,
+                contact: distance == 0.0
+                    && metric
+                        .chart_frame()
+                        .same_physical_site(point, target_point)?,
+            },
         };
         if candidate.precedes(best.as_ref(), query) {
             best_distance = best_distance.min(distance);
@@ -399,9 +427,10 @@ where
     M: ChartMetric,
 {
     let role = candidate.role();
-    let target_point = match candidate.target {
-        ChartTarget::Point(point) => point,
-        ChartTarget::Edge { part, parameter } => {
+    let target_point = match &candidate.target {
+        ChartTarget::Point { point, .. } => *point,
+        ChartTarget::Edge { part, minimum } => {
+            let parameter = minimum.parameter;
             if parameter > 0.0
                 && parameter < 1.0
                 && ((part.start.z().is_some() && part.end.z().is_some())
@@ -486,7 +515,7 @@ pub(crate) fn point_chart_locate<M>(
     target: &ChartParts,
     metric: &M,
     admit_edge: impl Fn(&ChartEdgePart) -> bool,
-) -> Result<Option<(usize, f64)>>
+) -> Result<Option<(usize, PointEdgeMinimum)>>
 where
     M: GeodesicMetric + ChartMetric<PointEdgeScratch = PointEdgeScratch>,
 {
@@ -504,10 +533,10 @@ where
         admit_edge,
     )?;
     Ok(candidate.map(|candidate| {
-        let ChartTarget::Edge { parameter, .. } = candidate.target else {
+        let ChartTarget::Edge { minimum, .. } = candidate.target else {
             unreachable!("locate searches only stored chart edges");
         };
-        (candidate.source_ordinal, parameter)
+        (candidate.source_ordinal, minimum)
     }))
 }
 
@@ -1139,19 +1168,30 @@ mod tests {
             distance: 1.0,
             lower_bound: 0.0,
             source_ordinal: 0,
-            target: ChartTarget::Point(Point::new_raw_xy(0.0, 0.0)),
+            target: ChartTarget::Point {
+                point: Point::new_raw_xy(0.0, 0.0),
+                contact: false,
+            },
         };
         let interior = ChartPairCandidate {
             source_ordinal: 1,
             target: ChartTarget::Edge {
                 part: &parts.edges[0],
-                parameter: 0.5,
+                minimum: PointEdgeMinimum {
+                    parameter: 0.5,
+                    origin: crate::geometry::PointEdgeSampleOrigin::Interior,
+                    distance: 1.0,
+                    lower_bound: 1.0,
+                    budget_exhausted: false,
+                    evaluations: 1,
+                    chart_contact: None,
+                },
             },
             ..endpoint
         };
         let farther = ChartPairCandidate {
             distance: 1.0_f64.next_up(),
-            ..interior
+            ..interior.clone()
         };
         for query in [
             PointEdgeQuery::Nearest {

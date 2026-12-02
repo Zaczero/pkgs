@@ -1586,8 +1586,8 @@ fn chart_witness_role_nearest_preserves_minimum_measurements(
             nearest.evaluations <= MAX_POINT_EDGE_MINIMUM_EVALUATIONS,
             "{name}"
         );
-        assert_eq!(minimum.budget_exhausted, nearest.budget_exhausted, "{name}");
         if name == "contact" {
+            assert!(!minimum.budget_exhausted && !nearest.budget_exhausted);
             assert_eq!(minimum.distance, 0.0);
             assert_eq!(minimum.parameter, 0.5);
             assert_eq!(
@@ -1690,5 +1690,41 @@ fn point_edge_exact_degenerate_pole_sphere_and_prolate_families() {
             minimum.distance,
             minimum.parameter
         );
+    }
+}
+
+#[test]
+fn original_chart_contact_clock() {
+    let metric = metric(&Geodesic::wgs84(), GeographicFrame::crs84());
+    let point = Point::new_raw_xy(0.0, 0.0);
+    for (a, b) in [(0.0, 0.0), (-0.5, 1.0)] {
+        let edge = metric
+            .chart_edge(Point::new_raw_xy(-1.0, a), Point::new_raw_xy(2.0, b))
+            .unwrap();
+        let qs = [
+            PointEdgeQuery::Minimum {
+                cutoff: f64::INFINITY,
+            },
+            PointEdgeQuery::Nearest {
+                cutoff: f64::INFINITY,
+            },
+            PointEdgeQuery::Locate {
+                cutoff: f64::INFINITY,
+            },
+        ];
+        for query in qs {
+            let PointEdgeQueryResult::Minimum(value) = metric
+                .point_edge_query(point, &edge, 0.0, query, &mut PointEdgeScratch::default())
+                .unwrap()
+            else {
+                panic!("missing contact");
+            };
+            assert_eq!(value.distance.to_bits(), 0);
+            assert_eq!(value.lower_bound.to_bits(), 0);
+            assert_eq!(value.parameter.to_bits(), (1.0_f64 / 3.0).to_bits());
+            assert_eq!(value.origin, PointEdgeSampleOrigin::Interior);
+            assert!(!value.budget_exhausted);
+            assert!(value.evaluations <= MAX_POINT_EDGE_MINIMUM_EVALUATIONS);
+        }
     }
 }

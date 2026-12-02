@@ -130,7 +130,7 @@ pub(crate) fn point_edge_query(
     scratch: &mut PointEdgeScratch,
 ) -> Result<PointEdgeQueryResult> {
     let source = DirectChartEdge(edge);
-    point_curve_query(
+    let mut result = point_curve_query(
         geodesic,
         frame,
         point,
@@ -140,7 +140,27 @@ pub(crate) fn point_edge_query(
         policy,
         None,
         scratch,
-    )
+    )?;
+    // An attained binary64 parameter need not hit the exact site (e.g. t=1/3).
+    // Only the directly queried original can close that unresolved interval;
+    // positive lower bounds and threshold decisions need no further proof.
+    if let PointEdgeQueryResult::Minimum(minimum) = &mut result
+        && minimum.lower_bound == 0.0
+        && let Some(parameter) = edge.contact_parameter(point)?
+    {
+        minimum.distance = 0.0;
+        minimum.parameter = parameter.round()?;
+        minimum.origin = if parameter.is_zero() {
+            PointEdgeSampleOrigin::Start
+        } else if parameter.is_one() {
+            PointEdgeSampleOrigin::End
+        } else {
+            PointEdgeSampleOrigin::Interior
+        };
+        minimum.chart_contact = Some(Box::new(parameter));
+        minimum.budget_exhausted = false;
+    }
+    Ok(result)
 }
 
 impl super::GeodesicMetric {
@@ -483,75 +503,7 @@ impl DistanceCurve for DirectChartEdge<'_> {
     }
 
     fn native_membership(&self, point: Point) -> Result<Option<bool>> {
-        use crate::geometry::{ExactDyadic, ExactRational};
-
-        if self.0.excludes_native_latitude(point) {
-            return Ok(Some(false));
-        }
-        let frame = self.0.frame();
-        let start = self.0.exact_chart_position(&ExactDyadic::zero())?;
-        let end = self.0.exact_chart_position(&ExactDyadic::one())?;
-        for endpoint in [&start, &end] {
-            if matches_native_site(frame, point, (*endpoint).clone())? {
-                return Ok(Some(true));
-            }
-        }
-        let latitude = crate::geographic::Latitude::from_admitted(frame, point.y).get();
-        let numerator = ExactDyadic::from_f64(latitude).try_subtract(start[1].clone())?;
-        let denominator = end[1].clone().try_subtract(start[1].clone())?;
-        if denominator.is_zero() {
-            if !numerator.is_zero() {
-                return Ok(Some(false));
-            }
-            let start_longitude = ExactRational::from_dyadic(start[0].clone());
-            let span = ExactRational::from_dyadic(end[0].clone()).try_subtract(&start_longitude)?;
-            let displacement = ExactRational::from_f64(point.x).try_subtract(&start_longitude)?;
-            let (residual, _) = split_rational_native_site_with_work(
-                &displacement,
-                frame.longitude().period(),
-                frame.longitude().half_period(),
-                &mut crate::work::Unmetered,
-            )?;
-            let zero = ExactRational::zero();
-            let period = ExactRational::from_f64(frame.longitude().period());
-            let negative = span.try_cmp(&zero)?.is_lt();
-            let candidate = if negative && residual.try_cmp(&zero)?.is_gt() {
-                residual.try_subtract(&period)?
-            } else if !negative && residual.try_cmp(&zero)?.is_lt() {
-                residual.try_add(&period)?
-            } else {
-                residual.into_owned()
-            };
-            return if negative {
-                Ok(Some(
-                    !candidate.try_cmp(&span)?.is_lt() && !candidate.try_cmp(&zero)?.is_gt(),
-                ))
-            } else {
-                Ok(Some(
-                    !candidate.try_cmp(&zero)?.is_lt() && !candidate.try_cmp(&span)?.is_gt(),
-                ))
-            };
-        }
-        let parameter = ExactRational::new(numerator, denominator)?;
-        if parameter.try_cmp(&ExactRational::zero())?.is_lt()
-            || parameter.try_cmp(&ExactRational::one())?.is_gt()
-        {
-            return Ok(Some(false));
-        }
-        if crate::geometry::same_topological_coordinate(latitude.abs(), frame.pole().abs()) {
-            return Ok(Some(true));
-        }
-        let longitude_delta = end[0].clone().try_subtract(start[0].clone())?;
-        let longitude = ExactRational::from_dyadic(start[0].clone())
-            .try_add(&ExactRational::from_dyadic(longitude_delta).try_product(&parameter)?)?;
-        let displacement = ExactRational::from_f64(point.x).try_subtract(&longitude)?;
-        let (residual, _) = split_rational_native_site_with_work(
-            &displacement,
-            frame.longitude().period(),
-            frame.longitude().half_period(),
-            &mut crate::work::Unmetered,
-        )?;
-        Ok(Some(residual.is_zero()))
+        Ok(Some(self.0.contact_parameter(point)?.is_some()))
     }
 
     fn differential(&self, parameter: f64, geodesic: &Geodesic) -> Result<SourceCurveDifferential> {
@@ -3046,6 +2998,7 @@ fn point_curve_query(
                 });
             }
             return Ok(PointEdgeQueryResult::Minimum(PointEdgeMinimum {
+                chart_contact: None,
                 distance,
                 parameter: 0.0,
                 origin: PointEdgeSampleOrigin::Start,
@@ -3063,6 +3016,7 @@ fn point_curve_query(
         if threshold.is_none() && distance == 0.0 {
             return Ok(finalize_query(
                 PointEdgeMinimum {
+                    chart_contact: None,
                     distance,
                     parameter: 0.0,
                     origin: PointEdgeSampleOrigin::Start,
@@ -3118,6 +3072,7 @@ fn point_curve_query(
             if threshold.is_none() {
                 return Ok(finalize_query(
                     PointEdgeMinimum {
+                        chart_contact: None,
                         distance,
                         parameter,
                         origin,
@@ -3168,6 +3123,7 @@ fn point_curve_query(
     }
     let mut best = if d0 <= d1 {
         PointEdgeMinimum {
+            chart_contact: None,
             distance: d0,
             parameter: 0.0,
             origin: PointEdgeSampleOrigin::Start,
@@ -3177,6 +3133,7 @@ fn point_curve_query(
         }
     } else {
         PointEdgeMinimum {
+            chart_contact: None,
             distance: d1,
             parameter: 1.0,
             origin: PointEdgeSampleOrigin::End,
@@ -3226,6 +3183,7 @@ fn point_curve_query(
     {
         return Ok(finalize_sampled_query(
             PointEdgeMinimum {
+                chart_contact: None,
                 distance,
                 parameter,
                 origin: if parameter.to_bits() == 0.0_f64.to_bits() {
@@ -3553,6 +3511,9 @@ fn point_curve_query(
             }
             update_minimum(&mut best, distance, parameter);
             best.lower_bound = best.lower_bound.min(best.distance);
+            // A rounded zero from the final tangent trial is no stronger
+            // than a rounded zero from a frontier sample.
+            best.budget_exhausted |= distance == 0.0;
         }
     }
     if ranks_witness {
@@ -4085,6 +4046,7 @@ fn direct_result(
         return PointEdgeQueryResult::Excluded;
     }
     PointEdgeQueryResult::Minimum(PointEdgeMinimum {
+        chart_contact: None,
         distance,
         parameter,
         origin,
@@ -4140,6 +4102,7 @@ fn direct_curve_result(
         PointEdgeQueryResult::Excluded
     } else {
         PointEdgeQueryResult::Minimum(PointEdgeMinimum {
+            chart_contact: None,
             distance,
             parameter,
             origin,

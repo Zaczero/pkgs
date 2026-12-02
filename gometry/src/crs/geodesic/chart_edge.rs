@@ -19,6 +19,7 @@ mod tests;
 use derivatives::retained_longitude_radians;
 
 use crate::error::Result;
+use crate::geographic::retained_exact::edges::retained_source_parameter;
 use crate::geographic::{
     CircularInterval, GeodeticPole, GeographicFrame, LongitudeWindows, RetainedChartDisplacement,
 };
@@ -54,12 +55,19 @@ pub(super) struct ChartEdgeDerivatives {
 }
 
 impl ChartEdge {
-    /// Reject native latitude outside the affine source interval.
-    pub(in crate::crs::geodesic) fn excludes_native_latitude(&self, point: Point) -> bool {
+    /// Earliest exact incidence on this original retained Chart branch. Do not
+    /// use a selected section's rounded endpoint pair as an original edge.
+    pub(crate) fn contact_parameter(
+        &self,
+        point: Point,
+    ) -> Result<Option<crate::geometry::ExactRational>> {
         let latitude = crate::geographic::Latitude::from_admitted(self.frame, point.y).get();
         let start = self.latitude.start();
         let end = self.latitude.end();
-        latitude < start.min(end) || latitude > start.max(end)
+        if latitude < start.min(end) || latitude > start.max(end) {
+            return Ok(None);
+        }
+        retained_source_parameter(self.frame, self.longitude, [start, end], point)
     }
 
     pub(crate) const fn frame(self) -> GeographicFrame {

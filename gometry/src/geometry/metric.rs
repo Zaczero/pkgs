@@ -244,12 +244,14 @@ pub(crate) enum PointEdgeSampleOrigin {
     Start,
     /// The original queried interval's last endpoint was explicitly sampled.
     End,
-    /// A generated interior parameter was evaluated.
+    /// Interior of the original interval, even if its rounded clock is zero or one.
     Interior,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PointEdgeMinimum {
+    /// Original Chart incidence, not the rounded parameter of a numerical trial.
+    pub(crate) chart_contact: Option<Box<crate::geometry::ExactRational>>,
     pub(crate) distance: f64,
     pub(crate) parameter: f64,
     /// Origin of the retained witness parameter, independent of its rounded value.
@@ -258,6 +260,42 @@ pub(crate) struct PointEdgeMinimum {
     pub(crate) evaluations: usize,
     /// Refinement stopped at a work, representability, or source-proof limit.
     pub(crate) budget_exhausted: bool,
+}
+
+impl PointEdgeMinimum {
+    /// Preserve an original Chart incidence; other curves carry a numerical clock.
+    pub(crate) fn field_clock(self) -> crate::geometry::ExactRational {
+        self.chart_contact.map_or_else(
+            || crate::geometry::ExactRational::from_f64(self.parameter),
+            |clock| *clock,
+        )
+    }
+
+    /// Metres from the stored Chart start, without underflowing the source clock first.
+    pub(crate) fn chart_length_to(
+        self,
+        edge: &ChartEdge,
+        metric: &impl ChartMetric,
+    ) -> Result<f64> {
+        if self.parameter < f64::MIN_POSITIVE
+            && let Some(clock) = self.chart_contact
+            && !clock.is_zero()
+        {
+            // Scale before rounding a tiny original clock to a metre station.
+            let ratio = metric.chart_edge_arclength_ratio_with_work::<false, _>(
+                edge,
+                0.0,
+                &mut crate::work::Unmetered,
+            )?;
+            return clock
+                .try_product(&crate::geometry::ExactRational::from_f64(ratio))?
+                .try_product(&crate::geometry::ExactRational::from_f64(
+                    metric.chart_edge_length(edge)?,
+                ))?
+                .round();
+        }
+        metric.chart_edge_length_to(edge, self.parameter)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -311,7 +349,7 @@ pub(crate) struct ChartPointDistanceSample {
     pub(crate) derivative: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum PointEdgeQueryResult {
     Minimum(PointEdgeMinimum),
     Excluded,

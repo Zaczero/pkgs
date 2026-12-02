@@ -511,9 +511,7 @@ impl MeasuredLineIndex {
             return Ok(part.start.m().expect("measured route has M"));
         }
         let source = [part.start, part.end];
-        // This carries the optimizer's rounded parameter through ordinate
-        // evaluation; it does not certify the projected source position.
-        let parameter = crate::geometry::ExactRational::from_f64(parameter);
+        let parameter = parameter.field_clock();
         let request = crate::geometry::ordinates::SourceArcRequest::evaluated(
             &source,
             CoordinateAxes::XYM,
