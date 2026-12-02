@@ -176,11 +176,7 @@ impl PySpatialIndex {
             if distance.get() == f64::INFINITY {
                 self.append_live_handles(builder.values_mut());
             } else if let Some(radius) = coordinate_distance {
-                self.collect_within_distance_2(
-                    [point.x, point.y],
-                    radius * radius,
-                    builder.values_mut(),
-                );
+                self.collect_within_distance([point.x, point.y], radius, builder.values_mut());
             } else if let Some(metric) = geodesic_pruner {
                 let full_scan = self.metadata.as_ref().is_some_and(|space| {
                     let shape = Shape::Point(point);

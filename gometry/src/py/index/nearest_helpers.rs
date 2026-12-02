@@ -88,9 +88,9 @@ pub(crate) fn push_nearest_candidate(
     }
 }
 
-/// Squared box-to-box distance between two axis-aligned envelopes (0 when they
-/// overlap). A lower bound on the distance between any geometries they contain.
-pub(crate) fn aabb_box_distance_2(a: &AABB<[f64; 2]>, b: &AABB<[f64; 2]>) -> f64 {
+/// Lower bound in coordinate units. Round the gaps and subsequent operations
+/// outward: an overestimate can prune the winning entry or a tied neighbor.
+pub(crate) fn aabb_distance_lower(a: &AABB<[f64; 2]>, b: &AABB<[f64; 2]>) -> f64 {
     let (a_lower, a_upper) = (a.lower(), a.upper());
     let (b_lower, b_upper) = (b.lower(), b.upper());
     let dx = (a_lower[0] - b_upper[0])
@@ -99,7 +99,12 @@ pub(crate) fn aabb_box_distance_2(a: &AABB<[f64; 2]>, b: &AABB<[f64; 2]>) -> f64
     let dy = (a_lower[1] - b_upper[1])
         .max(b_lower[1] - a_upper[1])
         .max(0.0);
-    dx * dx + dy * dy
+    let floor = |value: f64| value.next_down().max(0.0);
+    let (dx, dy) = (floor(dx), floor(dy));
+    let squared = floor(floor(dx * dx) + floor(dy * dy));
+    // The largest single-axis gap remains useful when the square overflows or
+    // underflows. Both it and the directed Euclidean estimate are lower bounds.
+    dx.max(dy).max(floor(squared.sqrt()))
 }
 
 pub(crate) fn nearest_candidates_from_heap(

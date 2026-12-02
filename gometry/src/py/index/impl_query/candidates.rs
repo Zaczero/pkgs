@@ -25,18 +25,18 @@ impl PySpatialIndex {
             .append_intersecting(&self.rows.live_handles, query, out);
     }
 
-    /// Append every live handle whose envelope lies within squared distance
-    /// `max_distance_2` of `point`.
-    pub(crate) fn collect_within_distance_2(
+    /// Append every live handle whose envelope lies within coordinate distance
+    /// `radius` of `point`.
+    pub(crate) fn collect_within_distance(
         &self,
         point: [f64; 2],
-        max_distance_2: f64,
+        radius: f64,
         out: &mut Vec<usize>,
     ) {
         self.bulk
-            .append_within_distance_2(&self.rows.live_handles, point, max_distance_2, out);
+            .append_within_distance(&self.rows.live_handles, point, radius, out);
         self.overflow
-            .append_within_distance_2(&self.rows.live_handles, point, max_distance_2, out);
+            .append_within_distance(&self.rows.live_handles, point, radius, out);
     }
 
     /// Append the handles whose envelopes meet `bounds`, ascending and unique
@@ -127,16 +127,8 @@ impl PySpatialIndex {
                 .as_ref()
                 .and_then(|model| model.coordinate_radius(distance.get()))
         });
-        let point_distance_query = coordinate_distance
-            .zip(point_from_bounds(query_bounds))
-            .and_then(|(distance, point)| {
-                let distance_2 = distance * distance;
-                distance_2
-                    .is_finite()
-                    .then_some(([point.x, point.y], distance_2))
-            });
-        if let Some((query, distance_2)) = point_distance_query {
-            self.collect_within_distance_2(query, distance_2, out);
+        if let Some((radius, point)) = coordinate_distance.zip(point_from_bounds(query_bounds)) {
+            self.collect_within_distance([point.x, point.y], radius, out);
             return;
         }
         if let Some(distance) = coordinate_distance {
