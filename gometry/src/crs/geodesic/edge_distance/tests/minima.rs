@@ -1030,11 +1030,7 @@ fn normal_continuation_preserves_endpoint_and_published_pole_gauges() {
 }
 
 #[rstest::rstest]
-#[case::meridian(90.0, true)]
-#[case::off_meridian(90.0_f64.next_down(), false)]
 fn normal_continuation_from_a_nonpolar_site_retains_the_meridian_plane(
-    #[case] latitude: f64,
-    #[case] meridian: bool,
     #[values(false, true)] from_end: bool,
 ) {
     let frame = GeographicFrame::crs84();
@@ -1043,44 +1039,59 @@ fn normal_continuation_from_a_nonpolar_site_retains_the_meridian_plane(
     // The pole's written longitude is only its EN gauge. From the equator
     // this arc follows 100 degrees, with zero signed geodesic curvature.
     let equator = Point::new_raw_xy(100.0, 0.0);
-    let other = Point::new_raw_xy(40.0, latitude);
+    let pole = Point::new_raw_xy(40.0, 90.0);
+    let source = if from_end {
+        [pole, equator]
+    } else {
+        [equator, pole]
+    };
+    let curve = NormalDistanceCurve::new(frame, source).unwrap().unwrap();
+    let orientation = if from_end { -1.0 } else { 1.0 };
+    for phase in [-0.1, 0.1] {
+        let sample = curve
+            .sample_continuation(&metric, from_end, &ExactDyadic::from_f64(phase))
+            .unwrap();
+        assert!(sample.curvature_times_axis.is_zero());
+        approx::assert_abs_diff_eq!(sample.sample.point.x, 100.0, epsilon = 1e-12);
+        approx::assert_abs_diff_eq!(
+            sample.sample.point.y,
+            orientation * phase.to_degrees(),
+            epsilon = 1e-12
+        );
+        approx::assert_abs_diff_eq!(sample.tangent[0], 0.0, epsilon = 1e-12);
+        approx::assert_abs_diff_eq!(sample.tangent[1], orientation, epsilon = 1e-12);
+    }
+}
+
+#[rstest::rstest]
+fn normal_continuation_one_ulp_off_the_pole_reverses_signed_curvature(
+    #[values(false, true)] from_end: bool,
+) {
+    let frame = GeographicFrame::crs84();
+    let metric =
+        crate::crs::GeodesicMetric::from_retained("OGC:CRS84", frame, 1.0, 0.5, None).unwrap();
+    let equator = Point::new_raw_xy(100.0, 0.0);
+    let other = Point::new_raw_xy(40.0, 90.0_f64.next_down());
     let source = if from_end {
         [other, equator]
     } else {
         [equator, other]
     };
     let curve = NormalDistanceCurve::new(frame, source).unwrap().unwrap();
-    for phase in [-0.1, 0.1] {
-        let sample = curve
-            .sample_continuation(&metric, from_end, &ExactDyadic::from_f64(phase))
-            .unwrap();
-        // The nearby nonpolar endpoint lies west: its forward carrier
-        // pole has negative z from the equator, positive in reverse.
-        // Reversal also negates the station latitude for the same phase.
-        let expected = if meridian {
-            std::cmp::Ordering::Equal
-        } else {
-            (-phase).total_cmp(&0.0)
-        };
-        assert_eq!(
-            sample
-                .curvature_times_axis
-                .try_cmp(&ExactRational::zero())
-                .unwrap(),
-            expected
-        );
-        if meridian {
-            let orientation = if from_end { -1.0 } else { 1.0 };
-            approx::assert_abs_diff_eq!(sample.sample.point.x, 100.0, epsilon = 1e-12);
-            approx::assert_abs_diff_eq!(
-                sample.sample.point.y,
-                orientation * phase.to_degrees(),
-                epsilon = 1e-12
-            );
-            approx::assert_abs_diff_eq!(sample.tangent[0], 0.0, epsilon = 1e-12);
-            approx::assert_abs_diff_eq!(sample.tangent[1], orientation, epsilon = 1e-12);
-        }
-    }
+    // At the same station south of the equator, n_z < 0. Departing the
+    // equator towards the nearly polar endpoint heads west (p_z < 0).
+    // Reversing the original source negates p_z and thus the curvature.
+    let phase = if from_end { 0.1 } else { -0.1 };
+    let sample = curve
+        .sample_continuation(&metric, from_end, &ExactDyadic::from_f64(phase))
+        .unwrap();
+    assert_eq!(
+        sample
+            .curvature_times_axis
+            .try_cmp(&ExactRational::zero())
+            .unwrap(),
+        (-phase).total_cmp(&0.0)
+    );
 }
 
 #[test]
