@@ -394,6 +394,21 @@ fn transverse_apex_fringe_has_one_closed_grid_site() {
     };
     assert_eq!((tip, west_contact, east_contact), (west_tip, west, east));
     let site = Point::new_raw_xy(4., 0.);
+    // Both legs start at the same tip and end at latitude 4. Their longitude
+    // offsets are 2 degrees west and 3 east, so the west crossing is nearer,
+    // not a distance tie between two images of the same drawn site.
+    let p = original.predicates();
+    let literal = p.original_with_work(frame, site, &mut work).unwrap();
+    assert_eq!(
+        p.compare_central_angles_with_work(
+            Direction::Original(&literal),
+            original.direction(west),
+            original.direction(east),
+            &mut work
+        )
+        .unwrap(),
+        std::cmp::Ordering::Less
+    );
     assert_eq!(grid.snap(edges[1][0], &mut work).unwrap(), site);
     for (source, crossing) in [(1, east), (2, west)] {
         let image = transverse_image(

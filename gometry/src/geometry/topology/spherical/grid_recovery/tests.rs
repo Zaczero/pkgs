@@ -4738,12 +4738,31 @@ fn spherical_crossing_distance_uses_angle_and_oriented_direction_ties() {
         (positive, negative, Ordering::Less),
         (negative, farther, Ordering::Less),
         (positive, tie, Ordering::Equal),
+        // The farther ray has the larger raw dot product with the site.
+        (
+            Direction::Native([2., 1., 0.]),
+            Direction::Native([8., 8., 0.]),
+            Ordering::Less,
+        ),
+        (positive, Direction::Native([8., -8., 0.]), Ordering::Equal),
+        // Distinct angles whose binary64 normalized projections overlap.
+        (
+            positive,
+            Direction::Native([1., 1.0_f64.next_up(), 0.]),
+            Ordering::Less,
+        ),
     ] {
         assert_eq!(
             predicates
                 .compare_central_angles_with_work(site, a, b, &mut work)
                 .unwrap(),
             expected
+        );
+        assert_eq!(
+            predicates
+                .compare_central_angles_with_work(site, b, a, &mut work)
+                .unwrap(),
+            expected.reverse()
         );
     }
     assert_eq!(

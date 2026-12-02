@@ -557,6 +557,15 @@ impl Predicates {
         work: &mut impl Work,
     ) -> Result<std::cmp::Ordering> {
         use std::cmp::Ordering;
+        work.charge_into_error(1)?;
+        let [s, a, b] = [site, first, last].map(Direction::filter);
+        // The signed projection is |s| cos(angle), even for an unnormalized
+        // crossing. Only strict separation can choose the nearer direction;
+        // overlapping enclosures (including an unresolved norm) fall through.
+        let projection = |ray| dot_filter(s, ray).div(dot_filter(ray, ray).sqrt());
+        if let Some(sign) = filter_sign(projection(b).sub(projection(a))) {
+            return Ok(sign_order(sign));
+        }
         let [s, a, b] = [site.components()?, first.components()?, last.components()?];
         let da = dot(&s, &a)?;
         let db = dot(&s, &b)?;
