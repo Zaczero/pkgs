@@ -16,6 +16,7 @@ use crate::geometry::overlay::{
 };
 use crate::geometry::space::Space;
 use crate::geometry::topology::overlay::{QProducer, exact_geographic_linework_from_shapes};
+use crate::geometry::topology::resolve_merge_fields;
 use crate::geometry::{
     Bounds, CoordSeq, CoordinateAxes, Coordinates as _, GeometryErrorKind, GeometryKind, HashMap,
     HashSet, LineSeq, Lineal, Point, PointKey, Segment, Shape, TopologyDomain, carry_ordinates,
@@ -257,9 +258,7 @@ impl Shape {
                 ));
             }
             if !directed && (self.has_z() || self.has_m()) {
-                return crate::geometry::topology::OriginalCells::resolve_merge_chains(
-                    self, chains, frame, context,
-                );
+                return resolve_merge_fields(self, chains, frame, context);
             }
             return Ok(Self::narrow_lines(
                 self.axes(),

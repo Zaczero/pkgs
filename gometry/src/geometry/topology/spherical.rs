@@ -22,6 +22,8 @@ mod graph;
 mod grid_cells;
 pub(in crate::geometry) mod grid_recovery;
 mod linework;
+mod merge_fields;
+pub(in crate::geometry) use merge_fields::resolve_merge_fields;
 mod mapped;
 mod points;
 mod publication;

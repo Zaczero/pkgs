@@ -90,7 +90,7 @@ pub(in crate::geometry) use spherical::{
     DerivedSphericalDrawing, OriginalCells, OriginalMeshPatch, OriginalMeshSelection,
     OriginalWindowSite, RetainedSphericalSource, SphericalCarrierBounds, SphericalCarrierStation,
     SphericalWindowContact, admit_spherical, changes_spherical_chord, grid_recovery,
-    spherical_coverage_clean_zero_gap, spherical_coverage_invalid_edges,
+    resolve_merge_fields, spherical_coverage_clean_zero_gap, spherical_coverage_invalid_edges,
     spherical_coverage_is_valid, spherical_coverage_members_are_valid, spherical_coverage_union,
     spherical_repair_with_dimension, spherical_valid_ring_background,
     spherical_valid_ring_smaller_side,

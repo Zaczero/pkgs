@@ -457,3 +457,40 @@ def test_rounded_native_radian_turn_is_not_a_spherical_join(directed: bool) -> N
         parts, space=gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS, model='chart')
     )
     assert isinstance(chart.line_merge(directed=directed), gm.LineString)
+
+
+def test_spherical_merge_keeps_donor_records_and_interior_clock_distinct() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    # The collapsed, separately stored pair at the join still donates two Zs.
+    source = gm.from_wkt(
+        'MULTILINESTRING Z ((0 0 1,1 0 3),(1 0 5,2 0 7),(361 0 12,361 0 12))',
+        space=space,
+    )
+    assert source.line_merge().coords.to_nested() == [(0, 0, 1), (1, 0, 8), (2, 0, 7)]
+    # Original endpoints keep their literal M. A projected interior station
+    # cannot certify agreement with the other line's separately authored M.
+    cross = gm.from_wkt(
+        'MULTILINESTRING M ((0 0 0,10 0 10),(5 0 5,5 5 7))', space=space
+    )
+    assert cross.line_merge().coordinate_axes == 'XY'
+
+
+@pytest.mark.parametrize(
+    ('fraction', 'axes', 'z'), [(0.5, 'XYZM', 6.0), (0.25, 'XYZ', 5.5)]
+)
+def test_conditioned_spherical_merge_uses_only_the_retained_half_clock(
+    fraction: float, axes: str, z: float
+) -> None:
+    # The binary64 radian pi is short of a true half turn, but its first ray
+    # encoding requires two sections. Only their common station certifies M.
+    space = gm.Space(crs=WEST_RADIAN_SOUTH_GRAD_CRS, model='spherical')
+    x, clock = fraction * math.pi, fraction * 4
+    source = gm.from_wkt(
+        f'MULTILINESTRING ZM ((0 0 0 0,{math.pi} 0 4 4),({x} 0 10 {clock},{x} 5 9 2))',
+        space=space,
+    )
+    merged = source.line_merge()
+    assert merged.coordinate_axes == axes
+    assert tuple(merged.parts[1].coords[0]) == (
+        (x, 0, z, clock) if axes == 'XYZM' else (x, 0, z)
+    )
