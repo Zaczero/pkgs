@@ -147,10 +147,8 @@ topology.
 
 ## Numerical domain summary
 
-Geographic geodesic and linework-search metrics validate the ellipsoid domain
-(flattening `|f| <= 0.02`) and use bounded convergence targets in binary64.
-Operations raise [`CRSError`][gometry.CRSError] if an ellipsoid is unsupported
-or if a threshold test (`dwithin`, geographic `hausdorff_distance`) cannot
-certify its answer within precision limits. For exact tolerances and evaluation
-caps, see
-[Engine and concurrency](../about/internals.md#geographic-quotient-embedding).
+Geodesic measurements require a supported ellipsoid (`|f| <= 0.02`).
+Geographic `dwithin` raises [`CRSError`][gometry.CRSError] if its search cannot
+resolve the requested radius; it does not widen the radius to break a tie.
+See [geographic numerical accuracy](crs.md#geographic-numerical-accuracy) for
+the ellipsoid limits, point-to-edge search budget, and Hausdorff error target.
