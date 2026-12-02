@@ -838,11 +838,11 @@ impl GeographicFrame {
         if radians.abs() <= std::f64::consts::PI {
             return radians.to_degrees();
         }
-        // Use the same held angle as the spherical basis. Remainder against
-        // binary TAU can give a different rotation after many turns, while
-        // converting the unreduced angle to degrees can erase the longitude.
-        let (sine, cosine) = radians.sin_cos();
-        sine.atan2(cosine).to_degrees()
+        // A rounded binary TAU is not a period of the held radian angle.
+        // Use the software kernels here so points and their bounds select the
+        // same Greenwich offset across independent calls, even near a seam.
+        let (sine, cosine) = libm::sincos(radians);
+        libm::atan2(sine, cosine).to_degrees()
     }
     pub(crate) const fn pole(self) -> f64 {
         self.pole
