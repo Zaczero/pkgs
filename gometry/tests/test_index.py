@@ -3414,3 +3414,21 @@ def test_point_index_thresholds_survive_subnormal_squared_gaps() -> None:
 def test_nearest_keeps_finite_separation_when_squared_gap_overflows() -> None:
     index = gm.SpatialIndex([gm.Point(3e200, 4e200), gm.Point(7e200, 0)])
     assert ids(index.nearest(gm.Point(0, 0), max_distance=6e200)) == [0]
+
+
+def test_packed_index_radius_misses_and_nearest_ties_without_scalar_rows() -> None:
+    unit = 2.0**-537
+    a, r = 0.75 * unit, 1.1 * unit
+    # Distances from the origin are sqrt(2)*a, sqrt(2)*a and sqrt(2)*unit.
+    # The first two are tied below r, the last lies above it. Gather swaps the
+    # two tied handles. No scalar predicate or distance supplies the oracle.
+    values = gm.points([a, -a, unit], [a, a, unit])[[1, 2, 0]]
+    queries = gm.points([0.0, 3 * unit], [0.0, 3 * unit])
+    index = gm.SpatialIndex(values)
+    assert match_rows(index.candidates(queries, distance=r)) == [[0, 2], []]
+    assert match_rows(index.query(queries, predicate='dwithin', distance=r)) == [
+        [0, 2],
+        [],
+    ]
+    assert match_rows(index.nearest(queries, max_distance=r, ties=True)) == [[0, 2], []]
+    assert match_rows(index.nearest(queries, max_distance=r, ties=False)) == [[0], []]

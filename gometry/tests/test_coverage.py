@@ -1989,3 +1989,15 @@ def test_rank_cartesian_coverage_before_rounding_area(padding: int) -> None:
         )
         assert not gm.covers(cleaned[0], point)
         assert gm.covers(cleaned[-1], point)
+
+
+@pytest.mark.parametrize('rule', ['min_area', 'max_area'])
+def test_equal_area_parcels_choose_lowest_gathered_row(
+    rule: Literal['min_area', 'max_area'],
+) -> None:
+    # Each box has area two and they overlap by one. Reversing the packed
+    # rows swaps the winning source but the first logical row always owns two.
+    parcels = gm.boxes([0, 1], [0, 0], [2, 3], [1, 1])
+    for selection in ([0, 1], [1, 0]):
+        cleaned = gm.coverage_clean(parcels[selection], overlap_rule=rule)
+        assert cleaned.area.tolist() == [2.0, 1.0]
